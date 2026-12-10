@@ -170,6 +170,81 @@ class EndToEnd(unittest.TestCase):
         self.notify("workspace/didChangeConfiguration", {"settings": {"pocls": {"strict": False}}})
         self.assertEqual(self.diagnostics(uri), [])
 
+    def test_library_interface(self):
+        # Out comes from poc's library, which has no source: definition goes
+        # to a file holding its interface, which is never checked
+        hello = 'MODULE Hello;\nIMPORT Out;\nBEGIN Out.String("hi"); Out.Ln\nEND Hello.\n'
+        uri = Path(self.dir, "Hello.Mod").as_uri()
+        self.open(uri, hello)
+        doc = {"uri": uri}
+        where = self.request("textDocument/definition", {"textDocument": doc,
+                                                         "position": {"line": 1, "character": 8}})
+        path = Path(where["uri"][len("file://"):])
+        self.assertEqual(path.name, "Out.Def")
+        self.assertTrue(str(path).startswith(os.path.join(self.tmp.name, "cache")), path)
+        text = path.read_text()
+        lines = text.splitlines()
+        self.assertFalse(os.access(path, os.W_OK))
+        start = where["range"]["start"]
+        self.assertEqual(lines[start["line"]][start["character"]:].split(";")[0], "Out")
+        self.assertTrue(lines[start["line"]].startswith("MODULE"))
+
+        where = self.request("textDocument/definition", {"textDocument": doc,
+                                                         "position": {"line": 2, "character": 11}})
+        self.assertEqual(Path(where["uri"][len("file://"):]), path)
+        start, end = where["range"]["start"], where["range"]["end"]
+        self.assertEqual(lines[start["line"]][start["character"]:end["character"]], "String")
+        self.assertIn("PROCEDURE String*", lines[start["line"]])
+
+        # opening it checks nothing and publishes nothing
+        self.open(where["uri"], text)
+        self.request("textDocument/documentSymbol", {"textDocument": {"uri": where["uri"]}})
+        self.assertFalse(any(m.get("method") == "textDocument/publishDiagnostics"
+                             and m["params"]["uri"] == where["uri"] for m in self.notifications))
+
+
+@unittest.skipUnless(shutil.which("poc"), "no poc")
+class Scratch(unittest.TestCase):
+    def start(self, cache):
+        proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls")],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=dict(os.environ, POC_IMPORT_PATH=""))
+        conn = Connection(proc.stdout.fileno(), proc.stdin.fileno())
+        conn.write_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "processId": os.getpid(), "rootUri": Path(self.tmp.name).as_uri(), "capabilities": {},
+            "initializationOptions": {"cacheDir": cache}}})
+        self.assertEqual(conn.read_message(30)["id"], 1)
+        return proc
+
+    def scratch_dirs(self, cache):
+        return sorted(p.name for p in Path(cache).glob("*/scratch-*"))
+
+    def test_killed_and_stale(self):
+        self.tmp = temporary_directory()
+        try:
+            cache = os.path.join(self.tmp.name, "cache")
+            proc = self.start(cache)
+            self.assertEqual(self.scratch_dirs(cache), ["scratch-%d" % proc.pid])
+            proc.terminate()  # SIGTERM, as an editor that exits may send
+            proc.wait(10)
+            proc.stdin.close()
+            proc.stdout.close()
+            self.assertEqual(self.scratch_dirs(cache), [])
+
+            # a scratch directory left by a pocls that is gone is removed
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            base = next(Path(cache).iterdir())
+            (base / ("scratch-%d" % dead.pid)).mkdir()
+            proc = self.start(cache)
+            self.assertEqual(self.scratch_dirs(cache), ["scratch-%d" % proc.pid])
+            proc.kill()
+            proc.wait(10)
+            proc.stdin.close()
+            proc.stdout.close()
+        finally:
+            self.tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

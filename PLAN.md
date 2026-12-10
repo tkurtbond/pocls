@@ -42,7 +42,9 @@ Python 3, standard library only; LSP on standard input and output.
    the scanner for the module's own names.
 5. **Definition** from the scanner: module names, `M.x` (top-level
    declarations of M's source), and the module's own names, nearest
-   scope first.
+   scope first. For a module with no source (from a library), a
+   read-only `M.Def` holding `poc -show-module`'s text, written under
+   the cache directory and never checked.
 6. **Outline** from the scanner.
 7. **Configuration**: `.pocls.json`, `initializationOptions`, and
    `pocls` settings: poc's path, the import path, extra arguments (the
@@ -77,7 +79,8 @@ Still to do in phase A:
 - Workspace folders beyond the first; a project with several import
   path roots.
 - Library projects: modules compiled with `-library` and found through
-  the library path rather than as source.
+  the library path rather than as source. (Definition already falls
+  back to a library module's interface, `M.Def`.)
 - Cancel a check that a newer edit has made useless (poc runs are short
   now, so the loop simply finishes the check first).
 - Packaging alongside poc's (Fedora, the BSDs).

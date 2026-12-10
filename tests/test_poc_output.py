@@ -47,6 +47,14 @@ class Output(unittest.TestCase):
         self.assertEqual(d(INTERFACE, "M"), "PROCEDURE (VAR self: T) M*();")
         self.assertIsNone(d(INTERFACE, "nothing"))
 
+    def test_declaration_position(self):
+        d = poc.declaration_position
+        lines = INTERFACE.splitlines()
+        for name in ("P", "max", "T", "count", "a", "M"):
+            line, column = d(INTERFACE, name)
+            self.assertEqual(lines[line][column:column + len(name)], name, name)
+        self.assertIsNone(d(INTERFACE, "nothing"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,30 @@ class PocNotFound(Exception):
     pass
 
 
+# The first line of a file written by Project.interface_file; pocls never
+# checks a file that starts with it.
+INTERFACE_MARK = "(* pocls: "
+
+
+def _remove_stale_scratch(base: str) -> None:
+    """Removes the scratch directories in base of pocls processes that are
+    gone (killed before they could remove their own)."""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        m = re.fullmatch(r"scratch-(\d+)", name)
+        if not m or int(m.group(1)) == os.getpid():
+            continue
+        try:
+            os.kill(int(m.group(1)), 0)
+        except ProcessLookupError:
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+        except OSError:
+            pass  # alive, someone else's
+
+
 def _hash(*parts: bytes | str) -> str:
     h = hashlib.sha256()
     for p in parts:
@@ -130,6 +154,7 @@ class Project:
         self.sym_dir = os.path.join(self.base, "sym")
         self.scratch = os.path.join(self.base, "scratch-%d" % os.getpid())
         self.empty_dir = os.path.join(self.scratch, "empty")
+        _remove_stale_scratch(self.base)
         for d in (self.sym_dir, self.empty_dir):
             os.makedirs(d, exist_ok=True)
         self._modules.clear()
@@ -312,21 +337,66 @@ class Project:
         self._show_cache[key] = shown
         return shown
 
+    def interface_file(self, module: str, from_path: str | None) -> tuple[str, str] | None:
+        """A read-only file holding module's interface, as poc -show-module
+        prints it, for a module with no source to go to (one from a
+        library): (its path, its text), None if poc finds no module."""
+        shown = self.show_module(module, from_path)
+        if shown is None:
+            return None
+        text = INTERFACE_MARK + "%s's interface, from poc -show-module; its source was not found. *)\n%s" % (
+            module, shown)
+        d = os.path.join(self.base, "interfaces",
+                         _hash(os.path.dirname(from_path) if from_path else "")[:16])
+        path = os.path.join(d, module + ".Def")
+        try:
+            with open(path, "rb") as f:
+                if positions.decode(f.read()) == text:
+                    return path, text
+        except OSError:
+            pass
+        os.makedirs(d, exist_ok=True)
+        new = path + ".new-%d" % os.getpid()
+        with open(new, "wb") as f:
+            f.write(positions.encode(text))
+        os.chmod(new, 0o444)
+        os.replace(new, path)
+        return path, text
+
+
+def _interface_declarations(interface: str, name: str):
+    """Each line of poc -show-module's text that declares name, as (line
+    index, the line, its section keyword or None, the name's column)."""
+    section = None
+    pattern_decl = re.compile(r"^(\s+)(" + re.escape(name) + r")[*-]?\s*[,:=]")
+    pattern_proc = re.compile(r"^\s+PROCEDURE\s*(?:\([^)]*\)\s*)?(" + re.escape(name) + r")[*-]?\s*[(;:]")
+    for i, line in enumerate(interface.splitlines()):
+        stripped = line.strip()
+        if stripped in ("CONST", "TYPE", "VAR"):
+            section = stripped
+            continue
+        m = pattern_proc.match(line)
+        if m:
+            yield i, line, None, m.start(1)
+            continue
+        m = pattern_decl.match(line)
+        if m:
+            yield i, line, section, m.start(2)
+
 
 def declaration_in_interface(interface: str, name: str) -> str | None:
     """The declaration of name in poc -show-module's text, under the
     keyword of its section: "PROCEDURE P*(x: INTEGER): INTEGER;" or
     "CONST\\n  max* = 10;"."""
-    section = None
-    pattern_decl = re.compile(r"^\s+" + re.escape(name) + r"[*-]?\s*[,:=]")
-    pattern_proc = re.compile(r"^\s+PROCEDURE\s*(\([^)]*\)\s*)?" + re.escape(name) + r"[*-]?\s*[(;:]")
-    for line in interface.splitlines():
+    for _, line, section, _ in _interface_declarations(interface, name):
         stripped = line.strip()
-        if stripped in ("CONST", "TYPE", "VAR"):
-            section = stripped
-            continue
-        if pattern_proc.match(line):
-            return stripped
-        if pattern_decl.match(line):
-            return "%s %s" % (section, stripped) if section else stripped
+        return "%s %s" % (section, stripped) if section else stripped
+    return None
+
+
+def declaration_position(interface: str, name: str) -> tuple[int, int] | None:
+    """Where name is declared in poc -show-module's text: (line, column),
+    both 0-based, the column in characters."""
+    for i, _, _, column in _interface_declarations(interface, name):
+        return i, column
     return None

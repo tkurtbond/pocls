@@ -27,7 +27,10 @@ installed `poc`; it changes nothing in poc.
 - **Go to definition.** A module name goes to its source; `M.x` goes to
   x's declaration in M's source; a name of the module's own goes to the
   declaration nearest the position (by text, so a parameter or a record
-  field is not found).
+  field is not found). A module with no source on the import path, such
+  as `Out` from poc's own library, goes to a read-only `M.Def` file
+  holding its interface as `poc -show-module` prints it, written under
+  the cache directory; pocls never checks that file.
 - **Outline** (document symbols): constants, types, variables and
   procedures, nested procedures under the one that holds them.
 

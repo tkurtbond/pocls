@@ -29,8 +29,9 @@ Run one test file with `python3 -m unittest tests.test_oberon`.
 - **Temporary files go on disk, never in `/tmp`** (a RAM-backed tmpfs on
   the development machine). The tests use `build/tmp` (or
   `$POCLS_TEST_TMP`), which `make check` removes afterwards. pocls's own
-  scratch directory is under its cache directory and is removed when it
-  exits.
+  scratch directory, `scratch-PID`, is under its cache directory and is
+  removed when it exits, also on SIGTERM or SIGHUP; one left by a pocls
+  that was killed outright is removed by the next pocls that starts.
 - **Do not change Peaseblossom from here without asking.** Changes to poc
   (phase B) are made in that repository under its own rules: its
   `AGENTS.md`, checked on its build hosts before a commit and measured on

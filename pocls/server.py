@@ -296,6 +296,8 @@ class Server:
             self.check_document(doc)
 
     def check_document(self, doc: Document) -> None:
+        if doc.text.startswith(poc.INTERFACE_MARK):
+            return  # a module's interface written by pocls: nothing to check
         started = time.monotonic()
         result = self.project.check(doc.path)
         self.log("checked %s in %.2f s (interfaces: %s)" % (
@@ -490,9 +492,10 @@ class Server:
         if word.qualifier is None and word.name in imports:
             return self._module_location(imports[word.name].module, doc)
         if word.qualifier is not None and word.qualifier in imports:
-            source = self._module_source(imports[word.qualifier].module, doc)
+            module = imports[word.qualifier].module
+            source = self._module_source(module, doc)
             if source is None:
-                return None
+                return self._interface_location(module, doc, word.name)
             sym = oberon.find_top_level(self._outline_of(source), word.name)
             return self._symbol_location(source, sym) if sym else None
         name = word.qualifier if word.on_qualifier else word.name
@@ -505,7 +508,7 @@ class Server:
     def _module_location(self, module: str, doc: Document):
         source = self._module_source(module, doc)
         if source is None:
-            return None
+            return self._interface_location(module, doc, None)
         text = self.project.text_of(source) or ""
         header = oberon.parse_header(oberon.tokenize(text))
         lines = positions.split_lines(text)
@@ -515,6 +518,27 @@ class Server:
         else:
             rng = self.client_range(lines, (0, 0), (0, 0))
         return {"uri": self.uri_of(source), "range": rng}
+
+    def _interface_location(self, module: str, doc: Document, name: str | None):
+        """For a module with no source (one from a library): name's place in
+        a file holding the module's interface as poc -show-module prints it,
+        or the module's own name there when name is None."""
+        made = self.project.interface_file(module, doc.path)
+        if made is None:
+            return None
+        path, text = made
+        lines = positions.split_lines(text)
+        if name is None:
+            t = oberon.parse_header(oberon.tokenize(text)).name_token
+            if t is None:
+                return None
+            start, end = (t.line, t.column), (t.line, t.end_column)
+        else:
+            at = poc.declaration_position(text, name)
+            if at is None:
+                return None
+            start, end = at, (at[0], at[1] + len(name))
+        return {"uri": self.uri_of(path), "range": self.client_range(lines, start, end)}
 
     def _symbol_location(self, path: str, sym: oberon.Symbol) -> dict:
         lines = self.lines_of(path)
@@ -552,6 +576,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", metavar="FILE", help="write a log to FILE")
     parser.add_argument("--version", action="version", version="pocls " + __version__)
     args = parser.parse_args(argv)
+    # an editor that exits may end pocls with a signal: exit as usual, so
+    # the scratch directory is removed
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
     log = open(args.log, "a", encoding="utf-8") if args.log else None
     server = Server(Connection(sys.stdin.fileno(), sys.stdout.fileno()), log)
     try:

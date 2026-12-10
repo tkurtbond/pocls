@@ -26,6 +26,9 @@ _QUALIFIED_REST = re.compile(r"\s*\.\s*[A-Za-z_][A-Za-z0-9_]*")
 
 SEVERITY = {"error": 1, "warning": 2, "note": 3}
 
+# How long past the pause checks wait for the client to stop sending (s).
+MAX_DELAY = 2.0
+
 
 def uri_to_path(uri: str) -> str | None:
     parsed = urlparse(uri)
@@ -105,6 +108,12 @@ class Server:
                 if message.get("method") == "exit":
                     return 0 if self.shutdown_requested else 1
                 self.dispatch(message)
+                # Check only once no message is waiting, so a burst (an
+                # editor opening many files) gets one round of checks; but
+                # not later than MAX_DELAY after the deadline, should the
+                # client never pause.
+                if self.deadline is None or time.monotonic() < self.deadline + MAX_DELAY:
+                    continue
             if self.deadline is not None and time.monotonic() >= self.deadline:
                 self.run_checks()
 
@@ -244,9 +253,14 @@ class Server:
         if path is None:
             return
         doc = Document(item["uri"], path, item.get("text", ""), item.get("version", 0))
+        same = self._same_as_file(path, doc.text)
         self.documents[doc.uri] = doc
         self.project.open_texts[path] = doc.text
-        self.schedule(doc.uri, at_once=True)
+        # The other open modules saw the file; if the editor's text is the
+        # same, opening it changes nothing for them. (Unless another source
+        # of the module comes before it on their search path: Project.locate
+        # takes an open source first. Then they see it at their next check.)
+        self.schedule(doc.uri, at_once=True, only=same)
 
     def on_textDocument_didChange(self, params: dict) -> None:
         doc = self.documents.get(params["textDocument"]["uri"])
@@ -274,15 +288,26 @@ class Server:
         if uri in self.pending:
             self.pending.remove(uri)
         self.publish(uri, [])
-        self.schedule(None)  # the others see the file again, not the editor's text
+        if not self._same_as_file(doc.path, doc.text):
+            self.schedule(None)  # the others see the file again, not the editor's text
+
+    @staticmethod
+    def _same_as_file(path: str, text: str) -> bool:
+        try:
+            with open(path, "rb") as f:
+                return positions.decode(f.read()) == text
+        except OSError:
+            return False
 
     # -- checking
 
-    def schedule(self, uri: str | None, at_once: bool = False) -> None:
-        """Checks every open document soon, uri first."""
+    def schedule(self, uri: str | None, at_once: bool = False, only: bool = False) -> None:
+        """Checks every open document soon, uri first; only: just uri, and
+        what was already waiting."""
         order = [uri] if uri in self.documents else []
         order += [u for u in self.pending if u not in order]
-        order += [u for u in self.documents if u not in order]
+        if not only:
+            order += [u for u in self.documents if u not in order]
         self.pending = order
         self.deadline = time.monotonic() + (0.0 if at_once else self.debounce)
 

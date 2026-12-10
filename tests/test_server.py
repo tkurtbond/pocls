@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -147,6 +148,50 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.diagnostics(self.lib_uri), [])
         ds = self.diagnostics(self.main_uri)
         self.assertEqual(len(ds), 1, ds)
+
+    def checked(self):
+        """The paths of the log's checks, one for each check."""
+        with open(os.path.join(self.tmp.name, "log")) as f:
+            return [line.split()[2] for line in f if line.split()[1:2] == ["checked"]]
+
+    def settle(self, uri):
+        """Waits until the server is past its pause and has answered."""
+        time.sleep(0.5)  # the pause is 50 ms
+        self.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+
+    def test_many_opens(self):
+        # opening files as they are on disk, in a burst, checks each once,
+        # not every open file again at each open (30 gave 465 checks)
+        n = 30
+        docs = []
+        for i in range(n):
+            name = "M%d" % i
+            text = "MODULE %s;\nIMPORT Lib;\nVAR n: INTEGER;\nBEGIN n := Lib.max\nEND %s.\n" % (name, name)
+            path = os.path.join(self.dir, name + ".Mod")
+            with open(path, "w") as f:
+                f.write(text)
+            docs.append((Path(path).as_uri(), text))
+        for uri, text in docs:
+            self.open(uri, text)
+        deadline = time.monotonic() + 60
+        while len(set(self.checked())) < n and time.monotonic() < deadline:
+            self.settle(docs[0][0])
+        self.settle(docs[0][0])
+        self.assertEqual(len(self.checked()), n)
+
+        # closing one as it is on disk checks nothing
+        self.notify("textDocument/didClose", {"textDocument": {"uri": docs[0][0]}})
+        self.settle(docs[1][0])
+        self.assertEqual(len(self.checked()), n)
+
+        # opening one with unsaved changes checks the others again, as it
+        # may change what they see
+        changed = docs[0][1].replace("VAR n", "VAR m, n")
+        self.open(docs[0][0], changed)
+        while len(self.checked()) < 2 * n and time.monotonic() < deadline:
+            self.settle(docs[1][0])
+        self.settle(docs[1][0])
+        self.assertEqual(len(self.checked()), 2 * n)
 
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,

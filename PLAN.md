@@ -71,28 +71,29 @@ by `tools/try-eglot.el`, with stage 1's import path and `-OC`):
 
 Still to do in phase A:
 
-- Bug: opening many files at once takes time quadratic in their number.
-  `didOpen` calls `schedule(uri, at_once=True)`, which queues every
-  open document, not only the new one, with no pause; `run` then checks
-  them all before reading the next message. So opening n files in a row
-  checks 1 + 2 + ... + n files. Found on 2026-12-10, testing pofltk's
-  `.pocls.json` with a driver that opened all 412 of its `.Mod` files at
-  once. After 30 minutes it had read only the 198th `didOpen`, and was
-  still rechecking the open files over and over, about 660 checks a
-  minute. Opening, checking and closing one file at a time took a few
-  minutes. An editor opening a few files won't notice; restoring a
-  session with many buffers (Emacs' desktop) would. `didClose` likewise
-  rechecks everything that is open. What would fix it:
-  - on `didOpen`, check only the opened document. Other open documents
-    need checking again only if they import it and its text differs from
-    the file on disk, which is what they saw before; even then, only
-    those that import it, and only if its interface has changed;
-  - on `didClose`, the same, the other way round: only importers of a
-    module whose unsaved text differed from the file;
-  - give `didOpen` the pause too, or run checks only when no message is
-    waiting, so a burst of opens is answered with one round of checks.
-  A test: open 100 modules in a row and count the log's `checked` lines
-  (100 now gives 5050).
+- [done] Bug: opening many files at once took time quadratic in their
+  number. `didOpen` queued every open document for a check at once, and
+  `run` checked them all before reading the next message, so opening n
+  files in a row checked 1 + 2 + ... + n of them; `didClose` rechecked
+  every open document too. Found on 2026-12-10, testing pofltk's
+  `.pocls.json` with a driver that opened its 412 `.Mod` files at once:
+  after 30 minutes pocls had read only the 198th `didOpen`. An editor
+  opening a few files wouldn't notice; restoring a session with many
+  buffers (Emacs' desktop) would. Fixed:
+  - `run` checks only once no message is waiting (or `MAX_DELAY`, 2 s,
+    past the pause, should the client never stop), so a burst of opens
+    gets one round of checks;
+  - `didOpen` and `didClose` of a file whose editor text is the file's
+    on disk check only that file: the other open modules saw that text
+    already. Otherwise every open module is checked again, as before.
+    (Except where another source of the module comes before the opened
+    one on an importer's search path: `Project.locate` takes an open
+    source first, so the importer sees it only at its next check.)
+  `test_many_opens` opens 30 modules in a burst and counts the log's
+  `checked` lines: 30, where the old server gave 465. pofltk's 412,
+  opened in one burst, now take 41 s, one check each.
+  Still possible: when the text differs, check again only the open
+  modules that import it, and only if its interface has changed.
 - Keep the cache's keys on disk, so a restarted server does not rewrite
   every interface (1.4 s on Peaseblossom's front end).
 - Hover on a module name shows the whole interface (Lexer's is about 80

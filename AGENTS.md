@@ -69,6 +69,9 @@ tests should catch it.
   indented under `CONST`, `TYPE` and `VAR`, procedures as
   `PROCEDURE P*(x: INTEGER): INTEGER;` (type-bound ones with their
   receiver). For an unknown module: "poc: no module M", status 1.
+- `-strict` makes poc's extensions errors in the module named only, not
+  in those it imports; pocls passes it to `-check` alone, never to
+  `-emit-interface`, and the message ends "(-strict)".
 - One parse error can give many messages (a missing `;` gave nine), and a
   parse error stops the semantic check. Semantic errors do not stop it.
 - poc does not record what a name refers to, nor where a procedure ends;

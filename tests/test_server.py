@@ -148,6 +148,28 @@ class EndToEnd(unittest.TestCase):
         ds = self.diagnostics(self.main_uri)
         self.assertEqual(len(ds), 1, ds)
 
+    def test_strict(self):
+        # Ext uses an extension (a variable initializer) and imports Lib2,
+        # which uses one too
+        lib2 = "MODULE Lib2;\nVAR k*: INTEGER := 1;\nEND Lib2.\n"
+        ext = "MODULE Ext;\nIMPORT Lib2;\nVAR n: INTEGER := 0;\nBEGIN n := Lib2.k\nEND Ext.\n"
+        with open(os.path.join(self.dir, "Lib2.Mod"), "w") as f:
+            f.write(lib2)
+        uri = Path(self.dir, "Ext.Mod").as_uri()
+        self.open(uri, ext)
+        self.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+        self.notify("workspace/didChangeConfiguration", {"settings": {"pocls": {"strict": True}}})
+        ds = self.diagnostics(uri)
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("-strict", ds[0]["message"])
+        self.assertEqual(ds[0]["range"]["start"]["line"], 2)
+        # Lib2 is not open: its interface is still written, and no message
+        # about it is published
+        self.assertFalse(any(m.get("method") == "textDocument/publishDiagnostics"
+                             and m["params"]["uri"].endswith("Lib2.Mod") for m in self.notifications))
+        self.notify("workspace/didChangeConfiguration", {"settings": {"pocls": {"strict": False}}})
+        self.assertEqual(self.diagnostics(uri), [])
+
 
 if __name__ == "__main__":
     unittest.main()

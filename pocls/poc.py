@@ -78,6 +78,10 @@ class Settings:
     import_path: list[str] = field(default_factory=list)  # absolute
     arguments: list[str] = field(default_factory=list)    # e.g. -OC, -strict
     timeout: float = 60.0
+    # -strict, for the checks of the documents only: poc applies it to the
+    # module named, and an imported module's interface must still be
+    # written when it uses poc's extensions
+    strict: bool = False
 
 
 @dataclass
@@ -273,7 +277,8 @@ class Project:
             self._write_interfaces(path, text, result, (path,), set())
             copy = self._scratch_copy(path, text, "check")
             cwd = os.path.dirname(copy)
-            proc = self._run(["-check", os.path.basename(copy)], cwd)
+            strict = ["-strict"] if self.settings.strict else []
+            proc = self._run(strict + ["-check", os.path.basename(copy)], cwd)
         except PocNotFound as e:
             result.failure = "poc not found: %s" % e
             return result

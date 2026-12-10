@@ -46,7 +46,8 @@ Python 3, standard library only; LSP on standard input and output.
 6. **Outline** from the scanner.
 7. **Configuration**: `.pocls.json`, `initializationOptions`, and
    `pocls` settings: poc's path, the import path, extra arguments (the
-   size model in particular), the pause, the cache directory.
+   size model in particular), `-strict` for the modules being edited,
+   the pause, the cache directory.
 
 Tried on Peaseblossom's own source in eglot (Emacs 30.2, batch, driven
 by `tools/try-eglot.el`, with stage 1's import path and `-OC`):

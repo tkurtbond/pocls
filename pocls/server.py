@@ -165,6 +165,8 @@ class Server:
         s.poc = merged.get("poc") or "poc"
         s.import_path = [absolute(d) for d in merged.get("importPath") or []]
         s.arguments = [str(a) for a in merged.get("arguments") or []]
+        s.strict = bool(merged.get("strict")) or "-strict" in s.arguments
+        s.arguments = [a for a in s.arguments if a != "-strict"]
         s.timeout = float(merged.get("timeout") or 60)
         self.debounce = float(merged.get("debounceMs", 300)) / 1000.0
         cache = merged.get("cacheDir")
@@ -185,8 +187,8 @@ class Server:
             self.project.reconfigure(s)
         for doc in self.documents.values():
             self.project.open_texts[doc.path] = doc.text
-        self.log("settings: poc=%s import_path=%s arguments=%s cache=%s"
-                 % (s.poc, s.import_path, s.arguments, self.project.base))
+        self.log("settings: poc=%s import_path=%s arguments=%s strict=%s cache=%s"
+                 % (s.poc, s.import_path, s.arguments, s.strict, self.project.base))
         return True
 
     # -- lifecycle

@@ -55,10 +55,18 @@ Settings can be given in three places, each overriding the one before:
 |--------------|--------------------|--------------------------------------------------|
 | `poc`        | `"poc"`            | the poc to run                                   |
 | `importPath` | `[]`               | directories of source and `.sym` files, relative to the root |
-| `arguments`  | `[]`               | more arguments for poc, e.g. `["-OC", "-strict"]` |
+| `arguments`  | `[]`               | more arguments for poc, e.g. `["-OC"]`           |
+| `strict`     | `false`            | check the open modules with `-strict`            |
 | `debounceMs` | `300`              | how long typing must pause before a check        |
 | `timeout`    | `60`               | seconds a poc run may take                       |
 | `cacheDir`   | `~/.cache/pocls`   | where interfaces are written (`$XDG_CACHE_HOME/pocls` when set) |
+
+`strict` reports each of poc's extensions to the report (variable
+initializers, `HUGEINT`, `ASSERT` and the others) as an error in the
+modules you are editing. As with `poc -strict`, the modules they import
+are not held to it: their interfaces are written without it, so a module
+kept to the report can still import one that is not. A `-strict` given
+in `arguments` is taken as `strict`.
 
 `POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
 (`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides

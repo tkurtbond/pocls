@@ -1,0 +1,52 @@
+import unittest
+
+from pocls import poc
+
+OUTPUT = """\
+Main.Mod:5:10: error: undeclared identifier: y
+Main.Mod:7:3: error: unknown imported module: Lib
+Main.Mod: note: looked in: .
+/x/Lib.Mod:3:1: note: declared here
+poc: reading Main.Mod
+2 error(s)
+"""
+
+INTERFACE = """\
+MODULE Lib;
+  CONST
+    max* = 10;
+  TYPE
+    T* = RECORD a*: INTEGER END;
+  VAR
+    count-: INTEGER;
+    a*: CHAR;
+    b*: CHAR;
+  PROCEDURE (VAR self: T) M*();
+  PROCEDURE P*(x: INTEGER): INTEGER;
+END Lib.
+"""
+
+
+class Output(unittest.TestCase):
+    def test_parse(self):
+        ds = poc.parse_output(OUTPUT)
+        self.assertEqual(len(ds), 2)
+        self.assertEqual((ds[0].file, ds[0].line, ds[0].column, ds[0].severity), ("Main.Mod", 5, 10, "error"))
+        self.assertEqual(ds[0].message, "undeclared identifier: y")
+        self.assertEqual(len(ds[1].notes), 2)
+        self.assertEqual((ds[1].notes[0].line, ds[1].notes[0].message), (0, "looked in: ."))
+        self.assertEqual(ds[1].notes[1].file, "/x/Lib.Mod")
+
+    def test_declaration(self):
+        d = poc.declaration_in_interface
+        self.assertEqual(d(INTERFACE, "P"), "PROCEDURE P*(x: INTEGER): INTEGER;")
+        self.assertEqual(d(INTERFACE, "max"), "CONST max* = 10;")
+        self.assertEqual(d(INTERFACE, "T"), "TYPE T* = RECORD a*: INTEGER END;")
+        self.assertEqual(d(INTERFACE, "count"), "VAR count-: INTEGER;")
+        self.assertEqual(d(INTERFACE, "a"), "VAR a*: CHAR;")
+        self.assertEqual(d(INTERFACE, "M"), "PROCEDURE (VAR self: T) M*();")
+        self.assertIsNone(d(INTERFACE, "nothing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

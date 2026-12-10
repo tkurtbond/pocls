@@ -1,0 +1,103 @@
+import unittest
+
+from pocls import oberon
+
+SOURCE = """\
+MODULE Demo;  (* a (* nested *) comment *)
+IMPORT Out, L := Lib;
+CONST max* = 10; r = 1..5;
+TYPE
+  T* = RECORD a, b: INTEGER END;
+  P = POINTER TO RECORD (T) c: CHAR END;
+VAR x*, y: INTEGER; s: ARRAY 8 OF CHAR;
+
+PROCEDURE^ Later(n: INTEGER);
+
+PROCEDURE (t: P) Show*;
+BEGIN
+  IF t.c = "x" THEN Out.Char(t.c) END
+END Show;
+
+PROCEDURE Outer*(n: INTEGER): INTEGER;
+  VAR k: INTEGER;
+  PROCEDURE Inner(): INTEGER;
+    VAR k: CHAR;
+  BEGIN RETURN 1
+  END Inner;
+BEGIN
+  WHILE n > 0 DO DEC(n); k := L.P(k) END;
+  CASE n OF 1: x := 1 | 2: y := 2 ELSE END;
+  RETURN k
+END Outer;
+
+PROCEDURE Later(n: INTEGER);
+BEGIN
+END Later;
+
+BEGIN x := 0FFH; y := 1
+END Demo.
+"""
+
+
+class Scanner(unittest.TestCase):
+    def setUp(self):
+        self.tokens = oberon.tokenize(SOURCE)
+        self.module = oberon.outline(self.tokens)
+
+    def test_tokens(self):
+        texts = [t.text for t in self.tokens]
+        self.assertNotIn("nested", texts)
+        self.assertIn("0FFH", texts)
+        i = texts.index("r")
+        self.assertEqual(texts[i + 2:i + 5], ["1", "..", "5"])
+
+    def test_header(self):
+        h = oberon.parse_header(self.tokens)
+        self.assertEqual(h.name, "Demo")
+        self.assertEqual([(i.alias, i.module) for i in h.imports], [("Out", "Out"), ("L", "Lib")])
+
+    def test_outline(self):
+        names = [(c.name, c.kind) for c in self.module.children]
+        self.assertEqual(names, [
+            ("max", oberon.CONSTANT_KIND), ("r", oberon.CONSTANT_KIND),
+            ("T", oberon.STRUCT_KIND), ("P", oberon.CLASS_KIND),
+            ("x", oberon.VARIABLE_KIND), ("y", oberon.VARIABLE_KIND), ("s", oberon.VARIABLE_KIND),
+            ("Later", oberon.FUNCTION_KIND), ("Show", oberon.METHOD_KIND),
+            ("Outer", oberon.FUNCTION_KIND), ("Later", oberon.FUNCTION_KIND)])
+        outer = self.module.children[9]
+        self.assertTrue(outer.exported)
+        self.assertEqual(outer.detail, "PROCEDURE Outer*(n: INTEGER): INTEGER")
+        self.assertEqual([c.name for c in outer.children], ["k", "Inner"])
+        self.assertEqual(outer.end[0], SOURCE.splitlines().index("END Outer;"))
+        self.assertEqual(self.module.children[4].detail, "INTEGER")
+        self.assertEqual(self.module.end[0], len(SOURCE.splitlines()) - 1)
+
+    def test_scope(self):
+        lines = SOURCE.splitlines()
+        inner_line = lines.index("  BEGIN RETURN 1")
+        found = oberon.find_in_scope(self.module, "k", (inner_line, 5))
+        self.assertEqual(found.detail, "CHAR")
+        outer_line = next(i for i, ln in enumerate(lines) if "DEC(n)" in ln)
+        self.assertEqual(oberon.find_in_scope(self.module, "k", (outer_line, 5)).detail, "INTEGER")
+        self.assertEqual(oberon.find_in_scope(self.module, "x", (outer_line, 5)).kind, oberon.VARIABLE_KIND)
+
+    def test_word_at(self):
+        line = "  WHILE n > 0 DO DEC(n); k := L.P(k) END;"
+        w = oberon.word_at(line, line.index("P("))
+        self.assertEqual((w.qualifier, w.name), ("L", "P"))
+        w = oberon.word_at(line, line.index("L."))
+        self.assertEqual((w.qualifier, w.name, w.on_qualifier), ("L", "P", True))
+        w = oberon.word_at(line, line.index("DEC") + 1)
+        self.assertEqual((w.qualifier, w.name), (None, "DEC"))
+        self.assertIsNone(oberon.word_at("x := 12", 6))
+
+    def test_unfinished(self):
+        text = "MODULE M;\nPROCEDURE P(x: INTEGER);\nBEGIN\n  IF x"
+        m = oberon.outline(oberon.tokenize(text))
+        self.assertEqual([c.name for c in m.children], ["P"])
+        self.assertIsNone(oberon.outline(oberon.tokenize("")))
+        oberon.tokenize('MODULE M; VAR s: ARRAY 4 OF CHAR; BEGIN s := "abc\n END M.')
+
+
+if __name__ == "__main__":
+    unittest.main()

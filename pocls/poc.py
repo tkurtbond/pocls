@@ -1,0 +1,327 @@
+"""Running poc and reading what it says.
+
+poc's -check reads the interface (.sym file) of every module it imports
+and never compiles an imported module's source, so before a module can
+be checked, the interfaces of the modules it imports that have their
+source in the project must be written. Project.check does that, bottom
+up, with -emit-interface into a cache directory of pocls's own that comes
+first on the import path, from the editor's text of a module that is open
+and from the file otherwise. A module's interface is written again only
+when its text or an interface it imports has changed.
+
+Modules with no source found (the runtime's, those of libraries) are
+left to poc, which finds them on its library path.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+
+from . import oberon, positions
+
+# file:line:column: severity: message (Diagnostics.Error, .Note)
+_POSITIONED = re.compile(r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+): (?P<sev>error|warning|note): (?P<msg>.*)$")
+# file: note: message (a note about no place in a file)
+_UNPOSITIONED = re.compile(r"^(?P<file>.+?): (?P<sev>error|warning|note): (?P<msg>.*)$")
+
+SOURCE_SUFFIXES = (".Mod", ".mod")
+
+
+@dataclass
+class Note:
+    file: str
+    line: int      # 1-based, 0 for none
+    column: int    # 1-based bytes, 0 for none
+    message: str
+
+
+@dataclass
+class Diagnostic:
+    file: str
+    line: int
+    column: int
+    severity: str  # "error", "warning", "note" (a note with no error before it)
+    message: str
+    notes: list[Note] = field(default_factory=list)
+
+
+def parse_output(text: str) -> list[Diagnostic]:
+    """poc's messages in text (its standard error), notes attached to the
+    error before them. Other lines ("2 error(s)", "poc: reading ...") are
+    left out."""
+    result: list[Diagnostic] = []
+    for raw in text.splitlines():
+        m = _POSITIONED.match(raw)
+        if m:
+            file, line, col = m["file"], int(m["line"]), int(m["col"])
+        else:
+            m = _UNPOSITIONED.match(raw)
+            if not m or m["file"] == "poc":
+                continue
+            file, line, col = m["file"], 0, 0
+        sev, msg = m["sev"], m["msg"]
+        if sev == "note" and result:
+            result[-1].notes.append(Note(file, line, col, msg))
+        else:
+            result.append(Diagnostic(file, line, col, sev, msg))
+    return result
+
+
+@dataclass
+class Settings:
+    poc: str = "poc"
+    import_path: list[str] = field(default_factory=list)  # absolute
+    arguments: list[str] = field(default_factory=list)    # e.g. -OC, -strict
+    timeout: float = 60.0
+
+
+@dataclass
+class _ModuleState:
+    path: str
+    key: str            # what the interface was last written from
+    ok: bool
+
+
+@dataclass
+class Result:
+    """One check: the messages for each file they are about (absolute
+    paths), and the files whose interface was written (or tried)."""
+    diagnostics: dict[str, list[Diagnostic]] = field(default_factory=dict)
+    emitted: list[str] = field(default_factory=list)
+    failure: str | None = None  # poc could not be run
+
+
+class PocNotFound(Exception):
+    pass
+
+
+def _hash(*parts: bytes | str) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8", "surrogateescape") if isinstance(p, str) else p)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+class Project:
+    def __init__(self, root: str | None, cache_root: str, settings: Settings):
+        self.root = root
+        self.settings = settings
+        self.open_texts: dict[str, str] = {}  # absolute path -> editor text
+        self.cache_root = cache_root
+        self._modules: dict[str, _ModuleState] = {}
+        self._show_cache: dict[tuple[str, str], str | None] = {}
+        self._configure()
+
+    # -- directories
+
+    def _configure(self) -> None:
+        tag = _hash(self.root or "", self.settings.poc, *self.settings.arguments)[:16]
+        self.base = os.path.join(self.cache_root, tag)
+        self.sym_dir = os.path.join(self.base, "sym")
+        self.scratch = os.path.join(self.base, "scratch-%d" % os.getpid())
+        self.empty_dir = os.path.join(self.scratch, "empty")
+        for d in (self.sym_dir, self.empty_dir):
+            os.makedirs(d, exist_ok=True)
+        self._modules.clear()
+        self._show_cache.clear()
+
+    def reconfigure(self, settings: Settings) -> None:
+        self.close()
+        self.settings = settings
+        self._configure()
+
+    def close(self) -> None:
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def env_import_path(self) -> list[str]:
+        return [d for d in os.environ.get("POC_IMPORT_PATH", "").split(":") if d]
+
+    def search_dirs(self, from_dir: str | None) -> list[str]:
+        """Where a module's source is looked for, as poc looks for it: the
+        importing module's directory (poc's current directory), then the
+        import path."""
+        dirs = [from_dir] if from_dir else []
+        return dirs + self.env_import_path() + self.settings.import_path
+
+    def _path_args(self) -> list[str]:
+        args = ["-clear-import-path", "-import-path", self.sym_dir]
+        for d in self.env_import_path() + self.settings.import_path:
+            args += ["-import-path", d]
+        return args
+
+    # -- texts
+
+    def text_of(self, path: str) -> str | None:
+        if path in self.open_texts:
+            return self.open_texts[path]
+        try:
+            with open(path, "rb") as f:
+                return positions.decode(f.read())
+        except OSError:
+            return None
+
+    def locate(self, module: str, from_dir: str | None) -> str | None:
+        """The source of module, an open one first."""
+        candidates = [os.path.join(d, module + s) for d in self.search_dirs(from_dir)
+                      for s in SOURCE_SUFFIXES]
+        for c in candidates:
+            if os.path.abspath(c) in self.open_texts:
+                return os.path.abspath(c)
+        for c in candidates:
+            if os.path.isfile(c):
+                return os.path.abspath(c)
+        return None
+
+    # -- running poc
+
+    def _run(self, args: list[str], cwd: str) -> subprocess.CompletedProcess:
+        command = [self.settings.poc] + self.settings.arguments + self._path_args() + args
+        try:
+            return subprocess.run(command, cwd=cwd, capture_output=True,
+                                  timeout=self.settings.timeout)
+        except FileNotFoundError as e:
+            raise PocNotFound(self.settings.poc) from e
+
+    def _scratch_copy(self, path: str, text: str, purpose: str) -> str:
+        """text written under path's own file name in a directory of its own."""
+        d = os.path.join(self.scratch, purpose, _hash(path)[:16])
+        os.makedirs(d, exist_ok=True)
+        copy = os.path.join(d, os.path.basename(path))
+        with open(copy, "wb") as f:
+            f.write(positions.encode(text))
+        return copy
+
+    def _collect(self, output: bytes, names: dict[str, str], cwd: str, result: Result) -> None:
+        """Adds poc's messages to result, each under the absolute path of the
+        file it is about; names maps the file names poc was given to it."""
+        for d in parse_output(positions.decode(output)):
+            d.file = self._real(d.file, names, cwd)
+            for note in d.notes:
+                note.file = self._real(note.file, names, cwd)
+            result.diagnostics.setdefault(d.file, []).append(d)
+
+    def _real(self, file: str, names: dict[str, str], cwd: str) -> str:
+        if file in names:
+            return names[file]
+        full = os.path.abspath(os.path.join(cwd, file))
+        return names.get(full, full)
+
+    # -- interfaces
+
+    def _write_interfaces(self, path: str, text: str, result: Result,
+                          chain: tuple[str, ...], done: set[str]) -> None:
+        """Writes the interfaces of the modules path's text imports, those
+        they import first."""
+        header = oberon.parse_header(oberon.tokenize(text))
+        from_dir = os.path.dirname(path)
+        for imp in header.imports:
+            src = self.locate(imp.module, from_dir)
+            if src is None or src in chain or src in done or src == path:
+                continue
+            done.add(src)
+            src_text = self.text_of(src)
+            if src_text is None:
+                continue
+            self._write_interfaces(src, src_text, result, chain + (src,), done)
+            self._emit(src, src_text, result)
+
+    def _dependency_key(self, text: str) -> str:
+        """text, and the interfaces now in the cache of what it imports."""
+        parts: list[bytes | str] = [text]
+        for imp in oberon.parse_header(oberon.tokenize(text)).imports:
+            sym = os.path.join(self.sym_dir, imp.module + ".sym")
+            try:
+                with open(sym, "rb") as f:
+                    parts += [imp.module, f.read()]
+            except OSError:
+                parts += [imp.module, b""]
+        return _hash(*parts)
+
+    def _emit(self, path: str, text: str, result: Result) -> None:
+        key = self._dependency_key(text)
+        state = self._modules.get(path)
+        if state is not None and state.key == key:
+            return
+        if path in self.open_texts:
+            given = self._scratch_copy(path, text, "emit")
+        else:
+            given = path
+        proc = self._run(["-output-dir", self.sym_dir, "-emit-interface", given], self.empty_dir)
+        result.diagnostics.setdefault(path, [])
+        self._collect(proc.stderr, {given: path}, self.empty_dir, result)
+        result.emitted.append(path)
+        self._modules[path] = _ModuleState(path, key, proc.returncode == 0)
+        self._show_cache.clear()
+
+    # -- the commands
+
+    def check(self, path: str) -> Result:
+        """Checks the module at path (its editor text if it is open), first
+        writing the interfaces it needs."""
+        result = Result()
+        text = self.text_of(path)
+        if text is None:
+            result.failure = "cannot read " + path
+            return result
+        try:
+            self._write_interfaces(path, text, result, (path,), set())
+            copy = self._scratch_copy(path, text, "check")
+            cwd = os.path.dirname(copy)
+            proc = self._run(["-check", os.path.basename(copy)], cwd)
+        except PocNotFound as e:
+            result.failure = "poc not found: %s" % e
+            return result
+        except subprocess.TimeoutExpired:
+            result.failure = "poc took longer than %g s" % self.settings.timeout
+            return result
+        result.diagnostics.setdefault(path, [])
+        self._collect(proc.stderr, {os.path.basename(copy): path, copy: path}, cwd, result)
+        if proc.returncode not in (0, 1) and not result.diagnostics[path]:
+            message = positions.decode(proc.stderr).strip() or "poc exited with status %d" % proc.returncode
+            result.diagnostics[path].append(Diagnostic(path, 1, 1, "error", "poc failed: " + message))
+        return result
+
+    def show_module(self, module: str, from_path: str | None) -> str | None:
+        """poc -show-module's text for module, None if poc finds none."""
+        if from_path is not None:
+            text = self.text_of(from_path)
+            if text is not None:
+                try:
+                    self._write_interfaces(from_path, text, Result(), (from_path,), set())
+                except (PocNotFound, subprocess.TimeoutExpired):
+                    return None
+        key = (module, os.path.dirname(from_path) if from_path else "")
+        if key in self._show_cache:
+            return self._show_cache[key]
+        try:
+            proc = self._run(["-show-module", module], self.empty_dir)
+        except (PocNotFound, subprocess.TimeoutExpired):
+            return None
+        shown = positions.decode(proc.stdout) if proc.returncode == 0 else None
+        self._show_cache[key] = shown
+        return shown
+
+
+def declaration_in_interface(interface: str, name: str) -> str | None:
+    """The declaration of name in poc -show-module's text, under the
+    keyword of its section: "PROCEDURE P*(x: INTEGER): INTEGER;" or
+    "CONST\\n  max* = 10;"."""
+    section = None
+    pattern_decl = re.compile(r"^\s+" + re.escape(name) + r"[*-]?\s*[,:=]")
+    pattern_proc = re.compile(r"^\s+PROCEDURE\s*(\([^)]*\)\s*)?" + re.escape(name) + r"[*-]?\s*[(;:]")
+    for line in interface.splitlines():
+        stripped = line.strip()
+        if stripped in ("CONST", "TYPE", "VAR"):
+            section = stripped
+            continue
+        if pattern_proc.match(line):
+            return stripped
+        if pattern_decl.match(line):
+            return "%s %s" % (section, stripped) if section else stripped
+    return None

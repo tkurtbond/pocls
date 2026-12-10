@@ -1,0 +1,75 @@
+# pocls
+
+pocls is a language server (LSP) for Oberon-2 built on `poc`, the
+Peaseblossom Oberon-2 compiler (`~/Repos/Oberon/Peaseblossom`). `PLAN.md`
+is the plan: phase A, a wrapper that runs poc (this code), then phase B,
+changes to poc that let it say what each name refers to, then possibly
+phase C, a server in Oberon-2 linking poc's front end.
+
+## Layout and tests
+
+- `pocls/server.py`: the LSP handlers and the main loop (one thread,
+  `select` with a timeout for the pause before a check).
+- `pocls/poc.py`: runs poc, parses its messages, keeps the interface
+  cache (`Project`).
+- `pocls/oberon.py`: a scanner, not a parser: module header, outline,
+  word at a position. It must never fail on half-typed text.
+- `pocls/positions.py`: columns: poc's (1-based bytes), pocls's (0-based
+  characters), the client's (utf-8 or utf-16, agreed at initialize).
+- `pocls/rpc.py`: Content-Length framing.
+- `tests/`: `unittest`. `make check` runs them all. `test_server.py`
+  runs the real server against the real poc and is skipped without one.
+
+Run one test file with `python3 -m unittest tests.test_oberon`.
+
+## Rules
+
+- **Python standard library only**, Python 3.9 or later: no pygls, no
+  other packages, so pocls installs wherever poc does.
+- **Temporary files go on disk, never in `/tmp`** (a RAM-backed tmpfs on
+  the development machine). The tests use `build/tmp` (or
+  `$POCLS_TEST_TMP`), which `make check` removes afterwards. pocls's own
+  scratch directory is under its cache directory and is removed when it
+  exits.
+- **Do not change Peaseblossom from here without asking.** Changes to poc
+  (phase B) are made in that repository under its own rules: its
+  `AGENTS.md`, checked on its build hosts before a commit and measured on
+  the VAX/VMS guest, because poc must stay as fast and as small there as
+  it is now. `PLAN.md` lists what phase B needs.
+- Use poc as a user would, through its command line; pocls must keep
+  working with an installed poc of the version it was written against or
+  later (0.19.0 now).
+
+## What poc does, as pocls relies on it
+
+Found by running poc 0.19.0; if a newer poc changes any of these, the
+tests should catch it.
+
+- Messages go to standard error as `file:line:column: error: message`,
+  then `file:line:column: note: message` lines that belong to the error
+  before them. A note about no place is `file: note: message`. The run
+  ends with `N error(s)` and exit status 1. Columns are 1-based and count
+  bytes; a tab is one column.
+- `file` is the name poc was given, relative to its current directory, or
+  the path of the file it read.
+- `poc -check X.Mod` writes nothing. It reads the interface (`.sym`) of
+  each imported module and never compiles an imported module's source: a
+  module with no `.sym` gives "unknown imported module", with notes, and
+  its uses are then not checked. So pocls writes the interfaces itself,
+  bottom up, with `poc -output-dir DIR -emit-interface X.Mod`, which
+  prints "semantic OK, wrote DIR/X.sym" on standard output and writes
+  nothing when there are errors.
+- A module is looked for in a library on the library path first, then in
+  the current directory, then on the import path. `POC_IMPORT_PATH`'s
+  directories come before `-import-path`'s, so pocls passes
+  `-clear-import-path` and puts its own cache first.
+- The size model (`-O2`, `-OC`) decides which library interfaces are
+  read, so it is part of the cache's key.
+- `poc -show-module M` prints M's interface, one declaration to a line,
+  indented under `CONST`, `TYPE` and `VAR`, procedures as
+  `PROCEDURE P*(x: INTEGER): INTEGER;` (type-bound ones with their
+  receiver). For an unknown module: "poc: no module M", status 1.
+- One parse error can give many messages (a missing `;` gave nine), and a
+  parse error stops the semantic check. Semantic errors do not stop it.
+- poc does not record what a name refers to, nor where a procedure ends;
+  hence the scanner, and phase B.

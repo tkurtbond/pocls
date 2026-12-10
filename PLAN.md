@@ -1,0 +1,203 @@
+# The plan for pocls
+
+pocls is to be a language server for Oberon-2 that gets everything it
+knows about a program from poc, the Peaseblossom compiler, so that the
+editor and the compiler never disagree. It is built in three phases; each
+is useful on its own, and the later ones are taken only if the earlier
+ones leave something worth having.
+
+- **A.** A server that runs poc as a program and reads what it prints.
+  Nothing in poc changes. (Done: this directory.)
+- **B.** Small changes to poc's front end, and a `-dump-index` mode, so
+  that poc can say what each name refers to; the server from phase A
+  reads the index.
+- **C.** Possibly: a server written in Oberon-2 that links poc's front
+  end and keeps it in memory.
+
+## Phase A: the wrapper
+
+Python 3, standard library only; LSP on standard input and output.
+
+1. **Diagnostics from `poc -check`.** The editor's text is written to a
+   scratch directory under its own file name and checked there, and poc's
+   file names are mapped back. Columns are converted from poc's 1-based
+   bytes to the encoding the client asked for (utf-8 when offered, else
+   utf-16). A message's range runs to the end of the word it points at
+   (`M.x` as a whole). Notes become related information.
+2. **Interfaces of imported modules.** `-check` reads `.sym` files and
+   never compiles imported source, so pocls writes them: for each module
+   imported, it finds the source (open in the editor first, then the
+   importing module's directory, then the import path), does the same for
+   that module's imports, and runs `-emit-interface` into a cache of its
+   own that is first on the import path. A module is redone only when its
+   text, or an interface it imports, has changed; on errors the last good
+   interface stays and the module is not tried again until something
+   changes. Errors found in an imported module are shown in that
+   module's file. Modules with no source (the runtime's, libraries') are
+   left to poc's library path.
+3. **Rechecks.** After an edit, once typing pauses (300 ms), every open
+   module is checked again, the edited one first, since a change to one
+   module can break those that import it.
+4. **Hover** from `poc -show-module` for `M.x` and module names; from
+   the scanner for the module's own names.
+5. **Definition** from the scanner: module names, `M.x` (top-level
+   declarations of M's source), and the module's own names, nearest
+   scope first.
+6. **Outline** from the scanner.
+7. **Configuration**: `.pocls.json`, `initializationOptions`, and
+   `pocls` settings: poc's path, the import path, extra arguments (the
+   size model in particular), the pause, the cache directory.
+
+Still to do in phase A:
+
+- Try it on Peaseblossom's own source (`src/front`, `src/driver`, the
+  runtime) in eglot, and fix what that shows; measure how long a check
+  takes there, with and without the interfaces cached.
+- Workspace folders beyond the first; a project with several import
+  path roots.
+- Library projects: modules compiled with `-library` and found through
+  the library path rather than as source.
+- Cancel a check that a newer edit has made useless (poc runs are short
+  now, so the loop simply finishes the check first).
+- Packaging alongside poc's (Fedora, the BSDs).
+
+What phase A cannot do well, because poc does not say it:
+
+- what a name refers to (definition is a guess by text; references,
+  renaming and completion are not possible);
+- the type of an expression, for hover;
+- where a procedure, record or statement ends, and which names are in
+  scope at a position;
+- more than the first parse error: one missing `;` gives many messages,
+  and a parse error stops the semantic check of the whole module.
+
+## Phase B: changes to poc
+
+These go into Peaseblossom under its own rules (its `AGENTS.md`: checked
+on atla, cymoril, artos and alerik before each commit, and measured on
+the VAX/VMS guest). The rule for every one of them: **with the new flags
+off, poc must compile as fast and in as little memory as it does now, on
+every host and on VAX/VMS.**
+
+### What is needed
+
+1. **Collected diagnostics.** `Diagnostics.Error` writes straight to
+   `Err`. Keep that as the default, and add a mode that also records
+   each message (severity, file, line, column, text) so that
+   `-dump-index` can include them, and so a later server (phase C) can
+   collect them without parsing text. Warnings as a severity, if poc
+   gets any.
+2. **Parser recovery.** Resynchronize at statement and declaration
+   boundaries (`;`, `END`, `ELSE`, `ELSIF`, `UNTIL`, `BEGIN`, `PROCEDURE`,
+   `CONST`, `TYPE`, `VAR`), so that one mistake gives one message, and
+   let the semantic check run on what parsed. This helps every user of
+   poc, not just pocls.
+3. **What each name refers to.** When it resolves a name, the checker
+   knows the `Object` it found but keeps nothing; the back ends look the
+   name up again. Under a flag, record it:
+   - in `DesignatorDesc` and `FieldSelectorDesc` as one pointer field
+     each: they are 28 and 24 bytes in a 32-byte block on VAX/VMS (16-byte
+     granules, 8-byte header, 4-byte pointers under `-OC`), so the field
+     costs no memory there;
+   - not on expression nodes: `BinaryExprNode` fills its block exactly,
+     and a field there would make every one 16 bytes larger. Types of
+     expressions for hover can be recomputed for the one expression asked
+     about instead.
+4. **Ends of things.** AST nodes have a start (`line`, `column`) only.
+   Record the line and column of a procedure's `END`, a record's `END`
+   and a module's `END`, for outline ranges and scopes. A procedure is
+   one node per procedure, so this is cheap; statements need not change.
+5. **`-dump-index`.** After a successful (or recovered) check, write for
+   the module: every declaration (name, kind, export mark, position, end,
+   type as poc prints it in `-show-module`, enclosing scope); every use
+   of a name (position, length, and the declaration it refers to, as
+   module + scope path + name for imported ones); the diagnostics. A
+   simple line-oriented text format, versioned, written by a new module
+   that only the LLVM driver imports.
+
+### What it gives pocls
+
+- exact go to definition, including parameters, record fields,
+  type-bound procedures and names through `WITH` guards;
+- find references and document highlights within a module, and across
+  the open modules and the project's indexed ones;
+- renaming (every reference is known);
+- hover with the declaration and the type;
+- completion after `M.` (from the interface) and of the names in scope;
+- workspace symbols, from the indexes of the project's modules.
+
+### Keeping VAX/VMS as it is
+
+The figures to hold to are those in Peaseblossom's
+`doc/developer/performance-comparisons-after.md` (VAX/VMS guest):
+
+| Run                      | CPU    | Virtual pages | Working set |
+|--------------------------|--------|---------------|-------------|
+| poc compiling itself     | 99.9 s | 29,074        | 24,050      |
+| 400-function module      | 16.36 s| 24,051        | 13,618      |
+| "hello"                  | 0.21 s | –             | –           |
+
+- **Nothing new in the VMS image.** The index writer is a separate module
+  imported only by the LLVM driver; the VMS driver gets a stub, as
+  `src/driver/no-llvm/LLVMBackEnd.Mod` stubs the LLVM back end.
+- **No `.sym` changes.** The interface format stays as it is, so nothing
+  already compiled has to be rebuilt and the VMS reader is untouched.
+- **No new work when the flags are off.** Recording what a name refers
+  to is one pointer store, guarded by a flag tested once per designator;
+  no lists, no tables.
+- **`INTEGER`, never `LONGINT`,** in new code: under `-OC`, `LONGINT`
+  multiplication is a call on the VAX.
+- **The interfaces cache** that persists across `CheckModule` calls must
+  not gain invalidation work on poc's normal path; whatever a
+  long-running server needs (phase C) goes behind its own entry point.
+- `ReleaseModule` already drops each procedure's body once it is
+  generated; the recorded pointers must not keep those bodies alive when
+  the flags are off (they are NIL then).
+- **Measure** each change with `poc-memory.sh` on cymoril, and on the
+  guest with interleaved `vax-stages` and self-compile runs, before and
+  after, as for the earlier performance changes.
+
+### Order
+
+1, 2 and 4 are independent and useful to poc's own users; do them first.
+Then 3 and 5 together, with pocls reading the index as soon as there is
+one (falling back to phase A's guesses for a poc without it, detected
+from `poc -version`).
+
+## Phase C: a native server (maybe)
+
+An Oberon-2 program that imports poc's front-end modules and keeps
+parsed modules and interfaces in memory, so a check after an edit
+re-parses only the edited module.
+
+- **Building it.** poc's front end is not a library, but poc builds
+  whole programs from source on the import path, so the server is built
+  with `poc -OC -import-path .../Peaseblossom/src/front -o pocls X.Mod`.
+  The front end imports only front-end and runtime modules.
+- It needs its own `ParseModuleProc` adapter, as `Poc.Mod` has
+  (`ParseModuleAdapter`), to load imported modules.
+- Library lookup is in `src/driver/Libraries.Mod`, which imports
+  `Version` and the generated `BuildInfo` (from `$BUILD/gen`): either
+  build in Peaseblossom's build tree, or move what the server needs into
+  the front end.
+- **Version coupling.** The server must be built from the same poc
+  source as the poc that wrote the `.sym` files it reads.
+- The front end's global state (the checker's globals, the interfaces
+  cache) must be reset between modules, or made per-session.
+- JSON and the LSP framing would have to be written in Oberon-2.
+- Later, `poc -library` could build the front end as a library that the
+  server links.
+
+Phase C is worth it only if phase B's per-edit cost (a poc run per check
+plus the index) turns out too slow on real projects; phase A's numbers on
+Peaseblossom's own source will say.
+
+## Open questions
+
+- Is a checked module's index wanted for modules that are not open (for
+  references across the project)? That means indexing the whole project
+  in the background, and a place to keep the indexes.
+- Should the index (phase B) replace `-show-module` for hover, or keep
+  both?
+- Which editors matter beyond Emacs (eglot)? Emacs has no Oberon-2 mode
+  in its distribution; one may be needed too.

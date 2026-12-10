@@ -1,0 +1,444 @@
+"""A light scanner for Oberon-2 source, for what pocls needs without poc:
+
+- the module's name and its IMPORT list (aliases included), to find the
+  modules whose interfaces must be written before poc can check it;
+- an outline of its declarations (documentSymbol), and the place a
+  module's top-level name is declared (definition);
+- the identifier, possibly qualified, at a position (hover, definition).
+
+It is not a parser and does not check anything: poc does that. It must
+not fail on text that is being edited, so every rule here gives up
+quietly and keeps going. Positions are (line, column), both 0-based,
+the column a count of characters (Python str indexes) in the line.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+KEYWORDS = frozenset("""
+    ARRAY BEGIN BY CASE CONST DIV DO ELSE ELSIF END EXIT FOR IF IMPORT IN
+    IS LOOP MOD MODULE NIL OF OR POINTER PROCEDURE RECORD REPEAT RETURN
+    THEN TO TYPE UNTIL VAR WHILE WITH
+""".split())
+
+# Statements and types closed by END (a procedure's or the module's own
+# END is told apart by counting these). REPEAT is closed by UNTIL.
+END_OPENERS = frozenset(("IF", "WHILE", "FOR", "LOOP", "CASE", "WITH", "RECORD"))
+
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A numeral: digits (hex digits for H and X), then H, X, or a fraction
+# with an exponent; "1..5" is a range, not a real.
+_NUMBER = re.compile(r"[0-9][0-9A-Fa-f]*(?:[HXhx]|\.(?!\.)[0-9]*(?:[EeDd][+-]?[0-9]+)?)?")
+_TWO_CHAR = (":=", "<=", ">=", "..")
+
+
+@dataclass
+class Token:
+    kind: str  # "ident", "number", "string", "symbol"
+    text: str
+    line: int
+    column: int
+    end_line: int
+    end_column: int
+
+
+def tokenize(text: str) -> list[Token]:
+    """The tokens of text, comments (nested) left out."""
+    tokens: list[Token] = []
+    line, line_start = 0, 0
+    i, n = 0, len(text)
+
+    def advance_to(j: int) -> None:
+        # count the newlines in text[i:j]
+        nonlocal line, line_start
+        k = text.find("\n", i, j)
+        while k >= 0:
+            line += 1
+            line_start = k + 1
+            k = text.find("\n", k + 1, j)
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            line_start = i
+            continue
+        if c in " \t\r\f\v":
+            i += 1
+            continue
+        if text.startswith("(*", i):
+            depth, j = 1, i + 2
+            while j < n and depth > 0:
+                if text.startswith("(*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*)", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            advance_to(j)
+            i = j
+            continue
+        start_line, start_col = line, i - line_start
+        if c == '"' or c == "'":
+            j = text.find(c, i + 1)
+            eol = text.find("\n", i + 1)
+            if eol < 0:
+                eol = n
+            if j < 0 or j > eol:  # unterminated: up to the end of the line
+                j = eol - 1
+            tokens.append(Token("string", text[i:j + 1], start_line, start_col,
+                                start_line, j + 1 - line_start))
+            i = j + 1
+            continue
+        m = _IDENT.match(text, i) if (c.isalpha() or c == "_") else None
+        if m:
+            kind = "ident"
+        else:
+            m = _NUMBER.match(text, i) if c.isdigit() else None
+            kind = "number"
+        if m:
+            tokens.append(Token(kind, m.group(), start_line, start_col,
+                                start_line, m.end() - line_start))
+            i = m.end()
+            continue
+        sym = text[i:i + 2] if text[i:i + 2] in _TWO_CHAR else c
+        tokens.append(Token("symbol", sym, start_line, start_col,
+                            start_line, start_col + len(sym)))
+        i += len(sym)
+    return tokens
+
+
+def is_keyword(tok: Token, word: str | None = None) -> bool:
+    return tok.kind == "ident" and tok.text in KEYWORDS and (word is None or tok.text == word)
+
+
+def is_name(tok: Token) -> bool:
+    return tok.kind == "ident" and tok.text not in KEYWORDS
+
+
+# ---------------------------------------------------------------------------
+# The module header
+
+
+@dataclass
+class Import:
+    alias: str        # the name the importing module uses
+    module: str       # the imported module's real name
+    alias_token: Token
+    module_token: Token
+
+
+@dataclass
+class Header:
+    name: str | None = None
+    name_token: Token | None = None
+    imports: list[Import] = field(default_factory=list)
+
+
+def parse_header(tokens: list[Token]) -> Header:
+    """MODULE name; IMPORT a, b := c; ... as far as it goes."""
+    h = Header()
+    k = 0
+    if k < len(tokens) and is_keyword(tokens[k], "MODULE"):
+        k += 1
+        if k < len(tokens) and is_name(tokens[k]):
+            h.name, h.name_token = tokens[k].text, tokens[k]
+            k += 1
+    while k < len(tokens) and tokens[k].text == ";":
+        k += 1
+    if not (k < len(tokens) and is_keyword(tokens[k], "IMPORT")):
+        return h
+    k += 1
+    while k < len(tokens) and tokens[k].text != ";" and not is_keyword(tokens[k]):
+        if is_name(tokens[k]):
+            first = tokens[k]
+            if k + 2 < len(tokens) and tokens[k + 1].text == ":=" and is_name(tokens[k + 2]):
+                h.imports.append(Import(first.text, tokens[k + 2].text, first, tokens[k + 2]))
+                k += 3
+            else:
+                h.imports.append(Import(first.text, first.text, first, first))
+                k += 1
+        else:
+            k += 1
+    return h
+
+
+# ---------------------------------------------------------------------------
+# The outline
+
+# LSP SymbolKind values
+MODULE_KIND, CLASS_KIND, METHOD_KIND, FUNCTION_KIND = 2, 5, 6, 12
+VARIABLE_KIND, CONSTANT_KIND, STRUCT_KIND = 13, 14, 23
+
+
+@dataclass
+class Symbol:
+    name: str
+    kind: int
+    detail: str
+    start: tuple[int, int]
+    end: tuple[int, int]
+    name_start: tuple[int, int]
+    name_end: tuple[int, int]
+    exported: bool = False
+    children: list["Symbol"] = field(default_factory=list)
+
+    def contains(self, pos: tuple[int, int]) -> bool:
+        return self.start <= pos <= self.end
+
+
+@dataclass
+class _Frame:
+    symbol: Symbol
+    opens: int = 0          # statements and RECORDs open, closed by END
+    depth: int = 0          # ( [ { open
+    section: str | None = None
+    in_body: bool = False
+
+
+def _start(t: Token) -> tuple[int, int]:
+    return (t.line, t.column)
+
+
+def _end(t: Token) -> tuple[int, int]:
+    return (t.end_line, t.end_column)
+
+
+def _skip_group(tokens: list[Token], k: int) -> int:
+    """tokens[k] opens ( or [; the index after the one that closes it."""
+    opener = tokens[k].text
+    closer = ")" if opener == "(" else "]"
+    depth = 0
+    while k < len(tokens):
+        if tokens[k].text == opener:
+            depth += 1
+        elif tokens[k].text == closer:
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return k
+
+
+def _text_of(tokens: list[Token], a: int, b: int) -> str:
+    """tokens[a:b] as one line of text, roughly as written."""
+    out = []
+    prev: Token | None = None
+    for t in tokens[a:b]:
+        if prev is not None and (prev.end_line != t.line or prev.end_column != t.column):
+            if not (t.text in (")", "]", ",", ";", ":") or prev.text in ("(", "[")):
+                out.append(" ")
+        out.append(t.text)
+        prev = t
+    return "".join(out)
+
+
+def outline(tokens: list[Token]) -> Symbol | None:
+    """The module and its declarations: constants, types, variables and
+    procedures, procedures holding their own. None without a MODULE."""
+    if not (len(tokens) >= 2 and is_keyword(tokens[0], "MODULE") and is_name(tokens[1])):
+        return None
+    module = Symbol(tokens[1].text, MODULE_KIND, "MODULE", _start(tokens[0]),
+                    _end(tokens[-1]), _start(tokens[1]), _end(tokens[1]))
+    frames = [_Frame(module)]
+    prev = None  # the text of the previous token, "" for a literal
+    k = 2
+    n = len(tokens)
+    while k < n and frames:
+        t = tokens[k]
+        f = frames[-1]
+        text = t.text if t.kind in ("ident", "symbol") else ""
+        if text in ("(", "[", "{"):
+            f.depth += 1
+        elif text in (")", "]", "}"):
+            f.depth = max(0, f.depth - 1)
+        elif text in ("CONST", "TYPE", "VAR") and not f.in_body and f.opens == 0 and f.depth == 0:
+            f.section = text
+        elif text == "BEGIN" and f.opens == 0 and f.depth == 0:
+            f.in_body, f.section = True, None
+        elif text in END_OPENERS:
+            f.opens += 1
+        elif text == "END":
+            if f.opens > 0:
+                f.opens -= 1
+            else:
+                last = t
+                if k + 1 < n and is_name(tokens[k + 1]):
+                    last = tokens[k + 1]
+                    k += 1
+                f.symbol.end = _end(last)
+                frames.pop()
+                prev = "END"
+                k += 1
+                continue
+        elif (text == "PROCEDURE" and prev in (";", "CONST", "TYPE", "VAR", None)
+              and f.opens == 0 and f.depth == 0 and not f.in_body):
+            k = _procedure(tokens, k, frames)
+            prev = ";"
+            continue
+        elif (is_name(t) and f.section and not f.in_body and f.opens == 0 and f.depth == 0
+              and (prev in (f.section, ";") or (prev == "," and f.section == "VAR"))):
+            _declaration(tokens, k, f)
+        prev = text
+        k += 1
+    for f in frames:  # unfinished, while being edited
+        f.symbol.end = _end(tokens[-1])
+    return module
+
+
+def _procedure(tokens: list[Token], k: int, frames: list[_Frame]) -> int:
+    """tokens[k] is the PROCEDURE of a declaration: adds its Symbol, and a
+    frame for its body unless it is a forward or external declaration.
+    Returns the index after its heading."""
+    start = tokens[k]
+    n = len(tokens)
+    j = k + 1
+    forward = external = False
+    receiver = ""
+    if j < n and tokens[j].text == "^":
+        forward = True
+        j += 1
+    if j < n and tokens[j].text == "[":
+        external = True
+        j = _skip_group(tokens, j)
+    if j < n and tokens[j].text == "(":
+        end = _skip_group(tokens, j)
+        receiver = _text_of(tokens, j, end)
+        j = end
+    if not (j < n and is_name(tokens[j])):
+        return j  # being written
+    name = tokens[j]
+    j += 1
+    exported = j < n and tokens[j].text in ("*", "-")
+    # the heading ends at the ";" outside parentheses
+    depth = 0
+    h = j
+    while h < n:
+        if tokens[h].text == "(":
+            depth += 1
+        elif tokens[h].text == ")":
+            depth -= 1
+        elif depth == 0 and (tokens[h].text == ";" or is_keyword(tokens[h])):
+            break
+        h += 1
+    detail = _text_of(tokens, k, min(h, n))
+    sym = Symbol(name.text, METHOD_KIND if receiver else FUNCTION_KIND, detail,
+                 _start(start), _end(tokens[min(h, n - 1)]), _start(name), _end(name),
+                 exported)
+    frames[-1].symbol.children.append(sym)
+    frames[-1].section = None
+    if not (forward or external):
+        frames.append(_Frame(sym))
+    return h + 1 if h < n and tokens[h].text == ";" else h
+
+
+def _declaration(tokens: list[Token], k: int, f: _Frame) -> None:
+    """tokens[k] names a constant, type or variable in f's section."""
+    name = tokens[k]
+    n = len(tokens)
+    j = k + 1
+    exported = j < n and tokens[j].text in ("*", "-")
+    if exported:
+        j += 1
+    if f.section == "VAR":
+        kind = VARIABLE_KIND
+        # the type follows the ":" after the list of names
+        while j < n and tokens[j].text not in (":", ";") and not is_keyword(tokens[j]):
+            j += 1
+        detail = _text_of(tokens, j + 1, _statement_end(tokens, j + 1)) if j < n and tokens[j].text == ":" else ""
+    else:
+        kind = CONSTANT_KIND if f.section == "CONST" else CLASS_KIND
+        rhs = j + 1 if j < n and tokens[j].text == "=" else j
+        end = _statement_end(tokens, rhs)
+        detail = _text_of(tokens, rhs, end)
+        if f.section == "TYPE" and rhs < n and is_keyword(tokens[rhs], "RECORD"):
+            kind = STRUCT_KIND
+            detail = "RECORD"
+        elif f.section == "TYPE" and rhs < n and is_keyword(tokens[rhs], "POINTER") and detail.endswith("RECORD"):
+            detail = "POINTER TO RECORD"
+    f.symbol.children.append(Symbol(name.text, kind, detail, _start(name), _end(name),
+                                    _start(name), _end(name), exported))
+
+
+def _statement_end(tokens: list[Token], j: int) -> int:
+    """From j, the index of the ";" ending a declaration, outside brackets;
+    for a RECORD, its first token is far enough for a detail."""
+    depth = 0
+    k = j
+    while k < len(tokens):
+        t = tokens[k].text
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+        elif depth == 0 and (t == ";" or t == "RECORD" or (is_keyword(tokens[k]) and t in ("END", "BEGIN", "PROCEDURE", "CONST", "TYPE", "VAR"))):
+            return k + 1 if t == "RECORD" else k
+        k += 1
+    return k
+
+
+def find_top_level(module: Symbol, name: str) -> Symbol | None:
+    for s in module.children:
+        if s.name == name:
+            return s
+    return None
+
+
+def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | None:
+    """name as declared in the innermost procedure around pos that declares
+    it, else at the module's level: a guess by text, not by poc's rules
+    (parameters and record fields are not in the outline)."""
+    chain = [module]
+    node = module
+    while True:
+        inner = next((c for c in node.children
+                      if c.kind in (FUNCTION_KIND, METHOD_KIND) and c.contains(pos)), None)
+        if inner is None:
+            break
+        chain.append(inner)
+        node = inner
+    for scope in reversed(chain):
+        for c in scope.children:
+            if c.name == name:
+                return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The word at a position
+
+
+@dataclass
+class Word:
+    qualifier: str | None   # "M" of "M.x", when there is one
+    name: str
+    start: int              # columns of name in its line
+    end: int
+    on_qualifier: bool = False  # the position is on the qualifier
+
+
+def word_at(line: str, column: int) -> Word | None:
+    """The identifier at or just before column in line, with the
+    identifier before a "." in front of it, or the one after a "." behind
+    it when the position is on the first of the two."""
+    for m in _IDENT.finditer(line):
+        if m.start() <= column <= m.end():
+            break
+    else:
+        return None
+    if line[m.start()].isdigit():
+        return None
+    name, start, end = m.group(), m.start(), m.end()
+    before = line[:start]
+    q = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$", before)
+    if q and not before.rstrip().endswith(".."):
+        return Word(q.group(1), name, start, end)
+    after = re.match(r"\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", line[end:])
+    if after and not line[end:].lstrip().startswith(".."):
+        return Word(name, after.group(1), start, end, on_qualifier=True)
+    return Word(None, name, start, end)

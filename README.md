@@ -1,0 +1,118 @@
+# pocls - a language server for Oberon-2 that uses poc
+
+This software is developed with the aid of AI.
+
+pocls is a language server (LSP) for Oberon-2. It uses `poc`, the
+Peaseblossom Oberon-2 compiler, to check the modules being edited, so an
+editor shows poc's own errors as you type, and it reads the interfaces of
+imported modules from poc.
+
+This is the first of the three phases in `PLAN.md`: a wrapper that runs
+poc. It needs only Python 3.9 or later (no other packages) and an
+installed `poc`; it changes nothing in poc.
+
+## What it does
+
+- **Diagnostics.** Every open module is checked with `poc -check` when it
+  is opened, after each change (once typing pauses) and when it is saved.
+  poc's notes become related information. A module's text in the editor
+  is what is checked, saved or not, and a module that imports it sees
+  that text as well: the interfaces of imported modules whose source is in
+  the project are written by pocls itself, from the editor's text when the
+  module is open. Errors in an imported module that is not open are shown
+  in that module's file.
+- **Hover.** On `M.x`, x's declaration as poc reports M's interface
+  (`poc -show-module`); on a module name, its whole interface; on a name
+  of the module's own, its declaration as written.
+- **Go to definition.** A module name goes to its source; `M.x` goes to
+  x's declaration in M's source; a name of the module's own goes to the
+  declaration nearest the position (by text, so a parameter or a record
+  field is not found).
+- **Outline** (document symbols): constants, types, variables and
+  procedures, nested procedures under the one that holds them.
+
+What it does not do yet (references, completion, renaming, exact
+definitions) needs poc to say what each name refers to; `PLAN.md` says how.
+
+## Installing
+
+    make check                      # optional: runs the tests (needs poc)
+    make install                    # into /usr/local
+    make install PREFIX=$HOME/.local
+
+or run `bin/pocls` straight from this directory. `pocls --version` prints
+the version; `pocls --log FILE` writes a log of what it does, the poc runs
+and their times included.
+
+## Configuration
+
+Settings can be given in three places, each overriding the one before:
+`.pocls.json` in the root of the workspace, the client's
+`initializationOptions`, and the client's `pocls` settings
+(`workspace/didChangeConfiguration`).
+
+| Setting      | Default            | Meaning                                          |
+|--------------|--------------------|--------------------------------------------------|
+| `poc`        | `"poc"`            | the poc to run                                   |
+| `importPath` | `[]`               | directories of source and `.sym` files, relative to the root |
+| `arguments`  | `[]`               | more arguments for poc, e.g. `["-OC", "-strict"]` |
+| `debounceMs` | `300`              | how long typing must pause before a check        |
+| `timeout`    | `60`               | seconds a poc run may take                       |
+| `cacheDir`   | `~/.cache/pocls`   | where interfaces are written (`$XDG_CACHE_HOME/pocls` when set) |
+
+`POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
+(`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides
+which library interfaces poc reads.
+
+For example, a project whose modules are in `src` and `lib`:
+
+    {
+      "importPath": ["src", "lib"],
+      "arguments": ["-OC"]
+    }
+
+## Editors
+
+pocls talks LSP on its standard input and output. Any client that can
+start a server for a file type can use it: start `pocls` for `.Mod` (and
+`.mod`) files, with the language id `oberon`.
+
+### Emacs (eglot)
+
+Emacs has no Oberon mode of its own; with one (or with a mode derived
+from `prog-mode` for `.Mod` files, here `oberon-mode`):
+
+    (with-eval-after-load 'eglot
+      (add-to-list 'eglot-server-programs '(oberon-mode . ("pocls"))))
+    (add-hook 'oberon-mode-hook #'eglot-ensure)
+
+Settings for eglot go in `eglot-workspace-configuration`, e.g. in
+`.dir-locals.el`:
+
+    ((nil . ((eglot-workspace-configuration
+              . (:pocls (:importPath ["src"] :arguments ["-OC"]))))))
+
+### Others
+
+Neovim (0.11 and later):
+
+    vim.lsp.config('pocls', { cmd = { 'pocls' }, filetypes = { 'oberon' },
+                              root_markers = { '.pocls.json', '.git' } })
+    vim.lsp.enable('pocls')
+
+with `vim.filetype.add({ extension = { Mod = 'oberon', mod = 'oberon' } })`.
+
+## Files
+
+- `pocls/server.py`: the LSP requests and notifications.
+- `pocls/poc.py`: running poc, reading its messages, writing interfaces.
+- `pocls/oberon.py`: a light scanner for the module header, the outline
+  and the word at a position.
+- `pocls/positions.py`: columns in poc's, pocls's and the client's counts.
+- `pocls/rpc.py`: JSON-RPC framing.
+- `PLAN.md`: the plan for pocls and for the changes to poc it needs.
+- `AGENTS.md`: notes for whoever (or whatever) works on pocls.
+
+## License
+
+BSD 3-Clause; see `LICENSE`.

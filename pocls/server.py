@@ -1,0 +1,557 @@
+"""The language server: LSP requests and notifications, answered from
+poc (diagnostics, the interfaces of imported modules) and from the
+scanner in oberon.py (outline, the word at a position)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from . import __version__, oberon, poc, positions
+from .rpc import Connection
+
+METHOD_NOT_FOUND = -32601
+INTERNAL_ERROR = -32603
+SERVER_NOT_INITIALIZED = -32002
+INVALID_REQUEST = -32600
+
+_QUALIFIED_REST = re.compile(r"\s*\.\s*[A-Za-z_][A-Za-z0-9_]*")
+
+SEVERITY = {"error": 1, "warning": 2, "note": 3}
+
+
+def uri_to_path(uri: str) -> str | None:
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    return os.path.abspath(unquote(parsed.path))
+
+
+def path_to_uri(path: str) -> str:
+    return Path(path).as_uri()
+
+
+@dataclass
+class Document:
+    uri: str
+    path: str
+    text: str
+    version: int = 0
+
+    def lines(self) -> list[str]:
+        return positions.split_lines(self.text)
+
+
+class Server:
+    def __init__(self, conn: Connection, log=None):
+        self.conn = conn
+        self.log_file = log
+        self.documents: dict[str, Document] = {}  # by URI
+        self.encoding = "utf-16"
+        self.root: str | None = None
+        self.init_options: dict = {}
+        self.client_settings: dict = {}
+        self.settings = poc.Settings()
+        self.debounce = 0.3
+        self.cache_root = ""
+        self.project: poc.Project | None = None
+        self.initialized = False
+        self.shutdown_requested = False
+        self.pending: list[str] = []   # URIs to check, in order
+        self.deadline: float | None = None
+        self.published: set[str] = set()
+        self.warned: set[str] = set()
+
+    # -- output
+
+    def log(self, message: str) -> None:
+        if self.log_file is not None:
+            self.log_file.write("%s %s\n" % (time.strftime("%H:%M:%S"), message))
+            self.log_file.flush()
+
+    def send(self, message: dict) -> None:
+        message["jsonrpc"] = "2.0"
+        self.conn.write_message(message)
+
+    def notify(self, method: str, params) -> None:
+        self.send({"method": method, "params": params})
+
+    def show(self, message: str, kind: int = 1) -> None:
+        """Tells the user once (kind 1 error, 2 warning, 3 info)."""
+        if message not in self.warned:
+            self.warned.add(message)
+            self.notify("window/showMessage", {"type": kind, "message": "pocls: " + message})
+        self.log(message)
+
+    # -- the loop
+
+    def run(self) -> int:
+        while True:
+            timeout = None
+            if self.deadline is not None:
+                timeout = max(0.0, self.deadline - time.monotonic())
+            try:
+                message = self.conn.read_message(timeout)
+            except EOFError:
+                return 0 if self.shutdown_requested else 1
+            if message is not None:
+                if message.get("method") == "exit":
+                    return 0 if self.shutdown_requested else 1
+                self.dispatch(message)
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                self.run_checks()
+
+    def dispatch(self, message: dict) -> None:
+        method = message.get("method")
+        is_request = "id" in message
+        if method is None:  # a response to us; we send no requests
+            return
+        handler = getattr(self, "on_" + method.replace("/", "_").replace("$", "S"), None)
+        params = message.get("params") or {}
+        if is_request and not self.initialized and method != "initialize":
+            self.send({"id": message["id"], "error": {"code": SERVER_NOT_INITIALIZED,
+                                                      "message": "not initialized"}})
+            return
+        if is_request and self.shutdown_requested:
+            self.send({"id": message["id"], "error": {"code": INVALID_REQUEST,
+                                                      "message": "shut down"}})
+            return
+        if handler is None:
+            if is_request:
+                self.send({"id": message["id"], "error": {"code": METHOD_NOT_FOUND,
+                                                          "message": "no " + method}})
+            return
+        try:
+            result = handler(params)
+        except Exception as e:  # keep serving
+            self.log(traceback.format_exc())
+            if is_request:
+                self.send({"id": message["id"], "error": {"code": INTERNAL_ERROR,
+                                                          "message": str(e)}})
+            return
+        if is_request:
+            self.send({"id": message["id"], "result": result})
+
+    # -- settings
+
+    def _apply_settings(self) -> None:
+        merged: dict = {}
+        if self.root is not None:
+            config = os.path.join(self.root, ".pocls.json")
+            try:
+                with open(config, encoding="utf-8") as f:
+                    merged.update(json.load(f))
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as e:
+                self.show("cannot read %s: %s" % (config, e), 2)
+        merged.update(self.init_options)
+        merged.update(self.client_settings)
+
+        base = self.root or os.getcwd()
+
+        def absolute(p: str) -> str:
+            return os.path.normpath(os.path.join(base, os.path.expanduser(p)))
+
+        s = poc.Settings()
+        s.poc = merged.get("poc") or "poc"
+        s.import_path = [absolute(d) for d in merged.get("importPath") or []]
+        s.arguments = [str(a) for a in merged.get("arguments") or []]
+        s.timeout = float(merged.get("timeout") or 60)
+        self.debounce = float(merged.get("debounceMs", 300)) / 1000.0
+        cache = merged.get("cacheDir")
+        if cache:
+            cache_root = absolute(cache)
+        else:
+            xdg = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+            cache_root = os.path.join(xdg, "pocls")
+        self.settings = s
+        if self.project is None or cache_root != self.cache_root:
+            if self.project is not None:
+                self.project.close()
+            self.cache_root = cache_root
+            self.project = poc.Project(self.root, cache_root, s)
+        else:
+            self.project.reconfigure(s)
+        for doc in self.documents.values():
+            self.project.open_texts[doc.path] = doc.text
+        self.log("settings: poc=%s import_path=%s arguments=%s cache=%s"
+                 % (s.poc, s.import_path, s.arguments, self.project.base))
+
+    # -- lifecycle
+
+    def on_initialize(self, params: dict) -> dict:
+        offered = ((params.get("capabilities") or {}).get("general") or {}).get("positionEncodings") or []
+        self.encoding = "utf-8" if "utf-8" in offered else "utf-16"
+        root_uri = params.get("rootUri")
+        folders = params.get("workspaceFolders") or []
+        if not root_uri and folders:
+            root_uri = folders[0].get("uri")
+        if root_uri:
+            self.root = uri_to_path(root_uri)
+        elif params.get("rootPath"):
+            self.root = os.path.abspath(params["rootPath"])
+        options = params.get("initializationOptions") or {}
+        self.init_options = options.get("pocls", options) if isinstance(options, dict) else {}
+        self._apply_settings()
+        self.initialized = True
+        return {
+            "capabilities": {
+                "positionEncoding": self.encoding,
+                "textDocumentSync": {"openClose": True, "change": 1,
+                                     "save": {"includeText": False}},
+                "hoverProvider": True,
+                "definitionProvider": True,
+                "documentSymbolProvider": True,
+            },
+            "serverInfo": {"name": "pocls", "version": __version__},
+        }
+
+    def on_initialized(self, params: dict) -> None:
+        pass
+
+    def on_shutdown(self, params) -> None:
+        self.shutdown_requested = True
+        if self.project is not None:
+            self.project.close()
+        return None
+
+    def on_workspace_didChangeConfiguration(self, params: dict) -> None:
+        settings = params.get("settings")
+        if isinstance(settings, dict):
+            self.client_settings = settings.get("pocls", {}) or {}
+            self._apply_settings()
+            self.schedule(None)
+
+    # -- documents
+
+    def on_textDocument_didOpen(self, params: dict) -> None:
+        item = params["textDocument"]
+        path = uri_to_path(item["uri"])
+        if path is None:
+            return
+        doc = Document(item["uri"], path, item.get("text", ""), item.get("version", 0))
+        self.documents[doc.uri] = doc
+        self.project.open_texts[path] = doc.text
+        self.schedule(doc.uri, at_once=True)
+
+    def on_textDocument_didChange(self, params: dict) -> None:
+        doc = self.documents.get(params["textDocument"]["uri"])
+        if doc is None:
+            return
+        changes = params.get("contentChanges") or []
+        if not changes:
+            return
+        doc.text = changes[-1]["text"]  # the sync is Full
+        doc.version = params["textDocument"].get("version", doc.version)
+        self.project.open_texts[doc.path] = doc.text
+        self.schedule(doc.uri)
+
+    def on_textDocument_didSave(self, params: dict) -> None:
+        uri = params["textDocument"]["uri"]
+        if uri in self.documents:
+            self.schedule(uri, at_once=True)
+
+    def on_textDocument_didClose(self, params: dict) -> None:
+        uri = params["textDocument"]["uri"]
+        doc = self.documents.pop(uri, None)
+        if doc is None:
+            return
+        self.project.open_texts.pop(doc.path, None)
+        if uri in self.pending:
+            self.pending.remove(uri)
+        self.publish(uri, [])
+        self.schedule(None)  # the others see the file again, not the editor's text
+
+    # -- checking
+
+    def schedule(self, uri: str | None, at_once: bool = False) -> None:
+        """Checks every open document soon, uri first."""
+        order = [uri] if uri in self.documents else []
+        order += [u for u in self.pending if u not in order]
+        order += [u for u in self.documents if u not in order]
+        self.pending = order
+        self.deadline = time.monotonic() + (0.0 if at_once else self.debounce)
+
+    def run_checks(self) -> None:
+        self.deadline = None
+        pending, self.pending = self.pending, []
+        for uri in pending:
+            doc = self.documents.get(uri)
+            if doc is None:
+                continue
+            self.check_document(doc)
+
+    def check_document(self, doc: Document) -> None:
+        started = time.monotonic()
+        result = self.project.check(doc.path)
+        self.log("checked %s in %.2f s (interfaces: %s)" % (
+            doc.path, time.monotonic() - started,
+            ", ".join(os.path.basename(p) for p in result.emitted) or "none"))
+        if result.failure:
+            self.show(result.failure)
+            return
+        mine: list[dict] = []
+        for path, diags in result.diagnostics.items():
+            target_is_known = os.path.isfile(path) or path in self.project.open_texts
+            if path == doc.path:
+                mine += [self.to_lsp(d, doc.path) for d in diags]
+            elif path in self.project.open_texts:
+                pass  # its own check publishes its messages
+            elif target_is_known:
+                uri = self.uri_of(path)
+                self.publish(uri, [self.to_lsp(d, path) for d in diags])
+            else:
+                mine += [self.misplaced(d, doc) for d in diags]
+        self.publish(doc.uri, mine)
+
+    def uri_of(self, path: str) -> str:
+        for doc in self.documents.values():
+            if doc.path == path:
+                return doc.uri
+        return path_to_uri(path)
+
+    def publish(self, uri: str, diagnostics: list[dict]) -> None:
+        if not diagnostics and uri not in self.published:
+            return
+        if diagnostics:
+            self.published.add(uri)
+        else:
+            self.published.discard(uri)
+        params = {"uri": uri, "diagnostics": diagnostics}
+        doc = self.documents.get(uri)
+        if doc is not None:
+            params["version"] = doc.version
+        self.notify("textDocument/publishDiagnostics", params)
+
+    # -- positions
+
+    def lines_of(self, path: str) -> list[str]:
+        text = self.project.text_of(path)
+        return positions.split_lines(text) if text is not None else []
+
+    def client_position(self, lines: list[str], line: int, char: int) -> dict:
+        text = lines[line] if 0 <= line < len(lines) else ""
+        return {"line": line, "character": positions.char_to_client(text, char, self.encoding)}
+
+    def client_range(self, lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> dict:
+        return {"start": self.client_position(lines, *start),
+                "end": self.client_position(lines, *end)}
+
+    def poc_range(self, lines: list[str], line: int, column: int) -> dict:
+        """The range of the word poc's 1-based line and byte column are at."""
+        ln = max(0, line - 1)
+        if ln >= len(lines):
+            ln = max(0, len(lines) - 1)
+        text = lines[ln] if lines else ""
+        char = positions.poc_to_char(text, column) if column > 0 else 0
+        end = char + 1
+        word = oberon.word_at(text, char)
+        if word is not None and word.start <= char < word.end:
+            end = word.end
+            if word.on_qualifier:  # M.x as a whole
+                m = _QUALIFIED_REST.match(text, end)
+                end = m.end() if m else end
+        end = min(end, len(text))
+        if end <= char:
+            end = char
+        return self.client_range(lines, (ln, char), (ln, end))
+
+    def to_lsp(self, d: poc.Diagnostic, path: str) -> dict:
+        lines = self.lines_of(path)
+        result = {"range": self.poc_range(lines, d.line, d.column),
+                  "severity": SEVERITY.get(d.severity, 1),
+                  "source": "poc", "message": d.message}
+        related = []
+        for note in d.notes:
+            note_lines = self.lines_of(note.file) if note.file != path else lines
+            if note.line > 0 and note_lines:
+                related.append({"location": {"uri": self.uri_of(note.file),
+                                             "range": self.poc_range(note_lines, note.line, note.column)},
+                                "message": note.message})
+            else:
+                result["message"] += "\n" + note.message
+        if related:
+            result["relatedInformation"] = related
+        return result
+
+    def misplaced(self, d: poc.Diagnostic, doc: Document) -> dict:
+        """A message about a file the client cannot show: put on the IMPORT
+        it is about, if one is named in it, else at the start."""
+        lines = doc.lines()
+        header = oberon.parse_header(oberon.tokenize(doc.text))
+        rng = self.client_range(lines, (0, 0), (0, 0))
+        text = " ".join([d.file, d.message] + [n.message for n in d.notes])
+        for imp in header.imports:
+            if imp.module in text:
+                t = imp.alias_token
+                rng = self.client_range(lines, (t.line, t.column), (t.line, t.end_column))
+                break
+        message = "%s: %s" % (os.path.basename(d.file), d.message)
+        for note in d.notes:
+            message += "\n" + note.message
+        return {"range": rng, "severity": SEVERITY.get(d.severity, 1),
+                "source": "poc", "message": message}
+
+    # -- what is at a position
+
+    def _word(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        if doc is None:
+            return None, None, None
+        lines = doc.lines()
+        line = params["position"]["line"]
+        if not 0 <= line < len(lines):
+            return doc, None, lines
+        char = positions.client_to_char(lines[line], params["position"]["character"], self.encoding)
+        return doc, oberon.word_at(lines[line], char), lines
+
+    def _imports(self, doc: Document) -> dict[str, oberon.Import]:
+        return {imp.alias: imp for imp in oberon.parse_header(oberon.tokenize(doc.text)).imports}
+
+    def _module_source(self, module: str, doc: Document) -> str | None:
+        return self.project.locate(module, os.path.dirname(doc.path))
+
+    def _outline_of(self, path: str) -> oberon.Symbol | None:
+        text = self.project.text_of(path)
+        return oberon.outline(oberon.tokenize(text)) if text is not None else None
+
+    def on_textDocument_hover(self, params: dict) -> dict | None:
+        doc, word, lines = self._word(params)
+        if word is None:
+            return None
+        imports = self._imports(doc)
+        line = params["position"]["line"]
+        rng = self.client_range(lines, (line, word.start), (line, word.end))
+        if word.on_qualifier or (word.qualifier is None and word.name in imports):
+            alias = word.name if not word.on_qualifier else word.qualifier
+            if alias in imports:
+                module = imports[alias].module
+                shown = self.project.show_module(module, doc.path)
+                if shown:
+                    return self._hover(shown.rstrip(), rng)
+                return self._hover("MODULE %s" % module, rng)
+            if word.on_qualifier:
+                word = oberon.Word(None, word.qualifier, word.start, word.end)
+        if word.qualifier is not None and word.qualifier in imports:
+            module = imports[word.qualifier].module
+            shown = self.project.show_module(module, doc.path)
+            decl = poc.declaration_in_interface(shown, word.name) if shown else None
+            if decl is None:
+                source = self._module_source(module, doc)
+                sym = oberon.find_top_level(self._outline_of(source), word.name) if source else None
+                decl = self._describe(sym) if sym else None
+            return self._hover("%s\n(* %s *)" % (decl, module), rng) if decl else None
+        if word.qualifier is None:
+            module = oberon.outline(oberon.tokenize(doc.text))
+            sym = oberon.find_in_scope(module, word.name, (line, word.start)) if module else None
+            if sym is not None:
+                return self._hover(self._describe(sym), rng)
+        return None
+
+    @staticmethod
+    def _describe(sym: oberon.Symbol) -> str:
+        mark = "*" if sym.exported else ""
+        if sym.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND):
+            return sym.detail
+        if sym.kind == oberon.VARIABLE_KIND:
+            return "VAR %s%s: %s" % (sym.name, mark, sym.detail)
+        if sym.kind == oberon.CONSTANT_KIND:
+            return "CONST %s%s = %s" % (sym.name, mark, sym.detail)
+        if sym.kind == oberon.MODULE_KIND:
+            return "MODULE %s" % sym.name
+        return "TYPE %s%s = %s" % (sym.name, mark, sym.detail)
+
+    @staticmethod
+    def _hover(text: str, rng: dict) -> dict:
+        return {"contents": {"kind": "markdown", "value": "```oberon\n%s\n```" % text},
+                "range": rng}
+
+    def on_textDocument_definition(self, params: dict):
+        doc, word, lines = self._word(params)
+        if word is None:
+            return None
+        imports = self._imports(doc)
+        if word.on_qualifier and word.qualifier in imports:
+            return self._module_location(imports[word.qualifier].module, doc)
+        if word.qualifier is None and word.name in imports:
+            return self._module_location(imports[word.name].module, doc)
+        if word.qualifier is not None and word.qualifier in imports:
+            source = self._module_source(imports[word.qualifier].module, doc)
+            if source is None:
+                return None
+            sym = oberon.find_top_level(self._outline_of(source), word.name)
+            return self._symbol_location(source, sym) if sym else None
+        name = word.qualifier if word.on_qualifier else word.name
+        if word.qualifier is None or word.on_qualifier:
+            module = oberon.outline(oberon.tokenize(doc.text))
+            sym = oberon.find_in_scope(module, name, (params["position"]["line"], word.start)) if module else None
+            return self._symbol_location(doc.path, sym) if sym else None
+        return None
+
+    def _module_location(self, module: str, doc: Document):
+        source = self._module_source(module, doc)
+        if source is None:
+            return None
+        text = self.project.text_of(source) or ""
+        header = oberon.parse_header(oberon.tokenize(text))
+        lines = positions.split_lines(text)
+        if header.name_token is not None:
+            t = header.name_token
+            rng = self.client_range(lines, (t.line, t.column), (t.line, t.end_column))
+        else:
+            rng = self.client_range(lines, (0, 0), (0, 0))
+        return {"uri": self.uri_of(source), "range": rng}
+
+    def _symbol_location(self, path: str, sym: oberon.Symbol) -> dict:
+        lines = self.lines_of(path)
+        return {"uri": self.uri_of(path),
+                "range": self.client_range(lines, sym.name_start, sym.name_end)}
+
+    def on_textDocument_documentSymbol(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        if doc is None:
+            return None
+        module = oberon.outline(oberon.tokenize(doc.text))
+        if module is None:
+            return []
+        lines = doc.lines()
+
+        def convert(s: oberon.Symbol) -> dict:
+            out = {"name": s.name + ("*" if s.exported else ""),
+                   "kind": s.kind,
+                   "range": self.client_range(lines, s.start, max(s.end, s.name_end)),
+                   "selectionRange": self.client_range(lines, s.name_start, s.name_end)}
+            if s.detail:
+                out["detail"] = s.detail
+            if s.children:
+                out["children"] = [convert(c) for c in s.children]
+            return out
+
+        return [convert(module)]
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(prog="pocls",
+                                     description="A language server for Oberon-2 that uses poc.")
+    parser.add_argument("--stdio", action="store_true", help="talk on standard input and output (the default)")
+    parser.add_argument("--log", metavar="FILE", help="write a log to FILE")
+    parser.add_argument("--version", action="version", version="pocls " + __version__)
+    args = parser.parse_args(argv)
+    log = open(args.log, "a", encoding="utf-8") if args.log else None
+    server = Server(Connection(sys.stdin.fileno(), sys.stdout.fileno()), log)
+    try:
+        return server.run()
+    finally:
+        if server.project is not None:
+            server.project.close()
+        if log is not None:
+            log.close()

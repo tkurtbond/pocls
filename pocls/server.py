@@ -141,7 +141,8 @@ class Server:
 
     # -- settings
 
-    def _apply_settings(self) -> None:
+    def _apply_settings(self) -> bool:
+        """Reads the settings again; True if they changed."""
         merged: dict = {}
         if self.root is not None:
             config = os.path.join(self.root, ".pocls.json")
@@ -172,6 +173,8 @@ class Server:
         else:
             xdg = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
             cache_root = os.path.join(xdg, "pocls")
+        if self.project is not None and s == self.settings and cache_root == self.cache_root:
+            return False  # as before: keep what is cached
         self.settings = s
         if self.project is None or cache_root != self.cache_root:
             if self.project is not None:
@@ -184,6 +187,7 @@ class Server:
             self.project.open_texts[doc.path] = doc.text
         self.log("settings: poc=%s import_path=%s arguments=%s cache=%s"
                  % (s.poc, s.import_path, s.arguments, self.project.base))
+        return True
 
     # -- lifecycle
 
@@ -227,8 +231,8 @@ class Server:
         settings = params.get("settings")
         if isinstance(settings, dict):
             self.client_settings = settings.get("pocls", {}) or {}
-            self._apply_settings()
-            self.schedule(None)
+            if self._apply_settings():
+                self.schedule(None)
 
     # -- documents
 

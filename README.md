@@ -110,6 +110,8 @@ with `vim.filetype.add({ extension = { Mod = 'oberon', mod = 'oberon' } })`.
   and the word at a position.
 - `pocls/positions.py`: columns in poc's, pocls's and the client's counts.
 - `pocls/rpc.py`: JSON-RPC framing.
+- `tools/try-eglot.el`: drives pocls through eglot in batch Emacs on
+  Peaseblossom's source.
 - `PLAN.md`: the plan for pocls and for the changes to poc it needs.
 - `AGENTS.md`: notes for whoever (or whatever) works on pocls.
 

@@ -48,11 +48,31 @@ Python 3, standard library only; LSP on standard input and output.
    `pocls` settings: poc's path, the import path, extra arguments (the
    size model in particular), the pause, the cache directory.
 
+Tried on Peaseblossom's own source in eglot (Emacs 30.2, batch, driven
+by `tools/try-eglot.el`, with stage 1's import path and `-OC`):
+
+- Parser.Mod and Poc.Mod check clean, as they should. A check of
+  Parser.Mod takes 1.4 s the first time (24 interfaces written, the
+  runtime's from `rtl/llvm` among them) and 0.18 s after; Poc.Mod 1.5 s
+  the first time, 0.5 s after an edit to Parser.Mod (one interface
+  rewritten).
+- An unsaved error shows 0.5 s after the edit (0.3 s of that is the
+  pause). Renaming an exported procedure of Parser.Mod, unsaved, shows
+  both uses in Poc.Mod as errors 1 s later.
+- Hover and definition on `M.x`, module names, local variables and
+  procedures all answered correctly; the outline has the module's 61
+  declarations.
+- Found and fixed: eglot sends `didChangeConfiguration` straight after
+  initialize, which made pocls forget its cache and write every
+  interface twice; settings that have not changed are now ignored.
+
 Still to do in phase A:
 
-- Try it on Peaseblossom's own source (`src/front`, `src/driver`, the
-  runtime) in eglot, and fix what that shows; measure how long a check
-  takes there, with and without the interfaces cached.
+- Keep the cache's keys on disk, so a restarted server does not rewrite
+  every interface (1.4 s on Peaseblossom's front end).
+- Hover on a module name shows the whole interface (Lexer's is about 80
+  lines); perhaps only its procedures and types, or a summary.
+- Try it in an interactive Emacs, with a real Oberon-2 mode.
 - Workspace folders beyond the first; a project with several import
   path roots.
 - Library projects: modules compiled with `-library` and found through

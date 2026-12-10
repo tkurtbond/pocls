@@ -71,6 +71,28 @@ by `tools/try-eglot.el`, with stage 1's import path and `-OC`):
 
 Still to do in phase A:
 
+- Bug: opening many files at once takes time quadratic in their number.
+  `didOpen` calls `schedule(uri, at_once=True)`, which queues every
+  open document, not only the new one, with no pause; `run` then checks
+  them all before reading the next message. So opening n files in a row
+  checks 1 + 2 + ... + n files. Found on 2026-12-10, testing pofltk's
+  `.pocls.json` with a driver that opened all 412 of its `.Mod` files at
+  once. After 30 minutes it had read only the 198th `didOpen`, and was
+  still rechecking the open files over and over, about 660 checks a
+  minute. Opening, checking and closing one file at a time took a few
+  minutes. An editor opening a few files won't notice; restoring a
+  session with many buffers (Emacs' desktop) would. `didClose` likewise
+  rechecks everything that is open. What would fix it:
+  - on `didOpen`, check only the opened document. Other open documents
+    need checking again only if they import it and its text differs from
+    the file on disk, which is what they saw before; even then, only
+    those that import it, and only if its interface has changed;
+  - on `didClose`, the same, the other way round: only importers of a
+    module whose unsaved text differed from the file;
+  - give `didOpen` the pause too, or run checks only when no message is
+    waiting, so a burst of opens is answered with one round of checks.
+  A test: open 100 modules in a row and count the log's `checked` lines
+  (100 now gives 5050).
 - Keep the cache's keys on disk, so a restarted server does not rewrite
   every interface (1.4 s on Peaseblossom's front end).
 - Hover on a module name shows the whole interface (Lexer's is about 80

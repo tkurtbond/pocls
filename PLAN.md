@@ -81,6 +81,32 @@ Still to do in phase A:
 - Library projects: modules compiled with `-library` and found through
   the library path rather than as source. (Definition already falls
   back to a library module's interface, `M.Def`.)
+- Possible: take a module that a library on the library path has from
+  that library, as poc does (its users' guide: "A module a library on
+  the path has is always taken from it, never compiled"). Now pocls
+  writes an interface for any module whose source it finds (in the
+  importing module's directory first), even one poc would take from a
+  library. Found in ova_cg_po (2026-12-10): with ArgParser's directory
+  on the import path, checking `ArgParser.Mod` found the voc-only
+  `Err.Mod` beside it, while the project's modules found the runtime's
+  `Err`, so pocls wrote `Err`'s interface from both, into the one cache.
+  Putting the runtime first on the import path couldn't help, since the
+  importing module's directory comes first. ArgParser now keeps that
+  file in `voc/` (its commit cec086e), but any library with a module
+  that shadows a library's (or the runtime's) has the same trouble.
+  What it would take:
+  - which modules the library path has: the `module` lines of each
+    `.library` manifest in `<dir>/<triple>/<O2|OC>/` of each
+    `-library-path`, `POC_LIBRARY_PATH` and poc's own `../lib/poc`, for
+    the size model in `arguments`; or ask poc, if it can say;
+  - for those, check against the library's interface and never write
+    one from source;
+  - definition could still open a source found on the import path, so
+    going to `Out` or `Fl` still reaches real source; but a source that
+    differs from the library (an older checkout, a voc version like
+    ArgParser's `Err`) would then mislead, so prefer a source found on
+    the import path over one beside the importing module, or fall back
+    to `M.Def` when they disagree.
 - Cancel a check that a newer edit has made useless (poc runs are short
   now, so the loop simply finishes the check first).
 - Packaging alongside poc's (Fedora, the BSDs).

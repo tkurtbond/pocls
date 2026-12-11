@@ -111,23 +111,29 @@ class PocNotFound(Exception):
 INTERFACE_MARK = "(* pocls: "
 
 
-def _remove_stale_scratch(base: str) -> None:
-    """Removes the scratch directories in base of pocls processes that are
-    gone (killed before they could remove their own)."""
+def _remove_stale_scratch(cache_root: str) -> None:
+    """Removes the scratch directories, under any of the cache's keys, of
+    pocls processes that are gone (killed before they could remove their
+    own)."""
     try:
-        names = os.listdir(base)
+        bases = os.listdir(cache_root)
     except OSError:
         return
-    for name in names:
-        m = re.fullmatch(r"scratch-(\d+)", name)
-        if not m or int(m.group(1)) == os.getpid():
-            continue
+    for base in bases:
         try:
-            os.kill(int(m.group(1)), 0)
-        except ProcessLookupError:
-            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+            names = os.listdir(os.path.join(cache_root, base))
         except OSError:
-            pass  # alive, someone else's
+            continue
+        for name in names:
+            m = re.fullmatch(r"scratch-(\d+)", name)
+            if not m or int(m.group(1)) == os.getpid():
+                continue
+            try:
+                os.kill(int(m.group(1)), 0)
+            except ProcessLookupError:
+                shutil.rmtree(os.path.join(cache_root, base, name), ignore_errors=True)
+            except OSError:
+                pass  # alive, someone else's
 
 
 def _file_hash(path: str) -> str | None:
@@ -179,7 +185,7 @@ class Project:
         self.sym_dir = os.path.join(self.base, "sym")
         self.scratch = os.path.join(self.base, "scratch-%d" % os.getpid())
         self.empty_dir = os.path.join(self.scratch, "empty")
-        _remove_stale_scratch(self.base)
+        _remove_stale_scratch(self.cache_root)
         for d in (self.sym_dir, self.empty_dir):
             os.makedirs(d, exist_ok=True)
         self._modules.clear()

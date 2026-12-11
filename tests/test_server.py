@@ -325,6 +325,8 @@ class Scratch(unittest.TestCase):
             dead.wait()
             base = next(Path(cache).iterdir())
             (base / ("scratch-%d" % dead.pid)).mkdir()
+            # as is one under another of the cache's keys (another project)
+            (Path(cache) / "0123456789abcdef" / ("scratch-%d" % dead.pid)).mkdir(parents=True)
             proc = self.start(cache)
             self.assertEqual(self.scratch_dirs(cache), ["scratch-%d" % proc.pid])
             proc.kill()

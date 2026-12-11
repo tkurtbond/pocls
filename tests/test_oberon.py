@@ -108,6 +108,45 @@ class Scanner(unittest.TestCase):
         self.assertIsNone(oberon.outline(oberon.tokenize("")))
         oberon.tokenize('MODULE M; VAR s: ARRAY 4 OF CHAR; BEGIN s := "abc\n END M.')
 
+    def test_declaration_text(self):
+        text = """MODULE M;
+TYPE R* = RECORD a, b*: INTEGER; s: RECORD x: CHAR END; p: PROCEDURE (x: INTEGER): BOOLEAN END;
+  P = POINTER TO RECORD (R) c: SET END;
+CONST k* = 3 * 4;
+PROCEDURE (VAR r: R) Do*(x, y: INTEGER; VAR z: ARRAY OF CHAR): BOOLEAN;
+  VAR i, j: LONGINT; q: P;
+BEGIN RETURN TRUE END Do;
+PROCEDURE ^ F(a: INTEGER);
+END M."""
+        tokens = oberon.tokenize(text)
+
+        def describe(name, kind, nth=0):
+            k = [i for i, t in enumerate(tokens) if t.text == name][nth]
+            return oberon.declaration_text(tokens, k, kind)
+
+        for (name, kind, nth), want in (
+                (("a", "field", 0), "a: INTEGER"),
+                (("b", "field", 0), "b*: INTEGER"),
+                (("s", "field", 0), "s: RECORD"),
+                (("x", "field", 0), "x: CHAR"),
+                (("p", "field", 0), "p: PROCEDURE (x: INTEGER): BOOLEAN"),
+                (("c", "field", 0), "c: SET"),
+                (("R", "type", 0), "TYPE R* = RECORD"),
+                (("P", "type", 0), "TYPE P = POINTER TO RECORD"),
+                (("k", "const", 0), "CONST k* = 3 * 4"),
+                (("r", "param", 0), "VAR r: R"),
+                (("x", "param", 2), "x: INTEGER"),
+                (("y", "param", 0), "y: INTEGER"),
+                (("z", "param", 0), "VAR z: ARRAY OF CHAR"),
+                (("j", "var", 0), "VAR j: LONGINT"),
+                (("q", "var", 0), "VAR q: P"),
+                (("Do", "method", 0),
+                 "PROCEDURE (VAR r: R) Do*(x, y: INTEGER; VAR z: ARRAY OF CHAR): BOOLEAN"),
+                (("F", "proc", 0), "PROCEDURE ^ F(a: INTEGER)")):
+            self.assertEqual(describe(name, kind, nth), want)
+        self.assertIsNone(describe("TRUE", "var"))
+        self.assertIsNone(describe("k", "var"))
+
 
 if __name__ == "__main__":
     unittest.main()

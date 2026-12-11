@@ -513,11 +513,14 @@ class Server:
             target = index.target(entry)
             decl = index.declaration(target) if target is not None else None
             if decl is not None and decl.span is not None:
-                sym = self._symbol_named_at(doc.text, decl.span)
-                if sym is not None:
+                text = self._describe_decl(index, decl)
+                if text is None:
+                    sym = self._symbol_named_at(doc.text, decl.span)
+                    text = self._describe(sym) if sym is not None else None
+                if text is not None:
                     span = entry.span
                     rng = self.client_range(lines, (span.line, span.start), (span.line, span.end))
-                    return self._hover(self._describe(sym), rng)
+                    return self._hover(text, rng)
         imports = self._imports(doc)
         line = params["position"]["line"]
         rng = self.client_range(lines, (line, word.start), (line, word.end))
@@ -563,6 +566,23 @@ class Server:
         if sym.kind == oberon.MODULE_KIND:
             return "MODULE %s" % sym.name
         return "TYPE %s%s = %s" % (sym.name, mark, sym.detail)
+
+    @staticmethod
+    def _describe_decl(index: name_index.Index, decl: name_index.Decl) -> str | None:
+        """decl, from the text around it, with where it is declared when
+        that is in a procedure or a record."""
+        k = index.token_at(decl.span)
+        text = oberon.declaration_text(index.tokens(), k, decl.kind) if k is not None else None
+        if text is None:
+            return None
+        owner = index.decls.get(decl.scope) if decl.scope is not None else None
+        if decl.kind == "param" and owner is not None:
+            text += "\n(* a parameter of %s *)" % owner.name
+        elif decl.kind == "field":
+            text += "\n(* a field of %s *)" % (decl.record or "a record")
+        elif owner is not None:
+            text += "\n(* in %s *)" % owner.name
+        return text
 
     @staticmethod
     def _hover(text: str, rng: dict) -> dict:
@@ -693,13 +713,6 @@ class Server:
         entry = index.entry_at(line, char)
         return (index, entry) if entry is not None else None
 
-    def _indexes(self):
-        """The fresh name index of each open document."""
-        for doc in list(self.documents.values()):
-            index = self.project.index_of(doc.path, doc.text)
-            if index is not None:
-                yield doc, index
-
     def _declaration_location(self, target, doc: Document):
         if target[0] == "local":
             index = self.project.indexes.get(target[1])
@@ -740,13 +753,23 @@ class Server:
         with_declaration = bool((params.get("context") or {}).get("includeDeclaration"))
         result: list[dict] = []
         declared = False
-        for other_doc, other in self._indexes():
-            if target[0] == "local" and other is not index:
-                continue
+        if target[0] == "local":
+            indexes = [(doc.path, index)]
+        else:
+            module = target[1]
+            key = doc.path if module == index.module else self.project.module_key(module, doc.path)
+            indexes = []
+            for path in self.project.users_of(key):
+                other_doc = self.documents.get(self.uri_of(path))
+                other = (self._index(other_doc) if other_doc is not None and other_doc.path == path
+                         else self.project.index_for(path))
+                if other is not None:
+                    indexes.append((path, other))
+        for path, other in indexes:
             for span, is_decl in other.occurrences(target):
                 declared |= is_decl
                 if with_declaration or not is_decl:
-                    result.append(self._span_location(other_doc.path, span))
+                    result.append(self._span_location(path, span))
         if with_declaration and not declared and target[0] == "ext":
             where = self._external_location(target[1], target[2], doc)
             if where is not None:
@@ -829,6 +852,27 @@ class Server:
                  for span, _ in index.occurrences(index.target(decl))]
         return {"changes": {doc.uri: edits}}
 
+    def _procedure_ends(self, doc: Document) -> dict[tuple[int, int], tuple[int, int]]:
+        """From doc's name index, when it has a fresh one: where each
+        procedure whose name starts at a place ends, after its END and the
+        name that follows it."""
+        if self.project is None or not self.project.has_index:
+            return {}
+        index = self.project.index_of(doc.path, doc.text)
+        if index is None:
+            return {}
+        tokens = index.tokens()
+        ends = {}
+        for d in index.decls.values():
+            if d.kind not in ("proc", "method") or d.span is None or d.end is None:
+                continue
+            k = index.token_at(name_index.Span(d.end[0], d.end[1], d.end[1]))
+            if k is None or not oberon.is_keyword(tokens[k], "END"):
+                continue
+            last = tokens[k + 1] if k + 1 < len(tokens) and oberon.is_name(tokens[k + 1]) else tokens[k]
+            ends[(d.span.line, d.span.start)] = (last.end_line, last.end_column)
+        return ends
+
     def on_textDocument_documentSymbol(self, params: dict):
         doc = self.documents.get(params["textDocument"]["uri"])
         if doc is None:
@@ -837,8 +881,11 @@ class Server:
         if module is None:
             return []
         lines = doc.lines()
+        ends = self._procedure_ends(doc)
 
         def convert(s: oberon.Symbol) -> dict:
+            if s.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND) and s.name_start in ends:
+                s.end = ends[s.name_start]
             out = {"name": s.name + ("*" if s.exported else ""),
                    "kind": s.kind,
                    "range": self.client_range(lines, s.start, max(s.end, s.name_end)),

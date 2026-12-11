@@ -75,6 +75,24 @@ END Members.
 """
 
 
+WRAP = """\
+MODULE Wrap;
+IMPORT Lib;
+VAR v*: Lib.T;
+END Wrap.
+"""
+
+FAR = """\
+MODULE Far;
+IMPORT Wrap;
+PROCEDURE Q;
+  VAR i: SET;
+BEGIN i := {}; Wrap.v.a := 1
+END Q;
+END Far.
+"""
+
+
 @unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
     def setUp(self):
@@ -251,11 +269,12 @@ class EndToEnd(unittest.TestCase):
         found = self.request("textDocument/references", {"textDocument": doc, "position": at(4, "total"),
                                                          "context": {"includeDeclaration": True}})
         self.assertEqual(ranges(found), [(2, 16, 21), (4, 6, 11), (4, 15, 20)])
-        # L.P: Lib's declaration, Lib being open, and the use in Uses
+        # L.P: Lib's declaration, Lib being open, the use in Uses, and the
+        # one in Main, which is not open
         found = self.request("textDocument/references", {"textDocument": doc, "position": at(4, "P("),
                                                          "context": {"includeDeclaration": True}})
         self.assertEqual(sorted((loc["uri"], loc["range"]["start"]["line"]) for loc in found),
-                         [(self.lib_uri, 4), (uri, 4)])
+                         sorted([(self.lib_uri, 4), (self.main_uri, 4), (uri, 4)]))
 
         # rename
         edit = self.request("textDocument/rename", {"textDocument": doc, "position": at(2, "n:"),
@@ -345,6 +364,57 @@ class EndToEnd(unittest.TestCase):
                                                          "context": {"includeDeclaration": True}})
         self.assertEqual(sorted((loc["uri"], loc["range"]["start"]["line"]) for loc in found),
                          [(self.lib_uri, 2), (uri, 5)])
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_project(self):
+        """References reach the project's modules that are not open, those
+        that import the module through another too; hover and the outline
+        from the index."""
+        for name, text in (("Wrap.Mod", WRAP), ("Far.Mod", FAR)):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(text)
+        far_uri = Path(self.dir, "Far.Mod").as_uri()
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+        lines = LIB.splitlines()
+        doc = {"uri": self.lib_uri}
+
+        def at(line, word, text=LIB):
+            return {"line": line, "character": text.splitlines()[line].index(word)}
+
+        def places(found):
+            return sorted((loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+                          for loc in found)
+
+        # T's field a: used in Far, through Wrap's v, Far not importing Lib
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(2, "a*"),
+                                                         "context": {"includeDeclaration": True}})
+        self.assertEqual(places(found), sorted([(self.lib_uri, 2, at(2, "a*")["character"]),
+                                       (far_uri, 4, at(4, "a :", FAR)["character"])]))
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(2, "T*"),
+                                                         "context": {"includeDeclaration": False}})
+        self.assertEqual(places(found),
+                         [(Path(self.dir, "Wrap.Mod").as_uri(), 2, at(2, "T;", WRAP)["character"])])
+        # max: in Main, which is not open
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(1, "max"),
+                                                         "context": {"includeDeclaration": False}})
+        self.assertEqual(places(found), [(self.main_uri, 4, at(4, "max", MAIN)["character"])])
+
+        # hover on what the outline does not have: a parameter, a field
+        hover = self.request("textDocument/hover", {"textDocument": doc, "position": at(5, "x ")})
+        self.assertIn("x: INTEGER\n(* a parameter of P *)", hover["contents"]["value"])
+        hover = self.request("textDocument/hover", {"textDocument": doc, "position": at(2, "a*")})
+        self.assertIn("a*: INTEGER\n(* a field of T *)", hover["contents"]["value"])
+        far = {"uri": far_uri}
+        self.open(far_uri, FAR)
+        self.settle(far_uri)
+        hover = self.request("textDocument/hover", {"textDocument": far, "position": at(4, "i", FAR)})
+        self.assertIn("VAR i: SET\n(* in Q *)", hover["contents"]["value"])
+
+        # the outline: a procedure's range ends with the name after its END
+        symbols = self.request("textDocument/documentSymbol", {"textDocument": far})
+        q = next(c for c in symbols[0]["children"] if c["name"] == "Q")
+        self.assertEqual(q["range"]["end"], {"line": 5, "character": 5})
 
     def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""

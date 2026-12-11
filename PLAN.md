@@ -333,7 +333,13 @@ pocls reads the index (`pocls/index.py`) when `poc -help` lists
 `-index`, and keeps phase A's guesses otherwise: exact definition and
 hover, references, document highlights, and rename within a module. A
 member of a record with a path is named across modules as ("ext", M,
-"record.name"), so its references reach the open modules.
+"record.name"). References to what a module declares at its top level,
+its records' members included, reach every module of the project that
+imports it, directly or through others (`Project.users_of`); a module
+that is not open is checked for its index when first needed
+(`Project.index_for`). Hover describes a parameter, a field or a local
+name from its declaration's text; the outline's procedures end where the
+index says.
 
 Open:
 - the merge into Peaseblossom's main. Step 1: the host gate passed on
@@ -346,8 +352,12 @@ Open:
   grows.
 
 Open, in pocls's use of the index:
-- references reach only the open modules, not the project's other
-  modules (see "Open questions");
+- references across the project check each of its modules that can
+  name the target and is not open, the first time, one poc run each,
+  while the editor waits; a big project may want them checked in the
+  background;
+- hover describes a declaration from its text (`oberon.declaration_text`,
+  a guess by the scanner from where the index puts the name);
 - rename is refused for an exported name, an import, a type-bound
   procedure (its overriding and overridden procedures would have to
   change with it; the index does not say which override which), and a
@@ -359,10 +369,8 @@ Open, in pocls's use of the index:
   the duplicate;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
-- hover from the index only for names the scanner's outline has (not
-  parameters or names in a procedure's sections it misses); otherwise
-  phase A's hover;
-- the outline (document symbols) does not use the index's ranges;
+- the outline (document symbols) takes only procedures' ends from the
+  index; what is in it is still the scanner's;
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 
@@ -373,8 +381,35 @@ The order of the work is now:
 2. **Fields and type-bound procedures**, from the selector loop (done
    on the branch, 2026-12-11).
 3. **Parser recovery** (item 2). Until then, a file with a parse error
-   has no index, and pocls keeps its last one and phase A's guesses.
-4. **A module's and a record's `END`** (item 4), if ranges need them.
+   has no index, and pocls falls back on phase A's guesses.
+   Designed 2026-12-11; the full design is in Peaseblossom's `PLAN.md`,
+   item 25, step 3, on the `pocls` branch. In short:
+   - `ExpectToken` and `ExpectIdent` stop swallowing a token that begins
+     or ends a construct (`BEGIN`, `END`, `PROCEDURE`, the section
+     keywords, `ELSE`, `ELSIF`, `UNTIL`, `|`). Today a missing `;` before
+     `BEGIN` eats the `BEGIN`; that one case gives ten messages.
+   - The statement and declaration loops get sync points: a missing `;`
+     between statements is reported and taken as read, and anything
+     else is skipped to the next `;` or stop token.
+   - The parser reports nothing at or before the place of its last
+     error.
+   - Under `-index` only, the check runs after a parse error, so pocls
+     gets an index for what parsed. The checker learns to say nothing
+     about, and not trap on, the parser's placeholders (a NIL name, a
+     NIL expression, a type with no name). The places to fix are found
+     by a fuzz script that deletes or inserts a token at every place in
+     every conformance source.
+   - Seven fixtures' expected output changes, all to fewer messages.
+   - The change is in the front end, so it is in the VMS image: a few
+     hundred bytes, and no work on a module without errors. Measure it
+     as for steps 1 and 2.
+   pocls needs no change for it: it uses an index made with errors as
+   any other. Its test that a parse error gives no index changes.
+4. **A module's and a record's `END`** (item 4), for the outline's
+   ranges. Small: part of the feature that goes to Peaseblossom's main.
+   With it, **2b, which procedure overrides which** (`decl ...
+   overrides ...`), so pocls can rename a type-bound procedure. Main gets
+   steps 1 to 4 and 2b together.
 5. **Collected diagnostics** (item 1), only if phase C happens. pocls
    reads poc's messages well enough as text.
 
@@ -492,9 +527,10 @@ Peaseblossom's own source will say.
 
 ## Open questions
 
-- Is a checked module's index wanted for modules that are not open (for
-  references across the project)? That means indexing the whole project
-  in the background, and a place to keep the indexes.
+- Should the project's indexes be made in the background and kept on
+  disk, so that the first references across a big project do not wait
+  for poc to check each module? Now they are made when first needed and
+  kept while pocls runs.
 - Should the index (phase B) replace `-show-module` for hover, or keep
   both?
 - Which editors matter beyond Emacs (eglot)? Emacs has no Oberon-2 mode

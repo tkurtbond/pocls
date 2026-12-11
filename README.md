@@ -50,9 +50,16 @@ an open module and uses it while the text is the one checked:
   name and a global of the same name are told apart. Definition goes
   from a field or a type-bound procedure (`x.f`, `x.P()`) to its
   declaration, in another module's source too (found by text when that
-  module is not open) or its interface.
-- **Find references**: within the module for its local names; across
-  the open modules for a module's global names.
+  module is not open) or its interface. Hover shows parameters, fields
+  and local names too, saying which procedure or record they belong to.
+- **Find references**: within the module for its local names; for a
+  module's global names, a record's fields and its type-bound
+  procedures, across the project's modules that can name them: those
+  that import the module, directly or through others, in the root
+  directory, the directories of the open modules and on the import path.
+  pocls checks those that are not open the first time it needs them
+  (one `poc -check -index` each), and again only when they change.
+- **Outline**: a procedure ends where poc says it does.
 - **Document highlights**: each place in the module naming the same
   thing.
 - **Rename**, of a name not exported, a field's included, within its

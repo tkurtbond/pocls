@@ -463,6 +463,122 @@ def find_member(tokens: list[Token], record: str, name: str) -> Token | None:
     return None
 
 
+def _type_end(tokens: list[Token], j: int) -> int:
+    """From j, the start of a type in a variable's, a parameter's or a
+    field's declaration, the index after its end: the ";" or ")" that ends
+    it, or the END of the record it is in, outside brackets and records."""
+    depth = records = 0
+    k = j
+    while k < len(tokens):
+        t = tokens[k]
+        if t.text in ("(", "[", "{"):
+            depth += 1
+        elif t.text in (")", "]", "}"):
+            if depth == 0:
+                return k
+            depth -= 1
+        elif is_keyword(t, "RECORD"):
+            records += 1
+        elif is_keyword(t, "END"):
+            if records == 0:
+                return k
+            records -= 1
+        elif depth == 0 and records == 0 and (t.text == ";" or (is_keyword(t) and t.text in (
+                "BEGIN", "CONST", "TYPE", "VAR", "IMPORT", "MODULE"))):
+            return k
+        k += 1
+    return k
+
+
+def _type_text(tokens: list[Token], j: int) -> str:
+    """The type that starts at j, as written; a record's as RECORD alone."""
+    if j < len(tokens) and is_keyword(tokens[j], "RECORD"):
+        return "RECORD"
+    end = _type_end(tokens, j)
+    for k in range(j, end):
+        if is_keyword(tokens[k], "RECORD"):
+            return _text_of(tokens, j, k + 1)
+    return _text_of(tokens, j, end)
+
+
+def declaration_text(tokens: list[Token], k: int, kind: str) -> str | None:
+    """The declaration of the name tokens[k], of kind as poc's index gives
+    it (const type var param field proc method), as Oberon-2 text:
+    "VAR x: T", "x: T" for a field, "VAR x: T" or "x: T" for a parameter
+    by reference or by value, "CONST c = 1", "TYPE T = ...", or a
+    procedure's heading. None when the text around it does not look like
+    one: a guess by text, for names the outline does not have."""
+    n = len(tokens)
+    if not (0 <= k < n and is_name(tokens[k])):
+        return None
+    name = tokens[k]
+    j = k + 1
+    mark = ""
+    if j < n and tokens[j].text in ("*", "-"):
+        mark = tokens[j].text
+        j += 1
+    if kind in ("var", "param", "field"):
+        # the type follows the ":" after the list of names
+        while j < n and (tokens[j].text in (",", "*", "-") or is_name(tokens[j])):
+            j += 1
+        if not (j < n and tokens[j].text == ":"):
+            return None
+        typ = _type_text(tokens, j + 1)
+        if kind == "field":
+            return "%s%s: %s" % (name.text, mark, typ)
+        by_reference = False
+        if kind == "param":
+            b = k - 1
+            while b >= 0 and (tokens[b].text == "," or is_name(tokens[b])):
+                b -= 1
+            by_reference = b >= 0 and is_keyword(tokens[b], "VAR")
+        if kind == "param" and not by_reference:
+            return "%s: %s" % (name.text, typ)
+        return "VAR %s%s: %s" % (name.text, mark, typ)
+    if kind in ("const", "type"):
+        if not (j < n and tokens[j].text == "="):
+            return None
+        word = "CONST" if kind == "const" else "TYPE"
+        if kind == "type":
+            rhs = _type_text(tokens, j + 1)
+        else:
+            rhs = _text_of(tokens, j + 1, _statement_end(tokens, j + 1))
+        return "%s %s%s = %s" % (word, name.text, mark, rhs)
+    if kind in ("proc", "method"):
+        b = k - 1
+        if b >= 0 and tokens[b].text == ")":
+            depth = 0
+            while b >= 0:
+                if tokens[b].text == ")":
+                    depth += 1
+                elif tokens[b].text == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                b -= 1
+            b -= 1
+        if b >= 0 and tokens[b].text == "]":
+            while b >= 0 and tokens[b].text != "[":
+                b -= 1
+            b -= 1
+        if b >= 0 and tokens[b].text == "^":
+            b -= 1
+        if not (b >= 0 and is_keyword(tokens[b], "PROCEDURE")):
+            return None
+        depth = 0
+        h = j
+        while h < n:
+            if tokens[h].text == "(":
+                depth += 1
+            elif tokens[h].text == ")":
+                depth -= 1
+            elif depth == 0 and (tokens[h].text == ";" or is_keyword(tokens[h])):
+                break
+            h += 1
+        return _text_of(tokens, b, h)
+    return None
+
+
 def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | None:
     """name as declared in the innermost procedure around pos that declares
     it, else at the module's level: a guess by text, not by poc's rules

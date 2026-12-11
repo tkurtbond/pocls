@@ -560,6 +560,75 @@ class Project:
         found = self.indexes.get(path)
         return found if found is not None and found.text == text else None
 
+    # -- the project's modules, for references across them
+
+    def sources(self) -> list[str]:
+        """The project's module sources: those in the root, in the
+        directories of the open modules and on the import path (where poc
+        looks for an imported module's source), and the open ones."""
+        dirs = ([self.root] if self.root else []) + [os.path.dirname(p) for p in self.open_texts]
+        dirs += self.env_import_path() + self.settings.import_path
+        found: dict[str, None] = dict.fromkeys(self.open_texts)
+        seen: set[str] = set()
+        for d in dirs:
+            d = os.path.abspath(d)
+            if d in seen:
+                continue
+            seen.add(d)
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(d, name)
+                if name.endswith(SOURCE_SUFFIXES) and os.path.isfile(path):
+                    found.setdefault(path, None)
+        return list(found)
+
+    def module_key(self, module: str, from_path: str | None):
+        """Which module poc takes for module, imported by the module at
+        from_path: ("library", module) for a library's, the path of its
+        source, or ("none", module) when it has none."""
+        if self.library_of(module) is not None:
+            return ("library", module)
+        return self.locate(module, os.path.dirname(from_path) if from_path else None) or ("none", module)
+
+    def users_of(self, key) -> list[str]:
+        """The sources of the project's modules that import the module key
+        (as module_key gives it) directly or through others, and its own
+        source: those that can name what it declares."""
+        imports: dict[str, list] = {}
+        for path in self.sources():
+            text = self.text_of(path)
+            if text is not None:
+                imports[path] = [self.module_key(imp.module, path)
+                                 for imp in oberon.header(text).imports]
+        reached = {key}
+        users = [key] if isinstance(key, str) and key in imports else []
+        grew = True
+        while grew:
+            grew = False
+            for path, keys in imports.items():
+                if path not in reached and any(k in reached for k in keys):
+                    reached.add(path)
+                    users.append(path)
+                    grew = True
+        return users
+
+    def index_for(self, path: str) -> name_index.Index | None:
+        """The name index of the module at path (its editor text if it is
+        open), checking it if the last check was not of this text; its
+        messages are not kept."""
+        text = self.text_of(path)
+        if text is None or not self.has_index:
+            return None
+        found = self.index_of(path, text)
+        if found is None:
+            self.forget_check(path)
+            self.check(path)
+            found = self.index_of(path, text)
+        return found
+
     def show_module(self, module: str, from_path: str | None) -> str | None:
         """poc -show-module's text for module, None if poc finds none."""
         if from_path is not None:

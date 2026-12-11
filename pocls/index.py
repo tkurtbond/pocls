@@ -171,6 +171,16 @@ class Index:
             k -= 1
         return None
 
+    def token_at(self, span: Span) -> int | None:
+        """The index in tokens() of the token that starts at span."""
+        tokens = self._tokens()
+        k = bisect.bisect_left(self._starts, (span.line, span.start))
+        return k if k < len(tokens) and self._starts[k] == (span.line, span.start) else None
+
+    def tokens(self) -> list[oberon.Token]:
+        """The text's tokens."""
+        return self._tokens()
+
     def _token_before(self, span: Span) -> str | None:
         tokens = self._tokens()
         k = bisect.bisect_left(self._starts, (span.line, span.start))

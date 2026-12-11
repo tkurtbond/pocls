@@ -48,8 +48,8 @@ definitions) needs poc to say what each name refers to; `PLAN.md` says how.
 ## Installing
 
     make check                      # optional: runs the tests (needs poc)
-    make install                    # into /usr/local
-    make install PREFIX=$HOME/.local
+    make install                    # into ~/.local (bin/pocls, lib/pocls)
+    sudo make install PREFIX=/usr/local
 
 or run `bin/pocls` straight from this directory. `pocls --version` prints
 the version; `pocls --log FILE` writes a log of what it does, the poc runs

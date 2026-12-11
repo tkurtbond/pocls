@@ -1,7 +1,7 @@
 # pocls: a language server for Oberon-2 that uses poc.
 
 PYTHON ?= python3
-PREFIX ?= /usr/local
+PREFIX ?= $(HOME)/.local
 BINDIR = $(PREFIX)/bin
 LIBDIR = $(PREFIX)/lib/pocls
 

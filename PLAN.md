@@ -295,16 +295,45 @@ base record that `ObjectDesc` and `Types.FieldDesc` both extend. Instead:
   A lookup made twice for one name (`CheckDesignator`, then
   `CheckProcedureValue`) is written once, deduplicated by position.
 
-The index, line by line and versioned. Names are as poc spells them.
-`@L:C` is a declaration in this module, given by its position:
+The index as built (step 1, on Peaseblossom's `pocls` branch, not yet
+merged; Peaseblossom's `reference-guide.md`, section 8, "The name
+index", is the full description). It goes to standard output in place
+of "semantic OK"; messages stay on standard error. `@L:C` is a
+declaration in this module, by its position:
 ```
-poc-index 1 Use
-decl L C kind name exported scope   (kind: const type var proc field method param module)
-use L C length @L:C                 (a name declared in this module)
-use L C length M.name               (an imported one)
-use L C length M.T.field            (a field or type-bound procedure of an imported type)
-end L C                             (a procedure's END, for its range)
+poc-index 1
+decl L C kind name mark scope [module]   (kind: const type var param proc module;
+                                          mark: * - .; scope: @L:C or -)
+decl L C method T.name mark -            (a type-bound procedure of T)
+use L C text @L:C                        (text as written: x or M.x)
+use L C text M.x                         (M the imported module's own name)
+range L C endL endC                      (the procedure named at L C)
 ```
+- A procedure's `L C` is its name's. Any other `L C` is the name's or
+  before it (a receiver's `(`, a `WITH` guard's `WITH`): the name is the
+  first one so spelt at or after it. No length is given.
+- A procedure declared forward is declared at its body; the forward
+  declaration's name is a use of it.
+- A `WITH` guard's narrowed variable is not a declaration: its uses point
+  to the variable narrowed.
+- A module with semantic errors still has an index; one that does not
+  parse has none. Predeclared names are left out.
+- Cost: on atla, checking `SemanticActions.Mod` takes 0.03 s plain and
+  0.08 s with `-index` (7469 lines of index). Checked over all of poc's
+  source: every entry's name is where the contract says (87373 entries).
+
+Open:
+- pocls does not read the index yet: it should when `poc -help` lists
+  `-index`, and keep phase A's guesses otherwise;
+- before the merge into Peaseblossom's main, the measurement on the
+  VAX/VMS guest (below, "Keeping VAX/VMS as it is"); the host gate passed
+  on atla, cymoril, artos and alerik (2026-12-11).
+
+Open, for step 2:
+- uses of fields and type-bound procedures (`x.f`, `x.P()`) are not
+  recorded, nor declarations of fields;
+- a receiver's type name is not recorded as a use;
+- a forward declaration of a type-bound procedure is not written.
 
 The order of the work is now:
 1. **The hook and `-index` for names** (`FindQualified`): declarations

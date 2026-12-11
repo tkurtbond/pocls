@@ -48,7 +48,12 @@ class Output(unittest.TestCase):
         self.assertIsNone(d(INTERFACE, "nothing"))
 
     def test_summary(self):
-        self.assertEqual(poc.summarize_interface(INTERFACE), INTERFACE.rstrip("\n"))
+        self.assertEqual(poc.summarize_interface(INTERFACE),
+                         INTERFACE.rstrip("\n").replace(
+                             "MODULE Lib;",
+                             "MODULE Lib;  (* 1 constant, 1 type, 3 variables, 2 procedures *)", 1))
+        self.assertEqual(poc.summarize_interface("MODULE E;\nEND E.\n"),
+                         "MODULE E;  (* nothing exported *)\nEND E.")
         consts = ["    c%d* = %d;" % (i, i) for i in range(30)]
         procs = ["  PROCEDURE P%d*(x: INTEGER);" % i for i in range(poc.SUMMARY_PROCEDURES + 3)]
         long = "\n".join(["MODULE Big;", "  IMPORT Lib;", "  CONST"] + consts
@@ -56,7 +61,8 @@ class Output(unittest.TestCase):
                             "  VAR", "    n-: INTEGER;"] + procs + ["END Big.", ""])
         names = ", ".join("c%d" % i for i in range(poc.SUMMARY_NAMES))
         self.assertEqual(poc.summarize_interface(long).splitlines(),
-                         ["MODULE Big;", "  IMPORT Lib;",
+                         ["MODULE Big;  (* 30 constants, 2 types, 1 variable, %d procedures *)"
+                          % (poc.SUMMARY_PROCEDURES + 3), "  IMPORT Lib;",
                           "  CONST %s, … (* 30 in all *)" % names,
                           "  TYPE T, U", "  VAR n"] + procs[:poc.SUMMARY_PROCEDURES]
                          + ["  (* and 3 more procedures *)", "END Big."])

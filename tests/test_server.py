@@ -350,6 +350,9 @@ class EndToEnd(unittest.TestCase):
                        cwd=elsewhere, check=True, stdout=subprocess.DEVNULL)
         hover = self.request("textDocument/hover", pos)
         self.assertIn("k*: INTEGER", hover["contents"]["value"])
+        # the first line, all eglot shows in the echo area, says what it exports
+        self.assertEqual(hover["contents"]["value"].splitlines()[1],
+                         "MODULE Later;  (* 1 variable *)")
 
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,

@@ -612,11 +612,41 @@ SUMMARY_PROCEDURES = 20
 _DECLARED = re.compile(r"^\s+(\w+)[*-]?\s*[,:=]")
 
 
+_COUNTED = {"CONST": ("constant", "constants"), "TYPE": ("type", "types"),
+            "VAR": ("variable", "variables")}
+
+
+def count_interface(interface: str) -> str:
+    """How many constants, types, variables and procedures poc
+    -show-module's text declares: "67 constants, 4 types, 4 procedures"."""
+    counts = {"CONST": 0, "TYPE": 0, "VAR": 0, "PROCEDURE": 0}
+    section = None
+    for line in interface.splitlines():
+        stripped = line.strip()
+        if stripped in _COUNTED:
+            section = stripped
+        elif stripped.startswith("PROCEDURE"):
+            section = None
+            counts["PROCEDURE"] += 1
+        elif section is not None and line.startswith("    ") and _DECLARED.match(line):
+            counts[section] += 1
+        elif not line.startswith("    "):
+            section = None
+    words = dict(_COUNTED, PROCEDURE=("procedure", "procedures"))
+    parts = ["%d %s" % (n, words[k][n != 1]) for k, n in counts.items() if n]
+    return ", ".join(parts) if parts else "nothing exported"
+
+
 def summarize_interface(interface: str) -> str:
-    """poc -show-module's text, whole if short; else each CONST, TYPE and
-    VAR section as one line of its names (the first few, and how many),
-    and the procedures' headings (the first SUMMARY_PROCEDURES)."""
+    """poc -show-module's text for a hover. Its first line, all that
+    some clients show at once, also says how many of each kind of name
+    the module exports. The rest is the text whole if short; else each
+    CONST, TYPE and VAR section as one line of its names (the first few,
+    and how many), and the procedures' headings (the first
+    SUMMARY_PROCEDURES)."""
     lines = interface.rstrip("\n").splitlines()
+    if lines and lines[0].startswith("MODULE "):
+        lines[0] += "  (* %s *)" % count_interface(interface)
     if len(lines) <= SUMMARY_LINES:
         return "\n".join(lines)
     out: list[str] = []

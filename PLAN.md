@@ -325,9 +325,10 @@ range L C endL endC                      (the procedure named at L C)
 Open:
 - pocls does not read the index yet: it should when `poc -help` lists
   `-index`, and keep phase A's guesses otherwise;
-- before the merge into Peaseblossom's main, the measurement on the
-  VAX/VMS guest (below, "Keeping VAX/VMS as it is"); the host gate passed
-  on atla, cymoril, artos and alerik (2026-12-11).
+- the merge into Peaseblossom's main. The host gate passed on atla,
+  cymoril, artos and alerik (2026-12-11). The VAX/VMS guest measurement
+  is done (2026-12-11; below, "Keeping VAX/VMS as it is"): no slower,
+  and the extra memory is when the heap grows, not what poc keeps.
 
 Open, for step 2:
 - uses of fields and type-bound procedures (`x.f`, `x.P()`) are not
@@ -373,6 +374,19 @@ The figures to hold to are those in Peaseblossom's
 | poc compiling itself     | 99.9 s | 29,074        | 24,050      |
 | 400-function module      | 16.36 s| 24,051        | 13,618      |
 | "hello"                  | 0.21 s | –             | –           |
+
+Measured on the guest on 2026-12-11, main (352161ea) against the
+`pocls` branch (5d7cc63a), alternated:
+
+- poc compiling itself: 106.2 s against 105.9 s, the medians of three.
+- The 400-function module: 16.12 s against 16.65 s, the last pair. The
+  guest was busy during the other runs.
+- Virtual peak: 28,492 pages against 28,985 (+493), the same in every
+  run. Those pages are not data poc keeps. With `POC_MEMORY_CENSUS`
+  set, the branch had about 3 KB less live data at every module, but
+  its heap grew one more step during the check. The peak depends on
+  when collections happen; the census alone moved it to 28,971 against
+  29,009. Details are in Peaseblossom's `PLAN.md`, item 25.
 
 - **Nothing new in the VMS image.** The index writer is a separate module
   imported only by the LLVM driver; the VMS driver gets a stub, as

@@ -71,6 +71,13 @@ are not held to it: their interfaces are written without it, so a module
 kept to the report can still import one that is not. A `-strict` given
 in `arguments` is taken as `strict`.
 
+The interfaces pocls writes, and what each was written from, are kept
+in the cache directory, so a pocls started again (a new Emacs, eglot
+reconnecting) writes only those whose source, or an interface they
+import, has changed since; a poc reinstalled or rebuilt writes them all
+again. A library on the library path that is rebuilt is not noticed:
+remove the cache directory to start afresh.
+
 `POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
 (`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides
 which library interfaces poc reads.

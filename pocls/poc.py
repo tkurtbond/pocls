@@ -16,6 +16,7 @@ left to poc, which finds them on its library path.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -89,6 +90,7 @@ class _ModuleState:
     path: str
     key: str            # what the interface was last written from
     ok: bool
+    sym: str = ""       # the hash of the interface it wrote, when ok
 
 
 @dataclass
@@ -128,6 +130,29 @@ def _remove_stale_scratch(base: str) -> None:
             pass  # alive, someone else's
 
 
+def _file_hash(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            return _hash(f.read())
+    except OSError:
+        return None
+
+
+def _poc_stamp(poc: str) -> str:
+    """Which poc this is: its file, size and time, so that a poc
+    reinstalled or rebuilt does not trust the interfaces an earlier one
+    wrote. "" if it is not found."""
+    found = shutil.which(poc)
+    if found is None:
+        return ""
+    real = os.path.realpath(found)
+    try:
+        st = os.stat(real)
+    except OSError:
+        return ""
+    return "%s %d %d" % (real, st.st_size, st.st_mtime_ns)
+
+
 def _hash(*parts: bytes | str) -> str:
     h = hashlib.sha256()
     for p in parts:
@@ -159,6 +184,60 @@ class Project:
             os.makedirs(d, exist_ok=True)
         self._modules.clear()
         self._show_cache.clear()
+        self._stamp = _poc_stamp(self.settings.poc)
+        self._modules_dirty = False
+        self._load_modules()
+
+    # -- the cache's keys, kept on disk so that a pocls started again does
+    # not write every interface again. Only interfaces written without
+    # errors are kept (a module with errors is tried again, so that its
+    # messages are seen), each with the hash of the .sym it wrote: one
+    # that another pocls (or another source of the module) has since
+    # replaced is written again.
+
+    def _modules_file(self) -> str:
+        return os.path.join(self.base, "modules.json")
+
+    def _read_modules_file(self) -> dict[str, dict]:
+        try:
+            with open(self._modules_file(), "rb") as f:
+                data = json.loads(f.read())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict) or data.get("version") != 1 or data.get("poc") != self._stamp:
+            return {}
+        modules = data.get("modules")
+        return modules if isinstance(modules, dict) else {}
+
+    def _load_modules(self) -> None:
+        if not self._stamp:
+            return
+        for path, m in self._read_modules_file().items():
+            if isinstance(m, dict) and isinstance(m.get("key"), str) and isinstance(m.get("sym"), str):
+                self._modules[path] = _ModuleState(path, m["key"], True, m["sym"])
+
+    def save_modules(self) -> None:
+        """Writes the keys of the interfaces written since the last time,
+        merged with what other pocls processes using the cache wrote."""
+        if not self._modules_dirty or not self._stamp:
+            return
+        self._modules_dirty = False
+        modules = self._read_modules_file()
+        for path, state in self._modules.items():
+            if state.ok and state.sym:
+                modules[path] = {"key": state.key, "sym": state.sym}
+            else:
+                modules.pop(path, None)
+        new = self._modules_file() + ".new-%d" % os.getpid()
+        try:
+            with open(new, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "poc": self._stamp, "modules": modules}, f)
+            os.replace(new, self._modules_file())
+        except OSError:
+            try:
+                os.remove(new)
+            except OSError:
+                pass
 
     def reconfigure(self, settings: Settings) -> None:
         self.close()
@@ -274,9 +353,12 @@ class Project:
 
     def _emit(self, path: str, text: str, result: Result) -> None:
         key = self._dependency_key(text)
+        name = oberon.parse_header(oberon.tokenize(text)).name
+        sym = os.path.join(self.sym_dir, name + ".sym") if name else None
         state = self._modules.get(path)
         if state is not None and state.key == key:
-            return
+            if not state.ok or sym is None or _file_hash(sym) == state.sym:
+                return
         if path in self.open_texts:
             given = self._scratch_copy(path, text, "emit")
         else:
@@ -285,7 +367,9 @@ class Project:
         result.diagnostics.setdefault(path, [])
         self._collect(proc.stderr, {given: path}, self.empty_dir, result)
         result.emitted.append(path)
-        self._modules[path] = _ModuleState(path, key, proc.returncode == 0)
+        ok = proc.returncode == 0
+        self._modules[path] = _ModuleState(path, key, ok, (_file_hash(sym) or "") if ok and sym else "")
+        self._modules_dirty = True
         self._show_cache.clear()
 
     # -- the commands
@@ -299,7 +383,10 @@ class Project:
             result.failure = "cannot read " + path
             return result
         try:
-            self._write_interfaces(path, text, result, (path,), set())
+            try:
+                self._write_interfaces(path, text, result, (path,), set())
+            finally:
+                self.save_modules()
             copy = self._scratch_copy(path, text, "check")
             cwd = os.path.dirname(copy)
             strict = ["-strict"] if self.settings.strict else []
@@ -324,6 +411,7 @@ class Project:
             if text is not None:
                 try:
                     self._write_interfaces(from_path, text, Result(), (from_path,), set())
+                    self.save_modules()
                 except (PocNotFound, subprocess.TimeoutExpired):
                     return None
         key = (module, os.path.dirname(from_path) if from_path else "")

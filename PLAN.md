@@ -94,8 +94,22 @@ Still to do in phase A:
   opened in one burst, now take 41 s, one check each.
   Still possible: when the text differs, check again only the open
   modules that import it, and only if its interface has changed.
-- Keep the cache's keys on disk, so a restarted server does not rewrite
-  every interface (1.4 s on Peaseblossom's front end).
+- [done] Keep the cache's keys on disk, so a restarted server does not
+  rewrite every interface. `modules.json`, beside the `sym` directory,
+  holds for each module whose interface was written without errors the
+  key it was written from and the hash of the `.sym` it wrote; it is
+  ignored when poc's binary (its path, size and time) is not the one
+  that wrote it. A module whose `.sym` no longer has that hash (replaced
+  by another pocls using the same cache, or written from another source
+  of the module) is written again, which also fixes that case within one
+  server. Modules with errors are not kept, so a restarted server shows
+  their messages again. Two servers share the file by reading it again
+  and merging before each write. On Peaseblossom's front end (`-OC`,
+  stage 1's import path), the first check of Parser.Mod after a restart
+  went from 1.4 s (24 interfaces) to 0.3 s (none). `test_restart`.
+  Not noticed: a library on the library path rebuilt since (its
+  interfaces are not part of the key; see taking a library's modules
+  from the library, below).
 - Hover on a module name shows the whole interface (Lexer's is about 80
   lines); perhaps only its procedures and types, or a summary.
 - Try it in an interactive Emacs, with a real Oberon-2 mode.

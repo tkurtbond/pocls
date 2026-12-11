@@ -46,6 +46,9 @@ class EndToEnd(unittest.TestCase):
                 f.write(text)
         self.main_uri = Path(self.dir, "Main.Mod").as_uri()
         self.lib_uri = Path(self.dir, "Lib.Mod").as_uri()
+        self.start()
+
+    def start(self):
         env = dict(os.environ, POC_IMPORT_PATH="")
         self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls"),
                                       "--log", os.path.join(self.tmp.name, "log")],
@@ -63,6 +66,12 @@ class EndToEnd(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.stop()
+        finally:
+            self.tmp.cleanup()
+
+    def stop(self):
+        try:
             self.request("shutdown", None)
             self.notify("exit", None)
             self.assertEqual(self.proc.wait(10), 0)
@@ -71,7 +80,6 @@ class EndToEnd(unittest.TestCase):
                 self.proc.kill()
             self.proc.stdin.close()
             self.proc.stdout.close()
-            self.tmp.cleanup()
 
     def notify(self, method, params):
         self.conn.write_message({"jsonrpc": "2.0", "method": method, "params": params})
@@ -192,6 +200,42 @@ class EndToEnd(unittest.TestCase):
             self.settle(docs[1][0])
         self.settle(docs[1][0])
         self.assertEqual(len(self.checked()), 2 * n)
+
+    def interfaces(self):
+        """The interfaces written at each check in the log."""
+        with open(os.path.join(self.tmp.name, "log")) as f:
+            return [line.split("(interfaces: ")[1].rstrip(")\n") for line in f
+                    if line.split()[1:2] == ["checked"]]
+
+    def test_restart(self):
+        # a pocls started again does not write again the interfaces an
+        # earlier one wrote, unless what they were written from changed
+        self.open(self.main_uri, MAIN)
+        self.diagnostics(self.main_uri)
+        self.assertEqual(self.interfaces(), ["Lib.Mod"])
+        self.stop()
+        self.start()
+        self.open(self.main_uri, MAIN)
+        self.assertEqual(len(self.diagnostics(self.main_uri)), 1)
+        self.assertEqual(self.interfaces(), ["Lib.Mod", "none"])
+
+        # an interface replaced since (by another pocls) is written again
+        sym = next(Path(self.tmp.name, "cache").glob("*/sym/Lib.sym"))
+        sym.write_bytes(sym.read_bytes() + b"\n")
+        self.stop()
+        self.start()
+        self.open(self.main_uri, MAIN)
+        self.diagnostics(self.main_uri)
+        self.assertEqual(self.interfaces()[-1], "Lib.Mod")
+
+        # as is one whose source changed while no pocls was running
+        self.stop()
+        with open(os.path.join(self.dir, "Lib.Mod"), "w") as f:
+            f.write(LIB.replace("max* = 10", "max* = 11"))
+        self.start()
+        self.open(self.main_uri, MAIN)
+        self.diagnostics(self.main_uri)
+        self.assertEqual(self.interfaces()[-1], "Lib.Mod")
 
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,

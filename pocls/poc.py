@@ -14,6 +14,10 @@ library, as poc takes it, even when its source is found: no interface is
 written for it, and the library's interface is part of the key of each
 module that imports it. Modules with no source found are left to poc as
 well.
+
+A poc whose -help lists -index (Peaseblossom's pocls branch, after
+0.19.0) is asked for its name index with each check; Project.indexes
+keeps the last one for each module (index.py).
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 
+from . import index as name_index
 from . import oberon, positions
 
 # file:line:column: severity: message (Diagnostics.Error, .Note)
@@ -181,6 +186,8 @@ class Project:
         self.cache_root = cache_root
         self._modules: dict[str, _ModuleState] = {}
         self._show_cache: dict[tuple[str, str, str], str] = {}
+        # path -> the name index of its last check that gave one
+        self.indexes: dict[str, name_index.Index] = {}
         self._configure()
 
     # -- directories
@@ -201,6 +208,8 @@ class Project:
         self._interface_cache: dict[str, bool] = {}
         self._checked: dict[str, str] = {}  # path -> what its last check read
         self.library_dirs = self._library_dirs()
+        self.has_index = self._has_index()
+        self.indexes.clear()
         self._load_modules()
 
     # -- libraries
@@ -215,6 +224,16 @@ class Project:
         except (OSError, subprocess.TimeoutExpired):
             return None
         return positions.decode(proc.stdout) if proc.returncode == 0 else None
+
+    def _has_index(self) -> bool:
+        """Whether this poc writes a name index (-check -index)."""
+        try:
+            proc = subprocess.run([self.settings.poc, "-help"], cwd=self.empty_dir,
+                                  capture_output=True, timeout=self.settings.timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        said = positions.decode(proc.stdout + proc.stderr)
+        return re.search(r"^\s*-index\b", said, re.M) is not None
 
     def _library_dirs(self) -> list[str]:
         """Where poc looks for a module in a library, in order: for each
@@ -515,7 +534,8 @@ class Project:
             copy = self._scratch_copy(path, text, "check")
             cwd = os.path.dirname(copy)
             strict = ["-strict"] if self.settings.strict else []
-            proc = self._run(strict + ["-check", os.path.basename(copy)], cwd)
+            indexing = ["-index"] if self.has_index else []
+            proc = self._run(strict + ["-check"] + indexing + [os.path.basename(copy)], cwd)
         except PocNotFound as e:
             result.failure = "poc not found: %s" % e
             return result
@@ -529,7 +549,16 @@ class Project:
             result.diagnostics[path].append(Diagnostic(path, 1, 1, "error", "poc failed: " + message))
         else:
             self._checked[path] = key
+            found = name_index.parse(positions.decode(proc.stdout), text, path) if self.has_index else None
+            if found is not None:
+                found.errors = any(d.severity == "error" for d in result.diagnostics[path])
+                self.indexes[path] = found
         return result
+
+    def index_of(self, path: str, text: str) -> name_index.Index | None:
+        """The name index of path's last check, if it was made from text."""
+        found = self.indexes.get(path)
+        return found if found is not None and found.text == text else None
 
     def show_module(self, module: str, from_path: str | None) -> str | None:
         """poc -show-module's text for module, None if poc finds none."""

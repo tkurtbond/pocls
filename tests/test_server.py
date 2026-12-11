@@ -1,5 +1,6 @@
 """pocls end to end: the server run as the editor runs it, with the real
-poc. Skipped when there is no poc."""
+poc ($POCLS_TEST_POC, else poc on the PATH). Skipped when there is no
+poc; the tests of the name index, when it does not write one (-index)."""
 
 import os
 import shutil
@@ -35,7 +36,33 @@ END Main.
 """
 
 
-@unittest.skipUnless(shutil.which("poc"), "no poc")
+POC = os.environ.get("POCLS_TEST_POC") or "poc"
+
+
+def _has_index() -> bool:
+    try:
+        said = subprocess.run([POC, "-help"], capture_output=True, timeout=30)
+    except OSError:
+        return False
+    return b"-index" in said.stdout + said.stderr
+
+
+HAS_INDEX = bool(shutil.which(POC)) and _has_index()
+
+USES = """\
+MODULE Uses;
+IMPORT L := Lib;
+VAR n: INTEGER; total: INTEGER;
+PROCEDURE Add*(n: INTEGER);
+BEGIN total := total + n + L.P(L.max)
+END Add;
+BEGIN
+  n := 1; Add(n)
+END Uses.
+"""
+
+
+@unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = temporary_directory()
@@ -60,7 +87,7 @@ class EndToEnd(unittest.TestCase):
             "processId": os.getpid(), "rootUri": Path(self.dir).as_uri(),
             "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]}},
             "initializationOptions": {"cacheDir": os.path.join(self.tmp.name, "cache"),
-                                      "debounceMs": 50}})
+                                      "debounceMs": 50, "poc": shutil.which(POC)}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
         self.notify("initialized", {})
 
@@ -93,6 +120,18 @@ class EndToEnd(unittest.TestCase):
             if m.get("id") == self.next_id:
                 self.assertNotIn("error", m)
                 return m["result"]
+            self.notifications.append(m)
+
+    def request_error(self, method, params):
+        """The error answering a request that fails."""
+        self.next_id += 1
+        self.conn.write_message({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        while True:
+            m = self.conn.read_message(30)
+            self.assertIsNotNone(m, "no answer to " + method)
+            if m.get("id") == self.next_id:
+                self.assertIn("error", m)
+                return m["error"]
             self.notifications.append(m)
 
     def diagnostics(self, uri):
@@ -165,6 +204,78 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.diagnostics(self.lib_uri), [])
         ds = self.diagnostics(self.main_uri)
         self.assertEqual(len(ds), 1, ds)
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_index(self):
+        uses = USES
+        uri = Path(self.dir, "Uses.Mod").as_uri()
+        self.open(self.lib_uri, LIB)
+        self.open(uri, uses)
+        self.settle(uri)
+        self.assertFalse(any(m.get("method") == "textDocument/publishDiagnostics"
+                             and m["params"]["uri"] == uri for m in self.notifications))
+        lines = uses.splitlines()
+        doc = {"uri": uri}
+
+        def at(line, word, nth=0):
+            column = -1
+            for _ in range(nth + 1):
+                column = lines[line].index(word, column + 1)
+            return {"line": line, "character": column}
+
+        def ranges(locations):
+            return sorted((loc["range"]["start"]["line"], loc["range"]["start"]["character"],
+                           loc["range"]["end"]["character"]) for loc in locations)
+
+        # the n in Add is its parameter, which the scanner cannot tell
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(4, "n ")})
+        self.assertEqual((where["uri"], where["range"]["start"]), (uri, at(3, "n:")))
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(7, "n")})
+        self.assertEqual(where["range"]["start"], at(2, "n:"))
+        # the module's n: declared, and used twice in the body; not Add's
+        marks = self.request("textDocument/documentHighlight", {"textDocument": doc, "position": at(7, "n")})
+        self.assertEqual(ranges(marks), [(2, 4, 5), (7, 2, 3), (7, 14, 15)])
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(4, "total"),
+                                                         "context": {"includeDeclaration": True}})
+        self.assertEqual(ranges(found), [(2, 16, 21), (4, 6, 11), (4, 15, 20)])
+        # L.P: Lib's declaration, Lib being open, and the use in Uses
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(4, "P("),
+                                                         "context": {"includeDeclaration": True}})
+        self.assertEqual(sorted((loc["uri"], loc["range"]["start"]["line"]) for loc in found),
+                         [(self.lib_uri, 4), (uri, 4)])
+
+        # rename
+        edit = self.request("textDocument/rename", {"textDocument": doc, "position": at(2, "n:"),
+                                                    "newName": "count"})
+        self.assertEqual(ranges({"range": e["range"]} for e in edit["changes"][uri]),
+                         [(2, 4, 5), (7, 2, 3), (7, 14, 15)])
+        self.assertTrue(all(e["newText"] == "count" for e in edit["changes"][uri]))
+        prepared = self.request("textDocument/prepareRename", {"textDocument": doc, "position": at(4, "n ")})
+        self.assertEqual(prepared["placeholder"], "n")
+        for position, name, why in ((at(2, "n:"), "total", "already a name"),
+                                    (at(2, "n:"), "INTEGER", "predeclared"),
+                                    (at(2, "n:"), "2x", "not an identifier"),
+                                    (at(4, "P("), "Q", "another module"),
+                                    (at(3, "Add"), "Sum", "exported")):
+            error = self.request_error("textDocument/rename", {"textDocument": doc, "position": position,
+                                                               "newName": name})
+            self.assertIn(why, error["message"])
+
+        # a request just after an edit is answered from the new text
+        edited = uses.replace("  n := 1; Add(n)", "  Add(n); n := 1")
+        self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2},
+                                               "contentChanges": [{"text": edited}]})
+        lines = edited.splitlines()
+        marks = self.request("textDocument/documentHighlight", {"textDocument": doc, "position": at(7, "n")})
+        self.assertEqual(ranges(marks), [(2, 4, 5), (7, 6, 7), (7, 10, 11)])
+        # a text that does not parse has no index: the scanner answers
+        self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 3},
+                                               "contentChanges": [{"text": edited.replace("VAR n", "VAR n,")}]})
+        error = self.request_error("textDocument/rename", {"textDocument": doc, "position": at(7, "n"),
+                                                           "newName": "m"})
+        self.assertIn("no index", error["message"])
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(7, "n")})
+        self.assertEqual(where["range"]["start"], {"line": 2, "character": 4})
 
     def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""
@@ -294,7 +405,7 @@ class EndToEnd(unittest.TestCase):
         def build(text):
             with open(os.path.join(libdir, "Greet.Mod"), "w") as f:
                 f.write(text)
-            subprocess.run(["poc", "-library", "greet", "Greet.Mod"], cwd=libdir, check=True,
+            subprocess.run([POC, "-library", "greet", "Greet.Mod"], cwd=libdir, check=True,
                            env=dict(os.environ, POC_IMPORT_PATH=""))
 
         build(greet)
@@ -346,7 +457,7 @@ class EndToEnd(unittest.TestCase):
         with open(os.path.join(elsewhere, "Later.Mod"), "w") as f:
             f.write("MODULE Later;\nVAR k*: INTEGER;\nEND Later.\n")
         [sym_dir] = Path(self.tmp.name, "cache").glob("*/sym")
-        subprocess.run(["poc", "-output-dir", str(sym_dir), "-emit-interface", "Later.Mod"],
+        subprocess.run([POC, "-output-dir", str(sym_dir), "-emit-interface", "Later.Mod"],
                        cwd=elsewhere, check=True, stdout=subprocess.DEVNULL)
         hover = self.request("textDocument/hover", pos)
         self.assertIn("k*: INTEGER", hover["contents"]["value"])
@@ -363,7 +474,7 @@ class EndToEnd(unittest.TestCase):
             os.makedirs(src, exist_ok=True)
             with open(os.path.join(src, "Given.Mod"), "w") as f:
                 f.write(text)
-            subprocess.run(["poc", "-output-dir", out, "-emit-interface", "Given.Mod"],
+            subprocess.run([POC, "-output-dir", out, "-emit-interface", "Given.Mod"],
                            cwd=src, check=True, stdout=subprocess.DEVNULL)
             os.remove(os.path.join(src, "Given.Mod"))
 
@@ -433,7 +544,7 @@ class EndToEnd(unittest.TestCase):
                              and m["params"]["uri"] == where["uri"] for m in self.notifications))
 
 
-@unittest.skipUnless(shutil.which("poc"), "no poc")
+@unittest.skipUnless(shutil.which(POC), "no poc")
 class Scratch(unittest.TestCase):
     def start(self, cache):
         proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls")],
@@ -442,7 +553,7 @@ class Scratch(unittest.TestCase):
         conn = Connection(proc.stdout.fileno(), proc.stdin.fileno())
         conn.write_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "processId": os.getpid(), "rootUri": Path(self.tmp.name).as_uri(), "capabilities": {},
-            "initializationOptions": {"cacheDir": cache}}})
+            "initializationOptions": {"cacheDir": cache, "poc": shutil.which(POC)}}})
         self.assertEqual(conn.read_message(30)["id"], 1)
         return proc
 

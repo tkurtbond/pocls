@@ -16,9 +16,15 @@ phase C, a server in Oberon-2 linking poc's front end.
   word at a position. It must never fail on half-typed text.
 - `pocls/positions.py`: columns: poc's (1-based bytes), pocls's (0-based
   characters), the client's (utf-8 or utf-16, agreed at initialize).
+- `pocls/index.py`: reads poc's name index (`poc -check -index`, in
+  pocls's `-check` when `poc -help` lists `-index`) and finds each
+  name's place in the text.
 - `pocls/rpc.py`: Content-Length framing.
 - `tests/`: `unittest`. `make check` runs them all. `test_server.py`
-  runs the real server against the real poc and is skipped without one.
+  runs the real server against the real poc and is skipped without one;
+  `POCLS_TEST_POC` names another poc to run, e.g. one with `-index`
+  (`test_index` is skipped without it). Give one with its libraries:
+  Peaseblossom's `build/bin/poc`, not `build/stage2/bin/poc`.
 
 Run one test file with `python3 -m unittest tests.test_oberon`.
 

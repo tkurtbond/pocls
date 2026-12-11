@@ -1,6 +1,8 @@
 """The language server: LSP requests and notifications, answered from
-poc (diagnostics, the interfaces of imported modules) and from the
-scanner in oberon.py (outline, the word at a position)."""
+poc (diagnostics, the interfaces of imported modules, and, from a poc
+that writes one, the name index: what each name refers to) and from the
+scanner in oberon.py (outline, the word at a position, and what a name
+refers to when there is no index made from the text as it is)."""
 
 from __future__ import annotations
 
@@ -15,12 +17,31 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from . import __version__, oberon, poc, positions
+from . import index as name_index
 from .rpc import Connection
 
 METHOD_NOT_FOUND = -32601
 INTERNAL_ERROR = -32603
 SERVER_NOT_INITIALIZED = -32002
 INVALID_REQUEST = -32600
+REQUEST_FAILED = -32803
+
+
+class RequestFailed(Exception):
+    """A request that cannot be done, for the reason given (the client
+    shows it)."""
+
+
+# Names poc declares itself (SymbolTable), SYSTEM's among them: a rename
+# never makes one of them.
+PREDECLARED = frozenset("""
+    ABS ADDRESS ADR ASH ASSERT BIT BOOLEAN BYTE CAP CARD CARD16 CARD32 CARD64
+    CARD8 CARDINAL CHAR CHR COPY DEC ENTIER EXCL FALSE GET HALT HUGECARD
+    HUGEINT INC INCL INT16 INT32 INT64 INT8 INTEGER LEN LONG LONGCARD LONGINT
+    LONGREAL LSH MAX MIN MOVE NEW ODD ORD PTR PUT REAL ROT SET SET32 SET64
+    SHORT SHORTCARD SHORTINT SIZE SYSTEM TRUE VAL
+""".split())
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _QUALIFIED_REST = re.compile(r"\s*\.\s*[A-Za-z_][A-Za-z0-9_]*")
 
@@ -139,6 +160,11 @@ class Server:
             return
         try:
             result = handler(params)
+        except RequestFailed as e:
+            if is_request:
+                self.send({"id": message["id"], "error": {"code": REQUEST_FAILED,
+                                                          "message": str(e)}})
+            return
         except Exception as e:  # keep serving
             self.log(traceback.format_exc())
             if is_request:
@@ -228,6 +254,9 @@ class Server:
                 "hoverProvider": True,
                 "definitionProvider": True,
                 "documentSymbolProvider": True,
+                "referencesProvider": True,
+                "documentHighlightProvider": True,
+                "renameProvider": {"prepareProvider": True},
             },
             "serverInfo": {"name": "pocls", "version": __version__},
         }
@@ -289,6 +318,7 @@ class Server:
         if doc is None:
             return
         self.project.open_texts.pop(doc.path, None)
+        self.project.indexes.pop(doc.path, None)
         if uri in self.pending:
             self.pending.remove(uri)
         self.publish(uri, [])
@@ -477,6 +507,17 @@ class Server:
         doc, word, lines = self._word(params)
         if word is None:
             return None
+        found = self._entry(doc, params)
+        if found is not None:
+            index, entry = found
+            target = index.target(entry)
+            decl = index.declaration(target) if target is not None else None
+            if decl is not None and decl.span is not None:
+                sym = self._symbol_named_at(doc.text, decl.span)
+                if sym is not None:
+                    span = entry.span
+                    rng = self.client_range(lines, (span.line, span.start), (span.line, span.end))
+                    return self._hover(self._describe(sym), rng)
         imports = self._imports(doc)
         line = params["position"]["line"]
         rng = self.client_range(lines, (line, word.start), (line, word.end))
@@ -532,6 +573,14 @@ class Server:
         doc, word, lines = self._word(params)
         if word is None:
             return None
+        found = self._entry(doc, params)
+        if found is not None:
+            index, entry = found
+            target = index.target(entry)
+            if target is not None:
+                where = self._declaration_location(target, doc)
+                if where is not None:
+                    return where
         imports = self._imports(doc)
         imp = self._import_at(doc, params["position"]["line"], word) if word.qualifier is None else None
         if imp is not None:
@@ -541,18 +590,29 @@ class Server:
         if word.qualifier is None and word.name in imports:
             return self._module_location(imports[word.name].module, doc)
         if word.qualifier is not None and word.qualifier in imports:
-            module = imports[word.qualifier].module
-            source = self._module_source(module, doc)
-            if source is None:
-                return self._interface_location(module, doc, word.name)
-            sym = oberon.find_top_level(self._outline_of(source), word.name)
-            return self._symbol_location(source, sym) if sym else None
+            return self._external_location(imports[word.qualifier].module, word.name, doc)
         name = word.qualifier if word.on_qualifier else word.name
         if word.qualifier is None or word.on_qualifier:
             module = oberon.outline(oberon.tokenize(doc.text))
             sym = oberon.find_in_scope(module, name, (params["position"]["line"], word.start)) if module else None
             return self._symbol_location(doc.path, sym) if sym else None
         return None
+
+    def _external_location(self, module: str, name: str, doc: Document):
+        """Where module declares name: in its source, by its index when it
+        has a fresh one, else by the scanner; or in its interface."""
+        if module == "SYSTEM":
+            return None
+        source = self._module_source(module, doc)
+        if source is None:
+            return self._interface_location(module, doc, name)
+        text = self.project.text_of(source)
+        index = self.project.index_of(source, text) if text is not None else None
+        decl = index.declaration(("ext", module, name)) if index is not None else None
+        if decl is not None and decl.span is not None:
+            return self._span_location(source, decl.span)
+        sym = oberon.find_top_level(self._outline_of(source), name)
+        return self._symbol_location(source, sym) if sym else None
 
     def _module_location(self, module: str, doc: Document):
         source = self._module_source(module, doc)
@@ -593,6 +653,178 @@ class Server:
         lines = self.lines_of(path)
         return {"uri": self.uri_of(path),
                 "range": self.client_range(lines, sym.name_start, sym.name_end)}
+
+    # -- what poc's name index says
+
+    def _index(self, doc: Document) -> name_index.Index | None:
+        """doc's name index, if one was made from its text as it is; a check
+        waiting for the pause after typing is done now."""
+        if self.project is None or not self.project.has_index:
+            return None
+        found = self.project.index_of(doc.path, doc.text)
+        if found is None and doc.uri in self.pending:
+            self.pending.remove(doc.uri)
+            if not self.pending:
+                self.deadline = None
+            self.check_document(doc)
+            found = self.project.index_of(doc.path, doc.text)
+        return found
+
+    def _entry(self, doc: Document | None, params: dict):
+        """(index, the declaration or use whose name is at the position), or
+        None."""
+        if doc is None:
+            return None
+        index = self._index(doc)
+        if index is None:
+            return None
+        lines = doc.lines()
+        line = params["position"]["line"]
+        if not 0 <= line < len(lines):
+            return None
+        char = positions.client_to_char(lines[line], params["position"]["character"], self.encoding)
+        entry = index.entry_at(line, char)
+        return (index, entry) if entry is not None else None
+
+    def _indexes(self):
+        """The fresh name index of each open document."""
+        for doc in list(self.documents.values()):
+            index = self.project.index_of(doc.path, doc.text)
+            if index is not None:
+                yield doc, index
+
+    def _declaration_location(self, target, doc: Document):
+        if target[0] == "local":
+            index = self.project.indexes.get(target[1])
+            decl = index.declaration(target) if index is not None else None
+            if decl is not None and decl.kind == "module":
+                # an import: its module, not the IMPORT list
+                module = decl.module or decl.name
+                return None if module == "SYSTEM" else self._module_location(module, doc)
+            return self._span_location(target[1], decl.span) if decl and decl.span else None
+        return self._external_location(target[1], target[2], doc)
+
+    def _span_location(self, path: str, span: name_index.Span) -> dict:
+        lines = self.lines_of(path)
+        return {"uri": self.uri_of(path),
+                "range": self.client_range(lines, (span.line, span.start), (span.line, span.end))}
+
+    @staticmethod
+    def _symbol_named_at(text: str, span: name_index.Span) -> oberon.Symbol | None:
+        """The outline's symbol whose name is at span."""
+        module = oberon.outline(oberon.tokenize(text))
+        todo = [module] if module else []
+        while todo:
+            sym = todo.pop()
+            if sym.name_start == (span.line, span.start):
+                return sym
+            todo += sym.children
+        return None
+
+    def on_textDocument_references(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        found = self._entry(doc, params)
+        if found is None:
+            return None
+        index, entry = found
+        target = index.target(entry)
+        if target is None:
+            return None
+        with_declaration = bool((params.get("context") or {}).get("includeDeclaration"))
+        result: list[dict] = []
+        declared = False
+        for other_doc, other in self._indexes():
+            if target[0] == "local" and other is not index:
+                continue
+            for span, is_decl in other.occurrences(target):
+                declared |= is_decl
+                if with_declaration or not is_decl:
+                    result.append(self._span_location(other_doc.path, span))
+        if with_declaration and not declared and target[0] == "ext":
+            where = self._external_location(target[1], target[2], doc)
+            if where is not None:
+                result.insert(0, where)
+        return result
+
+    def on_textDocument_documentHighlight(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        found = self._entry(doc, params)
+        if found is None:
+            return None
+        index, entry = found
+        target = index.target(entry)
+        if target is None:
+            return None
+        lines = doc.lines()
+        return [{"range": self.client_range(lines, (span.line, span.start), (span.line, span.end)),
+                 "kind": 1}
+                for span, _ in index.occurrences(target)]
+
+    def _renamable(self, doc: Document | None, params: dict):
+        """(index, the declaration to rename, the entry at the position);
+        RequestFailed, saying why, for a name pocls will not rename."""
+        if doc is None:
+            raise RequestFailed("pocls does not have this document")
+        if not self.project.has_index:
+            raise RequestFailed("renaming needs a poc that writes a name index (-index)")
+        if self._index(doc) is None:
+            raise RequestFailed("poc has no index of this text yet (does it parse?)")
+        found = self._entry(doc, params)
+        if found is None:
+            raise RequestFailed("no name declared in this module here")
+        index, entry = found
+        if index.errors:
+            raise RequestFailed("poc finds errors in this module: fix them first")
+        target = index.target(entry)
+        decl = index.declaration(target) if target is not None else None
+        if decl is None:
+            raise RequestFailed("%s is declared in another module" % entry.text
+                                if isinstance(entry, name_index.Use) else "not a name pocls can rename")
+        if decl.kind not in ("const", "type", "var", "param", "proc"):
+            raise RequestFailed("pocls cannot rename %s %s yet" % (
+                "a type-bound procedure" if decl.kind == "method" else "an import", decl.name))
+        if decl.mark != ".":
+            raise RequestFailed("%s is exported: other modules may use it" % decl.name)
+        if decl.kind == "param":
+            owner = index.decls.get(decl.scope) if decl.scope else None
+            if owner is not None and owner.kind == "method":
+                raise RequestFailed("pocls cannot rename a type-bound procedure's parameter yet")
+            if owner is not None and any(index.is_forward(u) for u in index.uses
+                                         if u.local == owner.at):
+                raise RequestFailed("%s has a forward declaration, whose parameters "
+                                    "poc's index does not give" % owner.name)
+        if decl.kind == "type" and any(d.kind == "method" and d.receiver == decl.name
+                                       for d in index.decls.values()):
+            raise RequestFailed("%s is a receiver's type, which poc's index does not give yet"
+                                % decl.name)
+        if decl.span is None:
+            raise RequestFailed("poc's index does not say where %s is" % decl.name)
+        return index, decl, entry
+
+    def on_textDocument_prepareRename(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        _, decl, entry = self._renamable(doc, params)
+        span = entry.span
+        return {"range": self.client_range(doc.lines(), (span.line, span.start), (span.line, span.end)),
+                "placeholder": decl.name}
+
+    def on_textDocument_rename(self, params: dict):
+        doc = self.documents.get(params["textDocument"]["uri"])
+        index, decl, _ = self._renamable(doc, params)
+        new = params.get("newName") or ""
+        if not _IDENTIFIER.match(new):
+            raise RequestFailed("%r is not an identifier" % new)
+        if new in oberon.KEYWORDS or new in PREDECLARED:
+            raise RequestFailed("%s is a keyword or a predeclared name" % new)
+        if new == decl.name:
+            return None
+        if any(t.kind == "ident" and t.text == new for t in oberon.tokenize(doc.text)):
+            raise RequestFailed("%s is already a name in this module" % new)
+        lines = doc.lines()
+        edits = [{"range": self.client_range(lines, (span.line, span.start), (span.line, span.end)),
+                  "newText": new}
+                 for span, _ in index.occurrences(index.target(decl))]
+        return {"changes": {doc.uri: edits}}
 
     def on_textDocument_documentSymbol(self, params: dict):
         doc = self.documents.get(params["textDocument"]["uri"])

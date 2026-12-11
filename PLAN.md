@@ -322,13 +322,29 @@ range L C endL endC                      (the procedure named at L C)
   0.08 s with `-index` (7469 lines of index). Checked over all of poc's
   source: every entry's name is where the contract says (87373 entries).
 
+pocls reads the index (`pocls/index.py`) when `poc -help` lists
+`-index`, and keeps phase A's guesses otherwise: exact definition and
+hover, references, document highlights, and rename within a module.
+
 Open:
-- pocls does not read the index yet: it should when `poc -help` lists
-  `-index`, and keep phase A's guesses otherwise;
 - the merge into Peaseblossom's main. The host gate passed on atla,
   cymoril, artos and alerik (2026-12-11). The VAX/VMS guest measurement
   is done (2026-12-11; below, "Keeping VAX/VMS as it is"): no slower,
   and the extra memory is when the heap grows, not what poc keeps.
+
+Open, in pocls's use of the index:
+- references reach only the open modules, not the project's other
+  modules (see "Open questions");
+- rename is refused for an exported name, an import, a type-bound
+  procedure, a parameter of a type-bound or forward-declared procedure,
+  and a type used as a receiver: the index does not hold enough (step 2)
+  or the edit would reach other modules;
+- hover from the index only for names the scanner's outline has (not
+  parameters or names in a procedure's sections it misses); otherwise
+  phase A's hover;
+- the outline (document symbols) does not use the index's ranges;
+- an index is kept only while the text is the one checked; after an
+  edit, a request waiting on a check runs the check at once.
 
 Open, for step 2:
 - uses of fields and type-bound procedures (`x.f`, `x.P()`) are not

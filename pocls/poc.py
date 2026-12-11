@@ -597,6 +597,57 @@ def _interface_declarations(interface: str, name: str):
             yield i, line, section, m.start(2)
 
 
+SUMMARY_LINES = 24   # an interface this long or shorter is shown whole
+SUMMARY_NAMES = 8    # names listed for each CONST, TYPE or VAR section
+SUMMARY_PROCEDURES = 20
+
+_DECLARED = re.compile(r"^\s+(\w+)[*-]?\s*[,:=]")
+
+
+def summarize_interface(interface: str) -> str:
+    """poc -show-module's text, whole if short; else each CONST, TYPE and
+    VAR section as one line of its names (the first few, and how many),
+    and the procedures' headings (the first SUMMARY_PROCEDURES)."""
+    lines = interface.rstrip("\n").splitlines()
+    if len(lines) <= SUMMARY_LINES:
+        return "\n".join(lines)
+    out: list[str] = []
+    section: list | None = None   # [keyword, names]
+    procedures = 0
+
+    def close() -> None:
+        nonlocal section
+        if section is not None:
+            keyword, names = section
+            shown = ", ".join(names[:SUMMARY_NAMES])
+            if len(names) > SUMMARY_NAMES:
+                shown += ", \u2026 (* %d in all *)" % len(names)
+            out.append("  %s %s" % (keyword, shown))
+            section = None
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped in ("CONST", "TYPE", "VAR"):
+            close()
+            section = [stripped, []]
+            continue
+        if section is not None:
+            m = _DECLARED.match(line)
+            if m and line.startswith("    "):
+                section[1].append(m.group(1))
+                continue
+            close()
+        if stripped.startswith("PROCEDURE"):
+            procedures += 1
+            if procedures > SUMMARY_PROCEDURES:
+                continue
+        elif stripped.startswith("END ") and procedures > SUMMARY_PROCEDURES:
+            out.append("  (* and %d more procedures *)" % (procedures - SUMMARY_PROCEDURES))
+        out.append(line)
+    close()
+    return "\n".join(out)
+
+
 def declaration_in_interface(interface: str, name: str) -> str | None:
     """The declaration of name in poc -show-module's text, under the
     keyword of its section: "PROCEDURE P*(x: INTEGER): INTEGER;" or

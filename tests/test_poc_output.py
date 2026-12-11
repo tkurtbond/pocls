@@ -47,6 +47,20 @@ class Output(unittest.TestCase):
         self.assertEqual(d(INTERFACE, "M"), "PROCEDURE (VAR self: T) M*();")
         self.assertIsNone(d(INTERFACE, "nothing"))
 
+    def test_summary(self):
+        self.assertEqual(poc.summarize_interface(INTERFACE), INTERFACE.rstrip("\n"))
+        consts = ["    c%d* = %d;" % (i, i) for i in range(30)]
+        procs = ["  PROCEDURE P%d*(x: INTEGER);" % i for i in range(poc.SUMMARY_PROCEDURES + 3)]
+        long = "\n".join(["MODULE Big;", "  IMPORT Lib;", "  CONST"] + consts
+                         + ["  TYPE", "    T* = RECORD a*: INTEGER END;", "    U* = POINTER TO T;",
+                            "  VAR", "    n-: INTEGER;"] + procs + ["END Big.", ""])
+        names = ", ".join("c%d" % i for i in range(poc.SUMMARY_NAMES))
+        self.assertEqual(poc.summarize_interface(long).splitlines(),
+                         ["MODULE Big;", "  IMPORT Lib;",
+                          "  CONST %s, … (* 30 in all *)" % names,
+                          "  TYPE T, U", "  VAR n"] + procs[:poc.SUMMARY_PROCEDURES]
+                         + ["  (* and 3 more procedures *)", "END Big."])
+
     def test_declaration_position(self):
         d = poc.declaration_position
         lines = INTERFACE.splitlines()

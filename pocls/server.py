@@ -482,16 +482,11 @@ class Server:
         rng = self.client_range(lines, (line, word.start), (line, word.end))
         imp = self._import_at(doc, line, word) if word.qualifier is None else None
         if imp is not None:
-            shown = self.project.show_module(imp.module, doc.path)
-            return self._hover(shown.rstrip() if shown else "MODULE %s" % imp.module, rng)
+            return self._module_hover(imp.module, doc, rng)
         if word.on_qualifier or (word.qualifier is None and word.name in imports):
             alias = word.name if not word.on_qualifier else word.qualifier
             if alias in imports:
-                module = imports[alias].module
-                shown = self.project.show_module(module, doc.path)
-                if shown:
-                    return self._hover(shown.rstrip(), rng)
-                return self._hover("MODULE %s" % module, rng)
+                return self._module_hover(imports[alias].module, doc, rng)
             if word.on_qualifier:
                 word = oberon.Word(None, word.qualifier, word.start, word.end)
         if word.qualifier is not None and word.qualifier in imports:
@@ -509,6 +504,11 @@ class Server:
             if sym is not None:
                 return self._hover(self._describe(sym), rng)
         return None
+
+    def _module_hover(self, module: str, doc: Document, rng: dict) -> dict:
+        """A module's interface, summed up when it is long."""
+        shown = self.project.show_module(module, doc.path)
+        return self._hover(poc.summarize_interface(shown) if shown else "MODULE %s" % module, rng)
 
     @staticmethod
     def _describe(sym: oberon.Symbol) -> str:

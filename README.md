@@ -26,8 +26,10 @@ installed `poc`; it changes nothing in poc.
   whose text, or an interface they read, has changed: an edit inside a
   procedure body checks that module alone.
 - **Hover.** On `M.x`, x's declaration as poc reports M's interface
-  (`poc -show-module`); on a module name, its whole interface; on a name
-  of the module's own, its declaration as written.
+  (`poc -show-module`); on a module name, its interface, summed up when
+  it is long (each CONST, TYPE and VAR section as a line of names, and
+  the procedures' headings); on a name of the module's own, its
+  declaration as written.
 - **Go to definition.** A module name goes to its source; `M.x` goes to
   x's declaration in M's source; a name of the module's own goes to the
   declaration nearest the position (by text, so a parameter or a record

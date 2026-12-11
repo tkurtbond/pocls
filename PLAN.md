@@ -123,8 +123,13 @@ Still to do in phase A:
   went from 1.4 s (24 interfaces) to 0.3 s (none). `test_restart`.
   A library rebuilt since is noticed too: its interfaces are part of
   the key (below).
-- Hover on a module name shows the whole interface (Lexer's is about 80
-  lines); perhaps only its procedures and types, or a summary.
+- [done] Hover on a module name showed the whole interface (Lexer's is 80
+  lines, SyntaxTree's 116). An interface longer than 24 lines is now
+  summed up (`poc.summarize_interface`): MODULE and IMPORT as they are,
+  each CONST, TYPE and VAR section as one line of its first 8 names and
+  how many there are, and the headings of the first 20 procedures. Lexer
+  is 9 lines, SyntaxTree 5; hover on `M.x` still gives x's whole
+  declaration.
 - [done] Try it in an interactive Emacs, with a real Oberon-2 mode
   (MELPA's oberon.el, through oberon-mode-tweaks' `oberon-pocls.el`).
   In daily use it found two bugs:

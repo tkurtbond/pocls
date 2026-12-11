@@ -103,6 +103,9 @@ class Result:
     diagnostics: dict[str, list[Diagnostic]] = field(default_factory=dict)
     emitted: list[str] = field(default_factory=list)
     failure: str | None = None  # poc could not be run
+    # nothing the check reads has changed since the last one: poc was not
+    # run, and the module's own messages are those of that check
+    unchanged: bool = False
 
 
 class PocNotFound(Exception):
@@ -196,6 +199,7 @@ class Project:
         self._stamp = _poc_stamp(self.settings.poc)
         self._modules_dirty = False
         self._interface_cache: dict[str, bool] = {}
+        self._checked: dict[str, str] = {}  # path -> what its last check read
         self.library_dirs = self._library_dirs()
         self._load_modules()
 
@@ -406,29 +410,53 @@ class Project:
     # -- interfaces
 
     def _write_interfaces(self, path: str, text: str, result: Result,
-                          chain: tuple[str, ...], done: set[str]) -> None:
+                          chain: tuple[str, ...], done: set[str],
+                          read: dict[str, str] | None = None) -> None:
         """Writes the interfaces of the modules path's text imports, those
-        they import first."""
-        header = oberon.parse_header(oberon.tokenize(text))
+        they import first. read, if given, gets the interface file poc will
+        read for each module imported, directly or not."""
+        header = oberon.header(text)
         from_dir = os.path.dirname(path)
         for imp in header.imports:
-            if self.library_of(imp.module) is not None:
-                continue  # poc takes it from the library
+            library = self.library_of(imp.module)
+            if library is not None:  # poc takes it from the library
+                if read is not None:
+                    read.setdefault(imp.module, os.path.join(library, imp.module + ".sym"))
+                continue
             src = self.locate(imp.module, from_dir)
+            if read is not None and imp.module not in read:
+                read[imp.module] = self._sym_of(imp.module, src, from_dir)
             if src is None or src in chain or src in done or src == path:
                 continue
             done.add(src)
             src_text = self.text_of(src)
             if src_text is None:
                 continue
-            self._write_interfaces(src, src_text, result, chain + (src,), done)
+            self._write_interfaces(src, src_text, result, chain + (src,), done, read)
             self._emit(src, src_text, result)
+
+    def _sym_of(self, module: str, src: str | None, from_dir: str) -> str:
+        """The interface poc reads for module: the one pocls writes when
+        its source is found, else a .sym on the search path (a module given
+        without its source), else none (the cache's, which is not there)."""
+        cached = os.path.join(self.sym_dir, module + ".sym")
+        if src is not None:
+            return cached
+        for d in self.search_dirs(from_dir):
+            given = os.path.join(d, module + ".sym")
+            if os.path.isfile(given):
+                return given
+        return cached
+
+    def forget_check(self, path: str) -> None:
+        """The next check of path runs poc even if nothing has changed."""
+        self._checked.pop(path, None)
 
     def _dependency_key(self, text: str) -> str:
         """text, and the interfaces of what it imports: a library's, or those
         now in the cache."""
         parts: list[bytes | str] = [text]
-        for imp in oberon.parse_header(oberon.tokenize(text)).imports:
+        for imp in oberon.header(text).imports:
             sym = os.path.join(self.library_of(imp.module) or self.sym_dir, imp.module + ".sym")
             try:
                 with open(sym, "rb") as f:
@@ -439,7 +467,7 @@ class Project:
 
     def _emit(self, path: str, text: str, result: Result) -> None:
         key = self._dependency_key(text)
-        name = oberon.parse_header(oberon.tokenize(text)).name
+        name = oberon.header(text).name
         sym = os.path.join(self.sym_dir, name + ".sym") if name else None
         state = self._modules.get(path)
         if state is not None and state.key == key:
@@ -468,11 +496,20 @@ class Project:
         if text is None:
             result.failure = "cannot read " + path
             return result
+        read: dict[str, str] = {}
         try:
             try:
-                self._write_interfaces(path, text, result, (path,), set())
+                self._write_interfaces(path, text, result, (path,), set(), read)
             finally:
                 self.save_modules()
+            parts: list[bytes | str] = [text, str(self.settings.strict)]
+            for module in sorted(read):
+                parts += [module, read[module], _file_hash(read[module]) or ""]
+            key = _hash(*parts)
+            if self._checked.get(path) == key:
+                result.unchanged = True
+                return result
+            self._checked.pop(path, None)
             copy = self._scratch_copy(path, text, "check")
             cwd = os.path.dirname(copy)
             strict = ["-strict"] if self.settings.strict else []
@@ -488,6 +525,8 @@ class Project:
         if proc.returncode not in (0, 1) and not result.diagnostics[path]:
             message = positions.decode(proc.stderr).strip() or "poc exited with status %d" % proc.returncode
             result.diagnostics[path].append(Diagnostic(path, 1, 1, "error", "poc failed: " + message))
+        else:
+            self._checked[path] = key
         return result
 
     def show_module(self, module: str, from_path: str | None) -> str | None:

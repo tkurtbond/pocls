@@ -22,7 +22,9 @@ installed `poc`; it changes nothing in poc.
   module is open. Errors in an imported module that is not open are shown
   in that module's file. A module that a library on poc's library path
   has is taken from the library, as poc takes it, even when its source is
-  in the project.
+  in the project. After an edit, poc runs again only on the open modules
+  whose text, or an interface they read, has changed: an edit inside a
+  procedure body checks that module alone.
 - **Hover.** On `M.x`, x's declaration as poc reports M's interface
   (`poc -show-module`); on a module name, its whole interface; on a name
   of the module's own, its declaration as written.

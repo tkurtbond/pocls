@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Iterator
 
 KEYWORDS = frozenset("""
     ARRAY BEGIN BY CASE CONST DIV DO ELSE ELSIF END EXIT FOR IF IMPORT IN
@@ -46,7 +47,10 @@ class Token:
 
 def tokenize(text: str) -> list[Token]:
     """The tokens of text, comments (nested) left out."""
-    tokens: list[Token] = []
+    return list(_tokens(text))
+
+
+def _tokens(text: str) -> Iterator[Token]:
     line, line_start = 0, 0
     i, n = 0, len(text)
 
@@ -91,7 +95,7 @@ def tokenize(text: str) -> list[Token]:
                 eol = n
             if j < 0 or j > eol:  # unterminated: up to the end of the line
                 j = eol - 1
-            tokens.append(Token("string", text[i:j + 1], start_line, start_col,
+            yield (Token("string", text[i:j + 1], start_line, start_col,
                                 start_line, j + 1 - line_start))
             i = j + 1
             continue
@@ -102,15 +106,14 @@ def tokenize(text: str) -> list[Token]:
             m = _NUMBER.match(text, i) if c.isdigit() else None
             kind = "number"
         if m:
-            tokens.append(Token(kind, m.group(), start_line, start_col,
+            yield (Token(kind, m.group(), start_line, start_col,
                                 start_line, m.end() - line_start))
             i = m.end()
             continue
         sym = text[i:i + 2] if text[i:i + 2] in _TWO_CHAR else c
-        tokens.append(Token("symbol", sym, start_line, start_col,
+        yield (Token("symbol", sym, start_line, start_col,
                             start_line, start_col + len(sym)))
         i += len(sym)
-    return tokens
 
 
 def is_keyword(tok: Token, word: str | None = None) -> bool:
@@ -166,6 +169,23 @@ def parse_header(tokens: list[Token]) -> Header:
         else:
             k += 1
     return h
+
+
+def header(text: str) -> Header:
+    """parse_header(tokenize(text)), but scanning only as far as the header
+    goes: up to the IMPORT list's ";", or the first other keyword."""
+    tokens: list[Token] = []
+    imports = False
+    for tok in _tokens(text):
+        tokens.append(tok)
+        if tok.kind == "ident" and tok.text in KEYWORDS:
+            if tok.text == "IMPORT":
+                imports = True
+            elif tok.text != "MODULE":
+                break
+        elif imports and tok.text == ";":
+            break
+    return parse_header(tokens)
 
 
 # ---------------------------------------------------------------------------

@@ -259,6 +259,7 @@ class Server:
         same = self._same_as_file(path, doc.text)
         self.documents[doc.uri] = doc
         self.project.open_texts[path] = doc.text
+        self.project.forget_check(path)  # its messages were taken away at its close
         # The other open modules saw the file; if the editor's text is the
         # same, opening it changes nothing for them. (Unless another source
         # of the module comes before it on their search path: Project.locate
@@ -328,7 +329,8 @@ class Server:
             return  # a module's interface written by pocls: nothing to check
         started = time.monotonic()
         result = self.project.check(doc.path)
-        self.log("checked %s in %.2f s (interfaces: %s)" % (
+        self.log("%s %s in %.2f s (interfaces: %s)" % (
+            "unchanged" if result.unchanged else "checked",
             doc.path, time.monotonic() - started,
             ", ".join(os.path.basename(p) for p in result.emitted) or "none"))
         if result.failure:
@@ -336,6 +338,8 @@ class Server:
             return
         mine: list[dict] = []
         for path, diags in result.diagnostics.items():
+            if result.unchanged and path == doc.path:
+                continue
             target_is_known = os.path.isfile(path) or path in self.project.open_texts
             if path == doc.path:
                 mine += [self.to_lsp(d, doc.path) for d in diags]
@@ -346,7 +350,8 @@ class Server:
                 self.publish(uri, [self.to_lsp(d, path) for d in diags])
             else:
                 mine += [self.misplaced(d, doc) for d in diags]
-        self.publish(doc.uri, mine)
+        if not result.unchanged:  # else what was published stands
+            self.publish(doc.uri, mine)
 
     def uri_of(self, path: str) -> str:
         for doc in self.documents.values():
@@ -422,7 +427,7 @@ class Server:
         """A message about a file the client cannot show: put on the IMPORT
         it is about, if one is named in it, else at the start."""
         lines = doc.lines()
-        header = oberon.parse_header(oberon.tokenize(doc.text))
+        header = oberon.header(doc.text)
         rng = self.client_range(lines, (0, 0), (0, 0))
         text = " ".join([d.file, d.message] + [n.message for n in d.notes])
         for imp in header.imports:
@@ -450,7 +455,7 @@ class Server:
         return doc, oberon.word_at(lines[line], char), lines
 
     def _imports(self, doc: Document) -> dict[str, oberon.Import]:
-        return {imp.alias: imp for imp in oberon.parse_header(oberon.tokenize(doc.text)).imports}
+        return {imp.alias: imp for imp in oberon.header(doc.text).imports}
 
     def _module_source(self, module: str, doc: Document) -> str | None:
         return self.project.source_of(module, doc.path)
@@ -538,7 +543,7 @@ class Server:
         if source is None:
             return self._interface_location(module, doc, None)
         text = self.project.text_of(source) or ""
-        header = oberon.parse_header(oberon.tokenize(text))
+        header = oberon.header(text)
         lines = positions.split_lines(text)
         if header.name_token is not None:
             t = header.name_token
@@ -557,7 +562,7 @@ class Server:
         path, text = made
         lines = positions.split_lines(text)
         if name is None:
-            t = oberon.parse_header(oberon.tokenize(text)).name_token
+            t = oberon.header(text).name_token
             if t is None:
                 return None
             start, end = (t.line, t.column), (t.line, t.end_column)

@@ -56,6 +56,16 @@ class Scanner(unittest.TestCase):
         self.assertEqual(h.name, "Demo")
         self.assertEqual([(i.alias, i.module) for i in h.imports], [("Out", "Out"), ("L", "Lib")])
 
+    def test_header_alone(self):
+        # header scans only the header, and finds what parse_header does
+        texts = [SOURCE, "", "MODULE", "MODULE M", "MODULE M;", "MODULE M; IMPORT",
+                 "MODULE M; IMPORT A, B := C", "MODULE M IMPORT A; VAR x: INTEGER;",
+                 "MODULE M; VAR x: INTEGER; IMPORT A;", "MODULE M;; IMPORT A, (* B, *) C END",
+                 "IMPORT A; MODULE M;"]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(oberon.header(text), oberon.parse_header(oberon.tokenize(text)))
+
     def test_outline(self):
         names = [(c.name, c.kind) for c in self.module.children]
         self.assertEqual(names, [

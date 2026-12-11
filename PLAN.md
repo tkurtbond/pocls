@@ -92,8 +92,22 @@ Still to do in phase A:
   `test_many_opens` opens 30 modules in a burst and counts the log's
   `checked` lines: 30, where the old server gave 465. pofltk's 412,
   opened in one burst, now take 41 s, one check each.
-  Still possible: when the text differs, check again only the open
-  modules that import it, and only if its interface has changed.
+- [done] After an edit, run poc again only on the open modules whose
+  check could come out differently. `Project.check` keeps, for each
+  open module, a key made of its text, `-strict`, and the name, path and
+  hash of every interface poc reads for it (the cache's, a library's,
+  or a `.sym` on the search path), directly or not. When the key is the
+  one poc was last run with, the check is "unchanged" (the log says so)
+  and its diagnostics stand. `didOpen` forgets the key, so reopening a
+  file shows its messages again. So an edit inside a procedure body
+  checks the edited module only; an edit to what it exports checks its
+  importers too. `test_only_what_changed`.
+  That made poc's part small, and showed the Python's: every module the
+  check visits was scanned whole, three times, to read its header.
+  `oberon.header` scans only as far as the header goes. On Peaseblossom
+  (`-OC`, Lexer, Parser and Poc open), an edit to a procedure body in
+  Lexer took 0.88 s to check all three; now 0.15 s, Lexer checked and
+  the other two unchanged.
 - [done] Keep the cache's keys on disk, so a restarted server does not
   rewrite every interface. `modules.json`, beside the `sym` directory,
   holds for each module whose interface was written without errors the

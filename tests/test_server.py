@@ -150,17 +150,24 @@ class EndToEnd(unittest.TestCase):
         ds = self.diagnostics(self.lib_uri)
         self.assertEqual(len(ds), 1, ds)
         self.assertEqual(ds[0]["range"]["start"]["line"], 5)
-        self.diagnostics(self.main_uri)  # Lib's last good interface is kept
+        # Lib's last good interface is kept, so Main, which reads nothing
+        # new, is not checked again
+        self.settle(self.main_uri)
+        self.assertEqual(self.unchanged()[-1:], [os.path.join(self.dir, "Main.Mod")])
 
         self.notify("textDocument/didClose", {"textDocument": {"uri": self.lib_uri}})
         self.assertEqual(self.diagnostics(self.lib_uri), [])
         ds = self.diagnostics(self.main_uri)
         self.assertEqual(len(ds), 1, ds)
 
-    def checked(self):
+    def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""
         with open(os.path.join(self.tmp.name, "log")) as f:
-            return [line.split()[2] for line in f if line.split()[1:2] == ["checked"]]
+            return [line.split()[2] for line in f if line.split()[1:2] == [what]]
+
+    def unchanged(self):
+        """The paths of the checks skipped since nothing they read changed."""
+        return self.checked("unchanged")
 
     def settle(self, uri):
         """Waits until the server is past its pause and has answered."""
@@ -192,14 +199,45 @@ class EndToEnd(unittest.TestCase):
         self.settle(docs[1][0])
         self.assertEqual(len(self.checked()), n)
 
-        # opening one with unsaved changes checks the others again, as it
-        # may change what they see
+        # opening one with unsaved changes looks at the others again, as it
+        # may change what they see; none imports it, so none is checked
         changed = docs[0][1].replace("VAR n", "VAR m, n")
         self.open(docs[0][0], changed)
-        while len(self.checked()) < 2 * n and time.monotonic() < deadline:
+        while len(self.unchanged()) < n - 1 and time.monotonic() < deadline:
             self.settle(docs[1][0])
         self.settle(docs[1][0])
-        self.assertEqual(len(self.checked()), 2 * n)
+        self.assertEqual(len(self.checked()), n + 1)
+        self.assertEqual(len(self.unchanged()), n - 1)
+
+    def test_only_what_changed(self):
+        # after an edit, an open module that imports the edited one is
+        # checked again only if the edited one's interface has changed
+        lib_path = os.path.join(self.dir, "Lib.Mod")
+        main_path = os.path.join(self.dir, "Main.Mod")
+        self.open(self.lib_uri, LIB)
+        self.open(self.main_uri, MAIN)
+        self.assertEqual(len(self.diagnostics(self.main_uri)), 1)
+        self.settle(self.main_uri)
+        base = len(self.checked())
+
+        def edit(text, version):
+            self.notify("textDocument/didChange", {"textDocument": {"uri": self.lib_uri, "version": version},
+                                                   "contentChanges": [{"text": text}]})
+            self.settle(self.main_uri)
+            self.settle(self.main_uri)
+
+        edit(LIB.replace("x + 1", "x + 2"), 2)  # a procedure's body
+        self.assertEqual(self.checked()[base:], [lib_path])
+        self.assertEqual(self.unchanged()[-1:], [main_path])
+        edit(LIB.replace("max* = 10", "max* = 11"), 3)  # an exported constant
+        self.assertEqual(self.checked()[base:], [lib_path, lib_path, main_path])
+        self.assertEqual(self.diagnostics(self.main_uri)[0]["range"]["start"]["line"], 5)
+
+        # closed and opened again, it is checked and its messages published
+        self.notify("textDocument/didClose", {"textDocument": {"uri": self.main_uri}})
+        self.assertEqual(self.diagnostics(self.main_uri), [])
+        self.open(self.main_uri, MAIN)
+        self.assertEqual(len(self.diagnostics(self.main_uri)), 1)
 
     def interfaces(self):
         """The interfaces written at each check in the log."""

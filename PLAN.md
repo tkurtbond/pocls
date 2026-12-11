@@ -135,9 +135,14 @@ Still to do in phase A:
   server's life, and a remembered answer outlived an interface rewritten
   by another pocls sharing the cache. A failure is no longer kept, and
   an answer is kept under the hash of the `.sym` poc reads.
-  `test_hover_tries_again`. (Not changed: `_sym_of` also looks for a
-  `.sym` in the importing module's directory, which neither `-check` nor
-  `-show-module` reads, since both run in a scratch directory.)
+  `test_hover_tries_again`.
+  Then on konrad the hover still showed only `MODULE Lexer;`: Emacs 30's
+  eglot gives eldoc a hover's text up to its first newline for the echo
+  area (`eglot-hover-eldoc-function`, `:echo`), whatever the eldoc
+  settings; `C-h .` shows the rest. So a module hover's first line now
+  ends with what the module exports (`poc.count_interface`):
+  `MODULE Lexer;  (* 67 constants, 4 types, 4 procedures *)`. Any
+  hover of more than one line needs a first line that makes sense alone.
 - [done] Try it in an interactive Emacs, with a real Oberon-2 mode
   (MELPA's oberon.el, through oberon-mode-tweaks' `oberon-pocls.el`).
   In daily use it found two bugs:
@@ -147,6 +152,11 @@ Still to do in phase A:
     another. Fixed in `oberon-pocls.el` (see its HANDOFF.md);
   - definition and hover on the module's name in `IMPORT a := M` found
     nothing (only the alias `a` was looked up). Fixed; `test_everything`.
+- `_sym_of` looks for a `.sym` in the importing module's directory too,
+  which neither `-check` nor `-show-module` reads, since both run in a
+  scratch directory with only the cache and the import path given. So
+  a check key or a hover's cached answer can depend on a file poc never
+  reads. Make it look where poc looks, or have poc read it.
 - Workspace folders beyond the first; a project with several import
   path roots.
 - Library projects: modules compiled with `-library` and found through

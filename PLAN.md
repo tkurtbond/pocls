@@ -125,7 +125,15 @@ Still to do in phase A:
   the key (below).
 - Hover on a module name shows the whole interface (Lexer's is about 80
   lines); perhaps only its procedures and types, or a summary.
-- Try it in an interactive Emacs, with a real Oberon-2 mode.
+- [done] Try it in an interactive Emacs, with a real Oberon-2 mode
+  (MELPA's oberon.el, through oberon-mode-tweaks' `oberon-pocls.el`).
+  In daily use it found two bugs:
+  - one Emacs ran four pocls for one project: oberon-mode never runs
+    `after-change-major-mode-hook`, so eglot did not join a newly
+    opened file to the project's server, and `eglot-ensure` started
+    another. Fixed in `oberon-pocls.el` (see its HANDOFF.md);
+  - definition and hover on the module's name in `IMPORT a := M` found
+    nothing (only the alias `a` was looked up). Fixed; `test_everything`.
 - Workspace folders beyond the first; a project with several import
   path roots.
 - Library projects: modules compiled with `-library` and found through

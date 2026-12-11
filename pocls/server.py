@@ -457,6 +457,15 @@ class Server:
     def _imports(self, doc: Document) -> dict[str, oberon.Import]:
         return {imp.alias: imp for imp in oberon.header(doc.text).imports}
 
+    def _import_at(self, doc: Document, line: int, word: oberon.Word) -> oberon.Import | None:
+        """The import whose alias or module name (in "a := M", M too) the
+        word at line is, in the IMPORT list itself."""
+        for imp in oberon.header(doc.text).imports:
+            for t in (imp.alias_token, imp.module_token):
+                if t.line == line and t.column == word.start:
+                    return imp
+        return None
+
     def _module_source(self, module: str, doc: Document) -> str | None:
         return self.project.source_of(module, doc.path)
 
@@ -471,6 +480,10 @@ class Server:
         imports = self._imports(doc)
         line = params["position"]["line"]
         rng = self.client_range(lines, (line, word.start), (line, word.end))
+        imp = self._import_at(doc, line, word) if word.qualifier is None else None
+        if imp is not None:
+            shown = self.project.show_module(imp.module, doc.path)
+            return self._hover(shown.rstrip() if shown else "MODULE %s" % imp.module, rng)
         if word.on_qualifier or (word.qualifier is None and word.name in imports):
             alias = word.name if not word.on_qualifier else word.qualifier
             if alias in imports:
@@ -520,6 +533,9 @@ class Server:
         if word is None:
             return None
         imports = self._imports(doc)
+        imp = self._import_at(doc, params["position"]["line"], word) if word.qualifier is None else None
+        if imp is not None:
+            return self._module_location(imp.module, doc)
         if word.on_qualifier and word.qualifier in imports:
             return self._module_location(imports[word.qualifier].module, doc)
         if word.qualifier is None and word.name in imports:

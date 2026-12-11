@@ -128,6 +128,12 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(where["range"]["start"], {"line": 4, "character": 10})
         where = self.request("textDocument/definition", {"textDocument": doc, "position": {"line": 1, "character": 7}})
         self.assertEqual((where["uri"], where["range"]["start"]), (self.lib_uri, {"line": 0, "character": 7}))
+        # the module's own name in "L := Lib" too
+        at_lib = {"line": 1, "character": MAIN.splitlines()[1].index("Lib") + 1}
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at_lib})
+        self.assertEqual((where["uri"], where["range"]["start"]), (self.lib_uri, {"line": 0, "character": 7}))
+        hover = self.request("textDocument/hover", {"textDocument": doc, "position": at_lib})
+        self.assertIn("PROCEDURE P*(x: INTEGER): INTEGER;", hover["contents"]["value"])
         hover = self.request("textDocument/hover", {"textDocument": doc, "position": {"line": 4, "character": 2}})
         self.assertIn("VAR n: INTEGER", hover["contents"]["value"])
 

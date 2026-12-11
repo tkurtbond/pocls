@@ -20,17 +20,21 @@ installed `poc`; it changes nothing in poc.
   that text as well: the interfaces of imported modules whose source is in
   the project are written by pocls itself, from the editor's text when the
   module is open. Errors in an imported module that is not open are shown
-  in that module's file.
+  in that module's file. A module that a library on poc's library path
+  has is taken from the library, as poc takes it, even when its source is
+  in the project.
 - **Hover.** On `M.x`, x's declaration as poc reports M's interface
   (`poc -show-module`); on a module name, its whole interface; on a name
   of the module's own, its declaration as written.
 - **Go to definition.** A module name goes to its source; `M.x` goes to
   x's declaration in M's source; a name of the module's own goes to the
   declaration nearest the position (by text, so a parameter or a record
-  field is not found). A module with no source on the import path, such
-  as `Out` from poc's own library, goes to a read-only `M.Def` file
-  holding its interface as `poc -show-module` prints it, written under
-  the cache directory; pocls never checks that file.
+  field is not found). A library's module goes to its source when the
+  source found (beside the module, then on the import path) is the one
+  the library was built from; otherwise, or with no source, as for `Out`
+  from poc's own library, to a read-only `M.Def` file holding its
+  interface as `poc -show-module` prints it, written under the cache
+  directory; pocls never checks that file.
 - **Outline** (document symbols): constants, types, variables and
   procedures, nested procedures under the one that holds them.
 
@@ -74,9 +78,8 @@ in `arguments` is taken as `strict`.
 The interfaces pocls writes, and what each was written from, are kept
 in the cache directory, so a pocls started again (a new Emacs, eglot
 reconnecting) writes only those whose source, or an interface they
-import, has changed since; a poc reinstalled or rebuilt writes them all
-again. A library on the library path that is rebuilt is not noticed:
-remove the cache directory to start afresh.
+import, has changed since (a library rebuilt included); a poc
+reinstalled or rebuilt writes them all again.
 
 `POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
 (`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides

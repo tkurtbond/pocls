@@ -107,9 +107,8 @@ Still to do in phase A:
   and merging before each write. On Peaseblossom's front end (`-OC`,
   stage 1's import path), the first check of Parser.Mod after a restart
   went from 1.4 s (24 interfaces) to 0.3 s (none). `test_restart`.
-  Not noticed: a library on the library path rebuilt since (its
-  interfaces are not part of the key; see taking a library's modules
-  from the library, below).
+  A library rebuilt since is noticed too: its interfaces are part of
+  the key (below).
 - Hover on a module name shows the whole interface (Lexer's is about 80
   lines); perhaps only its procedures and types, or a summary.
 - Try it in an interactive Emacs, with a real Oberon-2 mode.
@@ -118,32 +117,37 @@ Still to do in phase A:
 - Library projects: modules compiled with `-library` and found through
   the library path rather than as source. (Definition already falls
   back to a library module's interface, `M.Def`.)
-- Possible: take a module that a library on the library path has from
-  that library, as poc does (its users' guide: "A module a library on
-  the path has is always taken from it, never compiled"). Now pocls
-  writes an interface for any module whose source it finds (in the
-  importing module's directory first), even one poc would take from a
-  library. Found in ova_cg_po (2026-12-10): with ArgParser's directory
+- [done] Take a module that a library on the library path has from that
+  library, as poc does (its users' guide: "A module a library on the
+  path has is always taken from it, never compiled"). pocls wrote an
+  interface for any module whose source it found, even one poc takes
+  from a library: in ova_cg_po (2026-12-10), with ArgParser's directory
   on the import path, checking `ArgParser.Mod` found the voc-only
-  `Err.Mod` beside it, while the project's modules found the runtime's
-  `Err`, so pocls wrote `Err`'s interface from both, into the one cache.
-  Putting the runtime first on the import path couldn't help, since the
-  importing module's directory comes first. ArgParser now keeps that
-  file in `voc/` (its commit cec086e), but any library with a module
-  that shadows a library's (or the runtime's) has the same trouble.
-  What it would take:
-  - which modules the library path has: the `module` lines of each
-    `.library` manifest in `<dir>/<triple>/<O2|OC>/` of each
-    `-library-path`, `POC_LIBRARY_PATH` and poc's own `../lib/poc`, for
-    the size model in `arguments`; or ask poc, if it can say;
-  - for those, check against the library's interface and never write
-    one from source;
-  - definition could still open a source found on the import path, so
-    going to `Out` or `Fl` still reaches real source; but a source that
-    differs from the library (an older checkout, a voc version like
-    ArgParser's `Err`) would then mislead, so prefer a source found on
-    the import path over one beside the importing module, or fall back
-    to `M.Def` when they disagree.
+  `Err.Mod` beside it while the project's modules found the runtime's
+  `Err`, so pocls wrote `Err`'s interface from both into the one cache.
+  Now:
+  - when its settings are set, pocls asks poc (with the settings'
+    arguments) for its library path (`-print-library-path`) and its
+    target and size model (`-version`); a module is a library's when
+    `<dir>/<triple>/<model>/<Module>.owner` exists under one of those
+    directories (`<model>-g` first under `-g`), as poc's
+    `Libraries.FindOwner` decides;
+  - no interface is written for a library's module, and the key of a
+    module that imports one holds the library's `.sym`, so a library
+    rebuilt is noticed;
+  - definition goes to a library module's source (as found beside the
+    importer, then on the import path) only when the `.sym` that
+    `-emit-interface` writes from it is the library's byte for byte;
+    else to `M.Def`. (Comparing `-show-interface` with `-show-module`
+    does not do: the one names a type by its alias,
+    `CardinalTypes.Card64`, the other by what it stands for,
+    `SYSTEM.CARD64`.)
+  On Peaseblossom's front end Parser.Mod's first check writes 12
+  interfaces, not 24 (the runtime's come from poc's library), in 0.8 s
+  rather than 1.4 s; definition of `Files.Old`, `Out` and `Err` from
+  Poc.Mod reaches `rtl/llvm`'s sources. `test_library_module`.
+  `-library-path` and `-import-path` in `arguments` are now made
+  absolute against the root, since poc runs in other directories.
 - Cancel a check that a newer edit has made useless (poc runs are short
   now, so the loop simply finishes the check first).
 - Packaging alongside poc's (Fedora, the BSDs).

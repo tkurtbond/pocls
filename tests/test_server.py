@@ -237,6 +237,55 @@ class EndToEnd(unittest.TestCase):
         self.diagnostics(self.main_uri)
         self.assertEqual(self.interfaces()[-1], "Lib.Mod")
 
+    def test_library_module(self):
+        # a module a library on the library path has is taken from the
+        # library, as poc takes it, even with a source of it beside the
+        # importer: no interface is written from that source, and
+        # definition goes to that source only when it is the library's
+        greet = "MODULE Greet;\nPROCEDURE Hello*;\nEND Hello;\nEND Greet.\n"
+        other = greet.replace("END Greet.", "PROCEDURE Bye*;\nEND Bye;\nEND Greet.")
+        libdir = os.path.join(self.tmp.name, "greet")
+        os.mkdir(libdir)
+
+        def build(text):
+            with open(os.path.join(libdir, "Greet.Mod"), "w") as f:
+                f.write(text)
+            subprocess.run(["poc", "-library", "greet", "Greet.Mod"], cwd=libdir, check=True,
+                           env=dict(os.environ, POC_IMPORT_PATH=""))
+
+        build(greet)
+        with open(os.path.join(self.dir, "Greet.Mod"), "w") as f:
+            f.write(other)
+        mid = "MODULE Mid;\nIMPORT Greet;\nPROCEDURE Hi*;\nBEGIN Greet.Hello\nEND Hi;\nEND Mid.\n"
+        with open(os.path.join(self.dir, "Mid.Mod"), "w") as f:
+            f.write(mid)
+        app = "MODULE App;\nIMPORT Greet, Mid;\nBEGIN Mid.Hi; Greet.Bye\nEND App.\n"
+        uri = Path(self.dir, "App.Mod").as_uri()
+        self.notify("workspace/didChangeConfiguration",
+                    {"settings": {"pocls": {"arguments": ["-library-path", libdir]}}})
+        self.open(uri, app)
+        ds = self.diagnostics(uri)
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("Bye", ds[0]["message"])
+        self.assertEqual(self.interfaces(), ["Mid.Mod"])
+
+        # Greet's source beside App is not the library's: go to its interface
+        doc = {"uri": uri}
+        at_greet = {"line": 1, "character": 8}
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at_greet})
+        self.assertTrue(where["uri"].endswith("/Greet.Def"), where)
+        with open(os.path.join(self.dir, "Greet.Mod"), "w") as f:
+            f.write(greet.replace("PROCEDURE", "(* the same *)\nPROCEDURE"))
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at_greet})
+        self.assertEqual(where["uri"], Path(self.dir, "Greet.Mod").as_uri())
+
+        # the library rebuilt: Mid, which imports it, is written again
+        build(other)
+        self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2},
+                                               "contentChanges": [{"text": app}]})
+        self.assertEqual(self.diagnostics(uri), [])
+        self.assertEqual(self.interfaces(), ["Mid.Mod", "Mid.Mod"])
+
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,
         # which uses one too

@@ -9,8 +9,11 @@ first on the import path, from the editor's text of a module that is open
 and from the file otherwise. A module's interface is written again only
 when its text or an interface it imports has changed.
 
-Modules with no source found (the runtime's, those of libraries) are
-left to poc, which finds them on its library path.
+A module that a library on poc's library path has is taken from the
+library, as poc takes it, even when its source is found: no interface is
+written for it, and the library's interface is part of the key of each
+module that imports it. Modules with no source found are left to poc as
+well.
 """
 
 from __future__ import annotations
@@ -192,7 +195,81 @@ class Project:
         self._show_cache.clear()
         self._stamp = _poc_stamp(self.settings.poc)
         self._modules_dirty = False
+        self._interface_cache: dict[str, bool] = {}
+        self.library_dirs = self._library_dirs()
         self._load_modules()
+
+    # -- libraries
+
+    def _poc_says(self, args: list[str]) -> str | None:
+        """poc's standard output for args (with the settings' arguments), run
+        in the root; None if it fails."""
+        cwd = self.root if self.root and os.path.isdir(self.root) else self.empty_dir
+        try:
+            proc = subprocess.run([self.settings.poc] + self.settings.arguments + args,
+                                  cwd=cwd, capture_output=True, timeout=self.settings.timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return positions.decode(proc.stdout) if proc.returncode == 0 else None
+
+    def _library_dirs(self) -> list[str]:
+        """Where poc looks for a module in a library, in order: for each
+        directory of its library path, <dir>/<triple>/<model>, after
+        <model>-g under -g. A module is a library's when one of them has
+        its .owner file (Libraries.FindOwner)."""
+        version = self._poc_says(["-version"])
+        path = self._poc_says(["-print-library-path"])
+        if version is None or path is None:
+            return []
+        m = re.search(r"^target ([^\s,]+).*size model -(\w+)", version, re.M)
+        if not m:
+            return []
+        triple, model = m.groups()
+        cwd = self.root or os.getcwd()
+        models = [model + "-g", model] if "-g" in self.settings.arguments else [model]
+        return [os.path.join(cwd, base, triple, mo)
+                for base in path.splitlines() if base for mo in models]
+
+    def library_of(self, module: str) -> str | None:
+        """The directory of the library that has module, None if none has
+        it: there poc takes it from, never from its source."""
+        for d in self.library_dirs:
+            if os.path.isfile(os.path.join(d, module + ".owner")):
+                return d
+        return None
+
+    def _is_library_source(self, path: str, text: str, library: str, module: str) -> bool:
+        """Whether text, the source at path, is that of module in the library
+        in the directory library: whether the interface poc writes from it
+        is the library's, byte for byte."""
+        lib_sym = _file_hash(os.path.join(library, module + ".sym"))
+        if lib_sym is None:
+            return False
+        key = _hash(path, text, lib_sym)
+        if key not in self._interface_cache:
+            given = self._scratch_copy(path, text, "show") if path in self.open_texts else path
+            out = os.path.join(self.scratch, "compare", key[:16])
+            os.makedirs(out, exist_ok=True)
+            try:
+                self._run(["-output-dir", out, "-emit-interface", given], os.path.dirname(path))
+            except (PocNotFound, subprocess.TimeoutExpired):
+                return False
+            self._interface_cache[key] = _file_hash(os.path.join(out, module + ".sym")) == lib_sym
+            shutil.rmtree(out, ignore_errors=True)
+        return self._interface_cache[key]
+
+    def source_of(self, module: str, from_path: str | None) -> str | None:
+        """The source to go to for module, imported by the module at
+        from_path: as locate finds it, but for a library's module only one
+        whose interface is the library's (not an older checkout, nor another
+        module of the same name); None for another, so that definition goes
+        to the library's interface."""
+        src = self.locate(module, os.path.dirname(from_path) if from_path else None)
+        library = self.library_of(module)
+        if src is None or library is None:
+            return src
+        text = self.text_of(src)
+        return src if text is not None and self._is_library_source(src, text, library, module) else None
 
     # -- the cache's keys, kept on disk so that a pocls started again does
     # not write every interface again. Only interfaces written without
@@ -335,6 +412,8 @@ class Project:
         header = oberon.parse_header(oberon.tokenize(text))
         from_dir = os.path.dirname(path)
         for imp in header.imports:
+            if self.library_of(imp.module) is not None:
+                continue  # poc takes it from the library
             src = self.locate(imp.module, from_dir)
             if src is None or src in chain or src in done or src == path:
                 continue
@@ -346,10 +425,11 @@ class Project:
             self._emit(src, src_text, result)
 
     def _dependency_key(self, text: str) -> str:
-        """text, and the interfaces now in the cache of what it imports."""
+        """text, and the interfaces of what it imports: a library's, or those
+        now in the cache."""
         parts: list[bytes | str] = [text]
         for imp in oberon.parse_header(oberon.tokenize(text)).imports:
-            sym = os.path.join(self.sym_dir, imp.module + ".sym")
+            sym = os.path.join(self.library_of(imp.module) or self.sym_dir, imp.module + ".sym")
             try:
                 with open(sym, "rb") as f:
                     parts += [imp.module, f.read()]

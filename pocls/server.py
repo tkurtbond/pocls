@@ -174,6 +174,9 @@ class Server:
         s.poc = merged.get("poc") or "poc"
         s.import_path = [absolute(d) for d in merged.get("importPath") or []]
         s.arguments = [str(a) for a in merged.get("arguments") or []]
+        for i in range(1, len(s.arguments)):  # poc runs in other directories
+            if s.arguments[i - 1] in ("-library-path", "-import-path"):
+                s.arguments[i] = absolute(s.arguments[i])
         s.strict = bool(merged.get("strict")) or "-strict" in s.arguments
         s.arguments = [a for a in s.arguments if a != "-strict"]
         s.timeout = float(merged.get("timeout") or 60)
@@ -450,7 +453,7 @@ class Server:
         return {imp.alias: imp for imp in oberon.parse_header(oberon.tokenize(doc.text)).imports}
 
     def _module_source(self, module: str, doc: Document) -> str | None:
-        return self.project.locate(module, os.path.dirname(doc.path))
+        return self.project.source_of(module, doc.path)
 
     def _outline_of(self, path: str) -> oberon.Symbol | None:
         text = self.project.text_of(path)

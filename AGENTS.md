@@ -64,6 +64,15 @@ tests should catch it.
   the current directory, then on the import path. `POC_IMPORT_PATH`'s
   directories come before `-import-path`'s, so pocls passes
   `-clear-import-path` and puts its own cache first.
+- A module is a library's when `<Module>.owner` is in
+  `<dir>/<triple>/<O2|OC>/` (`<O2|OC>-g/` first under `-g`) of a
+  directory `poc -print-library-path` prints, the first that has one
+  (driver's `Libraries.FindOwner`); `poc -version`'s second line is
+  `target <triple>[ (clang's default)], size model -<O2|OC>` for the
+  arguments given. The `.sym` that `-emit-interface` writes from a
+  library module's source is byte for byte the library's when it is the
+  same source; `-show-interface` and `-show-module` differ even then (a
+  type alias by name or resolved, and the IMPORT list's order).
 - The size model (`-O2`, `-OC`) decides which library interfaces are
   read, so it is part of the cache's key.
 - `poc -show-module M` prints M's interface, one declaration to a line,

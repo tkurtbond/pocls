@@ -252,6 +252,77 @@ every host and on VAX/VMS.**
    simple line-oriented text format, versioned, written by a new module
    that only the LLVM driver imports.
 
+### Design, from reading poc (Peaseblossom 04cad9b8, 2026-12-11)
+
+Read without changing anything. The work itself goes on a `pocls` branch
+in Peaseblossom (`AGENTS.md`).
+
+What poc has already:
+- **The end of a procedure:** `ProcDeclNodeDesc.endLine`/`endColumn`
+  (its `END`, for the trap at a function's end). A module's `END` and a
+  record's `END` are not recorded: `ModuleNodeDesc` has only `endName`,
+  and `RecordTypeNodeDesc` has `baseType` and `fields`.
+- **Where each declaration is:** `SymbolTable.ObjectDesc.declLine`/
+  `declColumn`, set by `Insert` for every class. A field has its
+  declaration through `Types.FieldDesc.fieldList` (a
+  `SyntaxTree.FieldListNode`), when it was read from source.
+- **One place where names are looked up:** `SemanticActions.FindQualified
+  (scope, qualifier, name, line, column)`, called from 8 places:
+  designators (`CheckDesignator`), qualified types, procedure values,
+  `WITH` guards and others. Fields and type-bound procedures are found
+  in `CheckDesignator`'s loop over the selectors.
+- **No parser recovery:** `ExpectToken` reports and advances, nothing
+  more.
+- **No collected diagnostics:** `Diagnostics.Error` writes to `Err` and
+  counts.
+
+A change to the earlier sketch (item 3): **a field in the tree cannot hold
+what a name refers to.** `SymbolTable` imports `SyntaxTree`, so
+`DesignatorDesc` cannot have a `SymbolTable.Object` field; it would take a
+base record that `ObjectDesc` and `Types.FieldDesc` both extend. Instead:
+- **A hook, not a field.** `SemanticActions` gets an exported procedure
+  variable, NIL by default:
+  `recordUse*: PROCEDURE (line, column, length: INTEGER; obj: SymbolTable.Object)`,
+  with another for fields and type-bound procedures. `FindQualified`
+  calls it when it finds something and it is not NIL; so does the
+  selector loop.
+- **Costs nothing when off.** One test of a global per lookup. No memory
+  in the tree, no lists, no `.sym` change. Nothing is new in the VMS
+  image except that test and the variables.
+- **The index writer** is a new module, imported only by the LLVM
+  driver. It sets the hooks when `-index` is given with `-check`, and
+  writes the index to standard output. Messages stay on standard error.
+  A lookup made twice for one name (`CheckDesignator`, then
+  `CheckProcedureValue`) is written once, deduplicated by position.
+
+The index, line by line and versioned. Names are as poc spells them.
+`@L:C` is a declaration in this module, given by its position:
+```
+poc-index 1 Use
+decl L C kind name exported scope   (kind: const type var proc field method param module)
+use L C length @L:C                 (a name declared in this module)
+use L C length M.name               (an imported one)
+use L C length M.T.field            (a field or type-bound procedure of an imported type)
+end L C                             (a procedure's END, for its range)
+```
+
+The order of the work is now:
+1. **The hook and `-index` for names** (`FindQualified`): declarations
+   and every use of a declared name. This alone gives exact definition,
+   references, highlights and rename within a module.
+2. **Fields and type-bound procedures**, from the selector loop.
+3. **Parser recovery** (item 2). Until then, a file with a parse error
+   has no index, and pocls keeps its last one and phase A's guesses.
+4. **A module's and a record's `END`** (item 4), if ranges need them.
+5. **Collected diagnostics** (item 1), only if phase C happens. pocls
+   reads poc's messages well enough as text.
+
+pocls uses the index when `poc -help` lists `-index`, and otherwise works
+as it does now. Before step 1, measure: poc compiling itself, before and
+after, with `-index` off, on cymoril and on the VAX/VMS guest. The record
+sizes given under item 3 were not measured again; they matter only if a
+field is ever added after all.
+
 ### What it gives pocls
 
 - exact go to definition, including parameters, record fields,

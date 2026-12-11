@@ -36,7 +36,8 @@ Run one test file with `python3 -m unittest tests.test_oberon`.
   (phase B) are made in that repository under its own rules: its
   `AGENTS.md`, checked on its build hosts before a commit and measured on
   the VAX/VMS guest, because poc must stay as fast and as small there as
-  it is now. `PLAN.md` lists what phase B needs.
+  it is now. They are made on a `pocls` branch in Peaseblossom, never on
+  its main. `PLAN.md` lists what phase B needs.
 - Use poc as a user would, through its command line; pocls must keep
   working with an installed poc of the version it was written against or
   later (0.19.0 now).

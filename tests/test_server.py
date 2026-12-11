@@ -61,6 +61,19 @@ BEGIN
 END Uses.
 """
 
+MEMBERS = """\
+MODULE Members;
+IMPORT L := Lib;
+TYPE R = POINTER TO RD; RD = RECORD n: INTEGER END;
+VAR t: L.T; r: R;
+PROCEDURE (p: R) Get(): INTEGER;
+BEGIN RETURN p.n + t.a
+END Get;
+BEGIN
+  NEW(r); r.n := r.Get()
+END Members.
+"""
+
 
 @unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
@@ -276,6 +289,62 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("no index", error["message"])
         where = self.request("textDocument/definition", {"textDocument": doc, "position": at(7, "n")})
         self.assertEqual(where["range"]["start"], {"line": 2, "character": 4})
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_members(self):
+        uri = Path(self.dir, "Members.Mod").as_uri()
+        self.open(uri, MEMBERS)
+        self.settle(uri)
+        lines = MEMBERS.splitlines()
+        doc = {"uri": uri}
+
+        def at(line, word, nth=0):
+            column = -1
+            for _ in range(nth + 1):
+                column = lines[line].index(word, column + 1)
+            return {"line": line, "character": column}
+
+        def ranges(locations):
+            return sorted((loc["range"]["start"]["line"], loc["range"]["start"]["character"],
+                           loc["range"]["end"]["character"]) for loc in locations)
+
+        # t.a: Lib's field, by the scanner while Lib is not open
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(5, "a")})
+        self.assertEqual((where["uri"], where["range"]["start"]),
+                         (self.lib_uri, {"line": 2, "character": 17}))
+        # p.n, r.n: the field n
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(8, "n ")})
+        self.assertEqual(where["range"]["start"], at(2, "n:"))
+        marks = self.request("textDocument/documentHighlight", {"textDocument": doc, "position": at(2, "n:")})
+        self.assertEqual(ranges(marks), [(2, 36, 37), (5, 15, 16), (8, 12, 13)])
+        # r.Get(): the type-bound procedure
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(8, "Get")})
+        self.assertEqual(where["range"]["start"], at(4, "Get"))
+
+        # renaming a field, and a receiver's type
+        edit = self.request("textDocument/rename", {"textDocument": doc, "position": at(5, "n "),
+                                                    "newName": "m"})
+        self.assertEqual(ranges({"range": e["range"]} for e in edit["changes"][uri]),
+                         [(2, 36, 37), (5, 15, 16), (8, 12, 13)])
+        edit = self.request("textDocument/rename", {"textDocument": doc, "position": at(2, "R "),
+                                                    "newName": "S"})
+        self.assertEqual(ranges({"range": e["range"]} for e in edit["changes"][uri]),
+                         [(2, 5, 6), (3, 15, 16), (4, 14, 15)])
+        for position, why in ((at(4, "Get"), "type-bound procedure"),
+                              (at(5, "a"), "another module")):
+            error = self.request_error("textDocument/rename", {"textDocument": doc, "position": position,
+                                                               "newName": "zz"})
+            self.assertIn(why, error["message"])
+
+        # with Lib open, by its index; and its declaration among the references
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+        where = self.request("textDocument/definition", {"textDocument": doc, "position": at(5, "a")})
+        self.assertEqual(where["range"]["start"], {"line": 2, "character": 17})
+        found = self.request("textDocument/references", {"textDocument": doc, "position": at(5, "a"),
+                                                         "context": {"includeDeclaration": True}})
+        self.assertEqual(sorted((loc["uri"], loc["range"]["start"]["line"]) for loc in found),
+                         [(self.lib_uri, 2), (uri, 5)])
 
     def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""

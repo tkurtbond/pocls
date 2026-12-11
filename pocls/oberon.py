@@ -409,6 +409,60 @@ def find_top_level(module: Symbol, name: str) -> Symbol | None:
     return None
 
 
+def find_member(tokens: list[Token], record: str, name: str) -> Token | None:
+    """Where the module of tokens declares name, a field or a type-bound
+    procedure of record, given by its path as poc's index gives it (T,
+    P.base, T.f, A.element): a guess by text, for a module poc has not
+    indexed. In a module's source or in poc -show-module's text."""
+    head, *rest = record.split(".")
+    parts = [p for p in rest if p not in ("base", "element")] + [name]
+    n = len(tokens)
+    # the field: in the declaration of the type head, the first of parts,
+    # then the next, ...
+    for k in range(n - 2):
+        if not (is_name(tokens[k]) and tokens[k].text == head):
+            continue
+        j = k + 1
+        if j < n and tokens[j].text in ("*", "-"):
+            j += 1
+        if not (j < n and tokens[j].text == "="):
+            continue
+        depth = 0
+        want = list(parts)
+        for t in tokens[j + 1:]:
+            if is_keyword(t, "RECORD"):
+                depth += 1
+            elif is_keyword(t, "END"):
+                depth -= 1
+            elif depth <= 0 and (t.text == ";" or depth < 0 or t.text in (
+                    "PROCEDURE", "BEGIN", "CONST", "TYPE", "VAR")):
+                break
+            elif is_name(t) and t.text == want[0]:
+                want.pop(0)
+                if not want:
+                    return t
+        break
+    # the type-bound procedure: its body's heading, or failing that its
+    # forward declaration; one whose receiver names head first
+    found: list[tuple[bool, bool, Token]] = []
+    for k in range(n):
+        if not is_keyword(tokens[k], "PROCEDURE"):
+            continue
+        j = k + 1
+        forward = j < n and tokens[j].text == "^"
+        if forward:
+            j += 1
+        if not (j < n and tokens[j].text == "("):
+            continue
+        end = _skip_group(tokens, j)
+        if end < n and is_name(tokens[end]) and tokens[end].text == name:
+            names_head = any(t.text == head for t in tokens[j:end])
+            found.append((not names_head, forward, tokens[end]))
+    if found:
+        return min(found, key=lambda f: (f[0], f[1]))[2]
+    return None
+
+
 def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | None:
     """name as declared in the innermost procedure around pos that declares
     it, else at the module's level: a guess by text, not by poc's rules

@@ -47,20 +47,23 @@ With a poc that writes a name index (`poc -help` lists `-index`; poc's
 an open module and uses it while the text is the one checked:
 
 - **Go to definition** and **hover** are exact: a parameter, a local
-  name and a global of the same name are told apart.
+  name and a global of the same name are told apart. Definition goes
+  from a field or a type-bound procedure (`x.f`, `x.P()`) to its
+  declaration, in another module's source too (found by text when that
+  module is not open) or its interface.
 - **Find references**: within the module for its local names; across
   the open modules for a module's global names.
 - **Document highlights**: each place in the module naming the same
   thing.
-- **Rename**, of a name not exported, within its module. It is refused
-  for an exported name, a name from another module, an import, a
-  type-bound procedure, a parameter of a type-bound or forward-declared
-  procedure, a type that is a receiver's, and when the module has errors.
+- **Rename**, of a name not exported, a field's included, within its
+  module. It is refused for an exported name, a name from another
+  module, an import, a type-bound procedure (its overriding procedures
+  would have to change too), a parameter of a forward-declared
+  procedure, and when the module has errors.
 
 A module that does not parse has no index; then, and with an older poc,
 pocls uses the guesses above, and references, highlights and rename give
-nothing. Fields and type-bound procedures are not in the index yet, nor
-is completion done; `PLAN.md` says what is left.
+nothing. Completion is not done; `PLAN.md` says what is left.
 
 ## Installing
 

@@ -3,7 +3,8 @@
 read and tied to the text that was checked.
 
 poc gives each declaration and use as a line and byte column, its name
-there or a little after it (a receiver's "(", a WITH guard's WITH). The
+there or a little after it (a receiver's "(", a WITH guard's WITH, a
+field's or a type-bound procedure's "."). The
 name itself is the first token so spelt at or after that place, which
 this module finds with the scanner. Positions here are pocls's, as in
 oberon.py: (line, column), 0-based, the column a count of characters.
@@ -38,12 +39,12 @@ class Span:
 @dataclass
 class Decl:
     at: tuple[int, int]        # poc's (line, column): the declaration's key, @L:C
-    kind: str                  # const type var param proc module method
+    kind: str                  # const type var param proc module field method
     name: str
     mark: str                  # "*" exported, "-" read-only, "." not
     scope: tuple[int, int] | None  # the procedure it is declared in; None: the module
     module: str | None = None  # an import's module
-    receiver: str | None = None  # a method's type
+    record: str | None = None  # a field's or method's record, by its path: T, P.base, T.f
     span: Span | None = None
     end: tuple[int, int] | None = None  # a procedure's END, pocls's position
 
@@ -51,9 +52,10 @@ class Decl:
 @dataclass
 class Use:
     at: tuple[int, int]
-    text: str                  # as written: x or M.x
+    text: str                  # as written: x or M.x; a member's name
     local: tuple[int, int] | None    # the declaration in this module
-    external: tuple[str, str] | None  # (module, name) declared by another
+    external: tuple[str, str] | None  # (module, name) declared by another; a
+                                      # member's name is record.name
     span: Span | None = None   # the name (x of M.x)
     qualifier: Span | None = None  # M of M.x
 
@@ -64,8 +66,25 @@ class Use:
 
 # What a name refers to, the same in every module's index: ("ext",
 # module, name) for something a module declares at its top level, which
-# other modules can name; ("local", path, line, column) for anything else.
+# other modules can name, name being record.name for a member of a record
+# with a path (a field or a type-bound procedure); ("local", path, line,
+# column) for anything else.
 Target = tuple
+
+_TOP_KINDS = ("const", "type", "var", "proc")
+_MEMBER_KINDS = ("field", "method")
+
+
+def _external_name(d: Decl) -> str | None:
+    """d's name in an ("ext", ...) target, None if other modules cannot
+    name it."""
+    if d.scope is not None:
+        return None
+    if d.kind in _TOP_KINDS:
+        return d.name
+    if d.kind in _MEMBER_KINDS and d.record is not None:
+        return d.record + "." + d.name
+    return None
 
 
 @dataclass
@@ -96,9 +115,9 @@ class Index:
                 return ("ext",) + entry.external
             decl = self.decls.get(entry.local) if entry.local else None
             return self.target(decl) if decl is not None else None
-        if (entry.scope is None and self.module
-                and entry.kind in ("const", "type", "var", "proc")):
-            return ("ext", self.module, entry.name)
+        name = _external_name(entry)
+        if name is not None and self.module:
+            return ("ext", self.module, name)
         return ("local", self.path) + entry.at
 
     def declaration(self, target: Target) -> Decl | None:
@@ -108,7 +127,7 @@ class Index:
         if target[1] != self.module:
             return None
         for d in self.decls.values():
-            if d.scope is None and d.name == target[2] and d.kind in ("const", "type", "var", "proc"):
+            if _external_name(d) == target[2]:
                 return d
         return None
 
@@ -126,11 +145,31 @@ class Index:
         return found
 
     def is_forward(self, use: Use) -> bool:
-        """Whether use is a forward declaration's name (PROCEDURE ^ P)."""
+        """Whether use is a forward declaration's name: PROCEDURE ^ P, or
+        PROCEDURE ^ (r: T) P."""
         decl = self.decls.get(use.local) if use.local else None
-        if decl is None or decl.kind != "proc" or use.span is None:
+        if decl is None or decl.kind not in ("proc", "method") or use.span is None:
             return False
-        return self._token_before(use.span) == "^"
+        before = self._token_before(use.span)
+        if before == ")":
+            before = self._token_before_group(use.span)
+        return before == "^"
+
+    def _token_before_group(self, span: Span) -> str | None:
+        """The token before the parenthesized group that ends just before
+        span."""
+        tokens = self._tokens()
+        k = bisect.bisect_left(self._starts, (span.line, span.start)) - 1
+        depth = 0
+        while k >= 0:
+            if tokens[k].text == ")":
+                depth += 1
+            elif tokens[k].text == "(":
+                depth -= 1
+                if depth == 0:
+                    return tokens[k - 1].text if k > 0 else None
+            k -= 1
+        return None
 
     def _token_before(self, span: Span) -> str | None:
         tokens = self._tokens()
@@ -162,8 +201,8 @@ def parse(output: str, text: str, path: str = "") -> Index | None:
                 d = Decl(at, f[3], f[4], f[5], _key(f[6]))
                 if d.kind == "module" and len(f) >= 8:
                     d.module = f[7]
-                if d.kind == "method":
-                    d.receiver, _, d.name = d.name.rpartition(".")
+                if d.kind in _MEMBER_KINDS and len(f) >= 8 and f[7] != "-":
+                    d.record = f[7]
                 index.decls[at] = d
             elif f[0] == "use" and len(f) >= 5:
                 target = f[4]

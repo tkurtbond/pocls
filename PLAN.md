@@ -295,8 +295,8 @@ base record that `ObjectDesc` and `Types.FieldDesc` both extend. Instead:
   A lookup made twice for one name (`CheckDesignator`, then
   `CheckProcedureValue`) is written once, deduplicated by position.
 
-The index as built (step 1, on Peaseblossom's `pocls` branch, not yet
-merged; Peaseblossom's `reference-guide.md`, section 8, "The name
+The index as built (steps 1 and 2, on Peaseblossom's `pocls` branch,
+not yet merged; Peaseblossom's `reference-guide.md`, section 8, "The name
 index", is the full description). It goes to standard output in place
 of "semantic OK"; messages stay on standard error. `@L:C` is a
 declaration in this module, by its position:
@@ -304,41 +304,61 @@ declaration in this module, by its position:
 poc-index 1
 decl L C kind name mark scope [module]   (kind: const type var param proc module;
                                           mark: * - .; scope: @L:C or -)
-decl L C method T.name mark -            (a type-bound procedure of T)
+decl L C field name mark scope record   (record: its path, T, P.base, T.f,
+decl L C method name mark - record        A.element; - if it has none)
 use L C text @L:C                        (text as written: x or M.x)
 use L C text M.x                         (M the imported module's own name)
+use L C name M.record.name               (a field or type-bound procedure of
+                                          a record M declares)
 range L C endL endC                      (the procedure named at L C)
 ```
 - A procedure's `L C` is its name's. Any other `L C` is the name's or
-  before it (a receiver's `(`, a `WITH` guard's `WITH`): the name is the
-  first one so spelt at or after it. No length is given.
-- A procedure declared forward is declared at its body; the forward
-  declaration's name is a use of it.
+  before it (a receiver's `(`, a `WITH` guard's `WITH`, a member's `.`):
+  the name is the first one so spelt at or after it. No length is given.
+- A procedure declared forward, type-bound or not, is declared at its
+  body; the forward declaration's name is a use of it. A receiver's type
+  name is a use at the receiver's `(`.
+- A member of an imported record with no path (a variable's own record
+  type) is left out. `x.P^` is a use of the base type's `P`.
 - A `WITH` guard's narrowed variable is not a declaration: its uses point
   to the variable narrowed.
 - A module with semantic errors still has an index; one that does not
   parse has none. Predeclared names are left out.
-- Cost: on atla, checking `SemanticActions.Mod` takes 0.03 s plain and
-  0.08 s with `-index` (7469 lines of index). Checked over all of poc's
-  source: every entry's name is where the contract says (87373 entries).
+- Cost: on atla, checking `SemanticActions.Mod` takes 0.05-0.06 s plain
+  and 0.07 s with `-index` (9309 lines of index, step 2). Checked over
+  all of poc's source: every entry's name is where the contract says, and
+  every `@L:C` is a declaration of that name (100714 entries).
 
 pocls reads the index (`pocls/index.py`) when `poc -help` lists
 `-index`, and keeps phase A's guesses otherwise: exact definition and
-hover, references, document highlights, and rename within a module.
+hover, references, document highlights, and rename within a module. A
+member of a record with a path is named across modules as ("ext", M,
+"record.name"), so its references reach the open modules.
 
 Open:
-- the merge into Peaseblossom's main. The host gate passed on atla,
-  cymoril, artos and alerik (2026-12-11). The VAX/VMS guest measurement
-  is done (2026-12-11; below, "Keeping VAX/VMS as it is"): no slower,
-  and the extra memory is when the heap grows, not what poc keeps.
+- the merge into Peaseblossom's main. Step 1: the host gate passed on
+  atla, cymoril, artos and alerik (2026-12-11), and the VAX/VMS guest
+  measurement is done (2026-12-11; below, "Keeping VAX/VMS as it is"):
+  no slower, and the extra memory is when the heap grows, not what poc
+  keeps. Step 2: the host gate passed on atla, cymoril, artos and alerik
+  (2026-12-11), and the guest measurement is done (2026-12-11; below):
+  the same, and once again the extra memory comes from when the heap
+  grows.
 
 Open, in pocls's use of the index:
 - references reach only the open modules, not the project's other
   modules (see "Open questions");
 - rename is refused for an exported name, an import, a type-bound
-  procedure, a parameter of a type-bound or forward-declared procedure,
-  and a type used as a receiver: the index does not hold enough (step 2)
-  or the edit would reach other modules;
+  procedure (its overriding and overridden procedures would have to
+  change with it; the index does not say which override which), and a
+  parameter of a forward-declared procedure (the forward declaration's
+  parameters are not in the index); an exported name's edit would reach
+  other modules;
+- renaming a field does not check the new name against the fields of
+  an imported base type that this module never names: poc then reports
+  the duplicate;
+- definition of a member of a module that is not open finds it by text
+  (`oberon.find_member`), a guess;
 - hover from the index only for names the scanner's outline has (not
   parameters or names in a procedure's sections it misses); otherwise
   phase A's hover;
@@ -346,17 +366,12 @@ Open, in pocls's use of the index:
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 
-Open, for step 2:
-- uses of fields and type-bound procedures (`x.f`, `x.P()`) are not
-  recorded, nor declarations of fields;
-- a receiver's type name is not recorded as a use;
-- a forward declaration of a type-bound procedure is not written.
-
 The order of the work is now:
 1. **The hook and `-index` for names** (`FindQualified`): declarations
    and every use of a declared name. This alone gives exact definition,
    references, highlights and rename within a module.
-2. **Fields and type-bound procedures**, from the selector loop.
+2. **Fields and type-bound procedures**, from the selector loop (done
+   on the branch, 2026-12-11).
 3. **Parser recovery** (item 2). Until then, a file with a parse error
    has no index, and pocls keeps its last one and phase A's guesses.
 4. **A module's and a record's `END`** (item 4), if ranges need them.
@@ -403,6 +418,22 @@ Measured on the guest on 2026-12-11, main (352161ea) against the
   its heap grew one more step during the check. The peak depends on
   when collections happen; the census alone moved it to 28,971 against
   29,009. Details are in Peaseblossom's `PLAN.md`, item 25.
+
+Step 2 (fields and type-bound procedures), measured on the guest on
+2026-12-11, main (352161ea) against the branch, alternated A B B A A B,
+CPU time:
+
+- poc compiling itself: 126.9, 115.4 and 149.2 s against 128.0, 115.9
+  and 138.4 s.
+- The 400-function module: 19.2, 17.7 and 24.1 s against 19.8, 18.7
+  and 20.6 s. The guest's load moves single runs more than the change
+  does.
+- Virtual peak: 28,492 pages against 28,685 compiling poc, and for the
+  400-function module 20,282 against 24,067, the same in every run.
+  With `POC_MEMORY_CENSUS` set, the module's peaks were 20,795 against
+  20,801, with the same heap (7,172,568 bytes) and the same live data
+  once every module was checked, and at the end the branch had less.
+  So again, the peak depends on when collections happen.
 
 - **Nothing new in the VMS image.** The index writer is a separate module
   imported only by the LLVM driver; the VMS driver gets a stub, as

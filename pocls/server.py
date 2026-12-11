@@ -599,8 +599,9 @@ class Server:
         return None
 
     def _external_location(self, module: str, name: str, doc: Document):
-        """Where module declares name: in its source, by its index when it
-        has a fresh one, else by the scanner; or in its interface."""
+        """Where module declares name (record.name for a member of a
+        record): in its source, by its index when it has a fresh one, else
+        by the scanner; or in its interface."""
         if module == "SYSTEM":
             return None
         source = self._module_source(module, doc)
@@ -611,6 +612,10 @@ class Server:
         decl = index.declaration(("ext", module, name)) if index is not None else None
         if decl is not None and decl.span is not None:
             return self._span_location(source, decl.span)
+        record, _, member = name.rpartition(".")
+        if record:
+            t = oberon.find_member(oberon.tokenize(text or ""), record, member)
+            return self._span_location(source, name_index.Span(t.line, t.column, t.end_column)) if t else None
         sym = oberon.find_top_level(self._outline_of(source), name)
         return self._symbol_location(source, sym) if sym else None
 
@@ -637,8 +642,10 @@ class Server:
             return None
         path, text = made
         lines = positions.split_lines(text)
-        if name is None:
-            t = oberon.header(text).name_token
+        record, _, member = (name or "").rpartition(".")
+        if name is None or record:
+            t = (oberon.find_member(oberon.tokenize(text), record, member) if record
+                 else oberon.header(text).name_token)
             if t is None:
                 return None
             start, end = (t.line, t.column), (t.line, t.end_column)
@@ -780,23 +787,19 @@ class Server:
         if decl is None:
             raise RequestFailed("%s is declared in another module" % entry.text
                                 if isinstance(entry, name_index.Use) else "not a name pocls can rename")
-        if decl.kind not in ("const", "type", "var", "param", "proc"):
-            raise RequestFailed("pocls cannot rename %s %s yet" % (
-                "a type-bound procedure" if decl.kind == "method" else "an import", decl.name))
+        if decl.kind == "method":
+            # its overriding and overridden procedures would have to change too
+            raise RequestFailed("pocls cannot rename a type-bound procedure, %s, yet" % decl.name)
+        if decl.kind not in ("const", "type", "var", "param", "proc", "field"):
+            raise RequestFailed("pocls cannot rename an import, %s" % decl.name)
         if decl.mark != ".":
             raise RequestFailed("%s is exported: other modules may use it" % decl.name)
         if decl.kind == "param":
             owner = index.decls.get(decl.scope) if decl.scope else None
-            if owner is not None and owner.kind == "method":
-                raise RequestFailed("pocls cannot rename a type-bound procedure's parameter yet")
             if owner is not None and any(index.is_forward(u) for u in index.uses
                                          if u.local == owner.at):
                 raise RequestFailed("%s has a forward declaration, whose parameters "
                                     "poc's index does not give" % owner.name)
-        if decl.kind == "type" and any(d.kind == "method" and d.receiver == decl.name
-                                       for d in index.decls.values()):
-            raise RequestFailed("%s is a receiver's type, which poc's index does not give yet"
-                                % decl.name)
         if decl.span is None:
             raise RequestFailed("poc's index does not say where %s is" % decl.name)
         return index, decl, entry

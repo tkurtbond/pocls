@@ -1,5 +1,5 @@
 """Reading poc's name index (index.py), from what poc printed for
-Peaseblossom's test/conformance/poc-index/Index.mod."""
+Peaseblossom's test/conformance/poc-index/Index.mod and Members.mod."""
 
 import unittest
 
@@ -57,17 +57,23 @@ decl 3 9 const Max * -
 decl 5 5 type Shape * -
 use 5 25 ShapeDesc @6:5
 decl 6 5 type ShapeDesc * -
+decl 6 25 field x - - ShapeDesc
 decl 7 5 type Circle . -
 use 7 25 CircleDesc @8:5
 decl 8 5 type CircleDesc . -
 use 8 18 ShapeDesc @6:5
+decl 8 37 field r . - CircleDesc
 decl 9 7 var total - -
 decl 9 24 var s . -
 use 9 27 Shape @5:5
 decl 9 34 var n . -
 use 9 37 L.Node Lib.Node
 use 11 15 Later @34:13
+use 12 15 Shape @5:5
+use 12 27 Area @14:25
 decl 14 13 param sh . @14:25
+use 14 13 Shape @5:5
+decl 14 25 method Area * - ShapeDesc
 decl 18 13 proc Twice . -
 decl 18 19 param n . @18:13
 decl 18 35 param out . @18:13
@@ -85,7 +91,9 @@ use 27 22 Shape @5:5
 use 29 5 sh @27:18
 use 29 5 Circle @7:5
 use 29 31 sh @27:18
+use 29 33 r @8:37
 use 30 17 sh @27:18
+use 30 19 x @6:25
 decl 34 13 proc Later . -
 decl 34 19 param k . @34:13
 use 35 9 total @9:7
@@ -102,12 +110,119 @@ use 39 46 n @9:34
 use 40 6 SYSTEM.ADR SYSTEM.ADR
 use 40 17 total @9:7
 use 40 37 total @9:7
-decl 14 25 method Shape.Area * -
 range 14 25 16 3
 range 18 13 25 3
 range 20 15 22 5
 range 27 13 32 3
 range 34 13 36 3
+"""
+
+MEMBERS = """\
+MODULE Members;
+  IMPORT Lib;
+  TYPE
+    Node = POINTER TO NodeDesc;
+    NodeDesc = RECORD (Lib.NodeDesc) next: Node; pos: RECORD x, y: INTEGER END END;
+    List* = POINTER TO RECORD head-: Node END;
+    Pt = RECORD x, y: INTEGER END;
+  CONST origin = Pt{x := 0, y := 1};
+  VAR n: Node; l: List; v: Lib.Node; p: Pt;
+
+  PROCEDURE ^ (m: Node) Size(): INTEGER;
+
+  PROCEDURE (m: Node) Size(): INTEGER;
+  BEGIN
+    IF m.next = NIL THEN RETURN 1 ELSE RETURN 1 + m.next.Size() END
+  END Size;
+
+  PROCEDURE (m: Node) Show*;
+  BEGIN m.Show^; m.pos.x := m.value
+  END Show;
+
+  PROCEDURE Local;
+    TYPE R = RECORD a: INTEGER END;
+    VAR r: R;
+  BEGIN r.a := 1
+  END Local;
+
+BEGIN
+  NEW(n); n.value := n.Size(); l.head := n; v.Show; Lib.global.f := 2; p := origin
+END Members.
+"""
+
+MEMBERS_OUTPUT = """\
+poc-index 1
+decl 2 10 module Lib . - Lib
+decl 4 5 type Node . -
+use 4 23 NodeDesc @5:5
+decl 5 5 type NodeDesc . -
+use 5 16 Lib.NodeDesc Lib.NodeDesc
+decl 5 38 field next . - NodeDesc
+use 5 44 Node @4:5
+decl 5 50 field pos . - NodeDesc
+decl 5 62 field x . - NodeDesc.pos
+decl 5 65 field y . - NodeDesc.pos
+decl 6 5 type List * -
+decl 6 31 field head - - List.base
+use 6 38 Node @4:5
+decl 7 5 type Pt . -
+decl 7 17 field x . - Pt
+decl 7 20 field y . - Pt
+decl 8 9 const origin . -
+use 8 18 Pt @7:5
+use 8 21 x @7:17
+use 8 29 y @7:20
+decl 9 7 var n . -
+use 9 10 Node @4:5
+decl 9 16 var l . -
+use 9 19 List @6:5
+decl 9 25 var v . -
+use 9 28 Lib.Node Lib.Node
+decl 9 38 var p . -
+use 9 41 Pt @7:5
+use 11 15 Node @4:5
+use 11 25 Size @13:23
+decl 13 13 param m . @13:23
+use 13 13 Node @4:5
+decl 13 23 method Size . - NodeDesc
+use 15 8 m @13:13
+use 15 9 next @5:38
+use 15 51 m @13:13
+use 15 52 next @5:38
+use 15 57 Size @13:23
+decl 18 13 param m . @18:23
+use 18 13 Node @4:5
+decl 18 23 method Show * - NodeDesc
+use 19 9 m @18:13
+use 19 10 Show Lib.NodeDesc.Show
+use 19 18 m @18:13
+use 19 19 pos @5:50
+use 19 23 x @5:62
+use 19 29 m @18:13
+use 19 30 value Lib.NodeDesc.value
+decl 22 13 proc Local . -
+decl 23 10 type R . @22:13
+decl 23 21 field a . @22:13 -
+decl 24 9 var r . @22:13
+use 24 12 R @23:10
+use 25 9 r @24:9
+use 25 10 a @23:21
+use 29 7 n @9:7
+use 29 11 n @9:7
+use 29 12 value Lib.NodeDesc.value
+use 29 22 n @9:7
+use 29 23 Size @13:23
+use 29 32 l @9:16
+use 29 33 head @6:31
+use 29 42 n @9:7
+use 29 45 v @9:25
+use 29 46 Show Lib.NodeDesc.Show
+use 29 53 Lib.global Lib.global
+use 29 72 p @9:38
+use 29 77 origin @8:9
+range 13 23 16 3
+range 18 23 20 3
+range 22 13 26 3
 """
 
 
@@ -134,7 +249,9 @@ class Reading(unittest.TestCase):
 
     def test_declarations(self):
         area = self.index.decls[(14, 25)]
-        self.assertEqual((area.kind, area.receiver, area.name, area.mark), ("method", "Shape", "Area", "*"))
+        self.assertEqual((area.kind, area.record, area.name, area.mark), ("method", "ShapeDesc", "Area", "*"))
+        x = self.index.decls[(6, 25)]
+        self.assertEqual((x.kind, x.record, x.name, x.mark, x.scope), ("field", "ShapeDesc", "x", "-", None))
         self.assertEqual(area.end, (15, 2))
         lib = self.index.decls[(2, 10)]
         self.assertEqual((lib.kind, lib.name, lib.module), ("module", "L", "Lib"))
@@ -157,6 +274,24 @@ class Reading(unittest.TestCase):
     def test_forward(self):
         uses = [u for u in self.index.uses if u.text == "Later"]
         self.assertEqual([self.index.is_forward(u) for u in uses], [True, False])
+        area = [u for u in self.index.uses if u.text == "Area"]
+        self.assertEqual([self.index.is_forward(u) for u in area], [True])
+
+    def test_members(self):
+        ix = self.index
+        # sh.x: the use is at the ".", the name after it
+        x = ix.entry_at(29, 19)
+        self.assertEqual((x.at, x.text, x.span.start), ((30, 19), "x", 19))
+        self.assertEqual(ix.target(x), ("ext", "Index", "ShapeDesc.x"))
+        self.assertEqual(ix.declaration(ix.target(x)), ix.decls[(6, 25)])
+        self.assertEqual([(s.line, s.start, d) for s, d in ix.occurrences(ix.target(x))],
+                         [(5, 24, True), (29, 19, False)])
+        r = ix.entry_at(28, 33)
+        self.assertEqual(ix.target(r), ("ext", "Index", "CircleDesc.r"))
+        # the receiver's type, in the forward declaration and the body
+        shape = [(s.line, s.start) for s, _ in ix.occurrences(("ext", "Index", "Shape"))]
+        self.assertIn((11, 19), shape)
+        self.assertIn((13, 17), shape)
 
     def test_no_index(self):
         self.assertIsNone(index.parse("", SOURCE))
@@ -172,6 +307,51 @@ class Reading(unittest.TestCase):
         # checked, gets no place
         ix = index.parse("poc-index 1\ndecl 3 9 const Nowhere * -\n", SOURCE)
         self.assertIsNone(ix.decls[(3, 9)].span)
+
+
+class Members(unittest.TestCase):
+    def setUp(self):
+        self.index = index.parse(MEMBERS_OUTPUT, MEMBERS, "/p/Members.mod")
+        self.lines = MEMBERS.splitlines()
+
+    def text(self, span):
+        return self.lines[span.line][span.start:span.end]
+
+    def test_names_found(self):
+        for d in self.index.decls.values():
+            self.assertEqual(self.text(d.span), d.name, d)
+        for u in self.index.uses:
+            self.assertEqual(self.text(u.span), u.name, u)
+
+    def test_imported_members(self):
+        ix = self.index
+        value = [u for u in ix.uses if u.text == "value"]
+        self.assertEqual({ix.target(u) for u in value}, {("ext", "Lib", "NodeDesc.value")})
+        # m.Show^ calls the base type's Show
+        self.assertEqual(ix.target(ix.entry_at(18, 12)), ("ext", "Lib", "NodeDesc.Show"))
+        self.assertIsNone(ix.declaration(("ext", "Lib", "NodeDesc.Show")))
+
+    def test_record_paths(self):
+        ix = self.index
+        head = ix.decls[(6, 31)]
+        self.assertEqual(ix.target(head), ("ext", "Members", "List.base.head"))
+        pos_x = ix.decls[(5, 62)]
+        self.assertEqual(ix.target(pos_x), ("ext", "Members", "NodeDesc.pos.x"))
+        # the literal's x is Pt's, not pos's
+        self.assertEqual(ix.target(ix.entry_at(7, 20)), ("ext", "Members", "Pt.x"))
+        # a procedure's own record: no path, local to this module
+        a = ix.decls[(23, 21)]
+        self.assertEqual((a.record, ix.target(a)), (None, ("local", "/p/Members.mod", 23, 21)))
+        self.assertEqual([(s.line, s.start) for s, _ in ix.occurrences(ix.target(a))],
+                         [(22, 20), (24, 10)])
+
+    def test_methods(self):
+        ix = self.index
+        size = ix.decls[(13, 23)]
+        target = ix.target(size)
+        self.assertEqual(target, ("ext", "Members", "NodeDesc.Size"))
+        self.assertEqual([(s.line, s.start, d) for s, d in ix.occurrences(target)],
+                         [(10, 24, False), (12, 22, True), (14, 57, False), (28, 23, False)])
 
 
 if __name__ == "__main__":

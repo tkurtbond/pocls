@@ -180,7 +180,7 @@ class Project:
         self.open_texts: dict[str, str] = {}  # absolute path -> editor text
         self.cache_root = cache_root
         self._modules: dict[str, _ModuleState] = {}
-        self._show_cache: dict[tuple[str, str], str | None] = {}
+        self._show_cache: dict[tuple[str, str, str], str] = {}
         self._configure()
 
     # -- directories
@@ -539,15 +539,23 @@ class Project:
                     self.save_modules()
                 except (PocNotFound, subprocess.TimeoutExpired):
                     return None
-        key = (module, os.path.dirname(from_path) if from_path else "")
+        # Keyed by the interface poc reads, which another pocls sharing the
+        # cache may rewrite; a failure is not kept, so the next hover asks
+        # poc again.
+        from_dir = os.path.dirname(from_path) if from_path else ""
+        library = self.library_of(module)
+        sym = (os.path.join(library, module + ".sym") if library is not None
+               else self._sym_of(module, self.locate(module, from_dir or None), from_dir))
+        key = (module, from_dir, _file_hash(sym) or "")
         if key in self._show_cache:
             return self._show_cache[key]
         try:
             proc = self._run(["-show-module", module], self.empty_dir)
         except (PocNotFound, subprocess.TimeoutExpired):
             return None
-        shown = positions.decode(proc.stdout) if proc.returncode == 0 else None
-        self._show_cache[key] = shown
+        if proc.returncode != 0:
+            return None
+        shown = self._show_cache[key] = positions.decode(proc.stdout)
         return shown
 
     def interface_file(self, module: str, from_path: str | None) -> tuple[str, str] | None:

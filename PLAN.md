@@ -130,6 +130,14 @@ Still to do in phase A:
   how many there are, and the headings of the first 20 procedures. Lexer
   is 9 lines, SyntaxTree 5; hover on `M.x` still gives x's whole
   declaration.
+  Found on konrad: a module hover gave only `MODULE Modules`, and kept
+  giving it. `show_module` remembered a failed `-show-module` for the
+  server's life, and a remembered answer outlived an interface rewritten
+  by another pocls sharing the cache. A failure is no longer kept, and
+  an answer is kept under the hash of the `.sym` poc reads.
+  `test_hover_tries_again`. (Not changed: `_sym_of` also looks for a
+  `.sym` in the importing module's directory, which neither `-check` nor
+  `-show-module` reads, since both run in a scratch directory.)
 - [done] Try it in an interactive Emacs, with a real Oberon-2 mode
   (MELPA's oberon.el, through oberon-mode-tweaks' `oberon-pocls.el`).
   In daily use it found two bugs:

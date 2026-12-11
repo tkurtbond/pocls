@@ -330,6 +330,27 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.diagnostics(uri), [])
         self.assertEqual(self.interfaces(), ["Mid.Mod", "Mid.Mod"])
 
+    def test_hover_tries_again(self):
+        # a module poc could not show is asked for again at the next hover,
+        # not remembered as having nothing: here its interface appears
+        # without this pocls writing it, as another pocls sharing the cache
+        # writes it
+        text = "MODULE Use;\nIMPORT Later;\nEND Use.\n"
+        uri = Path(self.dir, "Use.Mod").as_uri()
+        self.open(uri, text)
+        pos = {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}
+        hover = self.request("textDocument/hover", pos)
+        self.assertEqual(hover["contents"]["value"], "```oberon\nMODULE Later\n```")
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.mkdir(elsewhere)
+        with open(os.path.join(elsewhere, "Later.Mod"), "w") as f:
+            f.write("MODULE Later;\nVAR k*: INTEGER;\nEND Later.\n")
+        [sym_dir] = Path(self.tmp.name, "cache").glob("*/sym")
+        subprocess.run(["poc", "-output-dir", str(sym_dir), "-emit-interface", "Later.Mod"],
+                       cwd=elsewhere, check=True, stdout=subprocess.DEVNULL)
+        hover = self.request("textDocument/hover", pos)
+        self.assertIn("k*: INTEGER", hover["contents"]["value"])
+
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,
         # which uses one too

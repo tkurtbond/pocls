@@ -195,7 +195,7 @@ class Index:
 
 def parse(output: str, text: str, path: str = "") -> Index | None:
     """The index in poc's standard output, for text; None if it has none
-    (a module that did not parse)."""
+    (a module that did not parse, from a poc before parser recovery)."""
     lines = output.splitlines()
     try:
         first = lines.index(VERSION_LINE)

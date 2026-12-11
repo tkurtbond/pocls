@@ -272,7 +272,7 @@ What poc has already:
   `WITH` guards and others. Fields and type-bound procedures are found
   in `CheckDesignator`'s loop over the selectors.
 - **No parser recovery:** `ExpectToken` reports and advances, nothing
-  more.
+  more. (Step 3 below changes that.)
 - **No collected diagnostics:** `Diagnostics.Error` writes to `Err` and
   counts.
 
@@ -380,31 +380,33 @@ The order of the work is now:
    references, highlights and rename within a module.
 2. **Fields and type-bound procedures**, from the selector loop (done
    on the branch, 2026-12-11).
-3. **Parser recovery** (item 2). Until then, a file with a parse error
-   has no index, and pocls falls back on phase A's guesses.
-   Designed 2026-12-11; the full design is in Peaseblossom's `PLAN.md`,
-   item 25, step 3, on the `pocls` branch. In short:
-   - `ExpectToken` and `ExpectIdent` stop swallowing a token that begins
-     or ends a construct (`BEGIN`, `END`, `PROCEDURE`, the section
-     keywords, `ELSE`, `ELSIF`, `UNTIL`, `|`). Today a missing `;` before
-     `BEGIN` eats the `BEGIN`; that one case gives ten messages.
-   - The statement and declaration loops get sync points: a missing `;`
-     between statements is reported and taken as read, and anything
-     else is skipped to the next `;` or stop token.
-   - The parser reports nothing at or before the place of its last
-     error.
-   - Under `-index` only, the check runs after a parse error, so pocls
-     gets an index for what parsed. The checker learns to say nothing
-     about, and not trap on, the parser's placeholders (a NIL name, a
-     NIL expression, a type with no name). The places to fix are found
-     by a fuzz script that deletes or inserts a token at every place in
-     every conformance source.
-   - Seven fixtures' expected output changes, all to fewer messages.
-   - The change is in the front end, so it is in the VMS image: a few
-     hundred bytes, and no work on a module without errors. Measure it
-     as for steps 1 and 2.
+3. **Parser recovery** (item 2). Built on the branch 2026-12-11; the
+   gate passed, and on the VAX/VMS guest `POC.EXE` is 5 blocks larger
+   and no slower. The fuzz test over the conformance suite (81,888
+   runs) found two crashes, both in the checker on main too, reached by
+   source that parses: Peaseblossom's bugs 48 and 49, open.
+   What was built, and where it differs from the design, is in
+   Peaseblossom's `PLAN.md`, item 25, step 3, on the `pocls` branch. In
+   short:
+   - `ExpectToken` and `ExpectIdent` keep a token that ends a construct
+     or begins a statement; a missing `;` before `BEGIN` is now one
+     message, not ten.
+   - The statement and declaration loops get sync points; an IF (or
+     CASE, WHILE, ...) with no `END` is reported where the block's name
+     is read as a statement; text between procedures is skipped.
+   - One message per mistake, by a flag in the parser cleared when it
+     takes an expected token.
+   - Under `-index` only, the check runs after a parse error, silently:
+     only the parse errors are reported, and the index is of what
+     parsed. The parser gives a name it did not find as `Names.missing`
+     ("?"), not NIL, so the checker does not trap; the index leaves it
+     out. `tools/parse-fuzz` deletes or inserts a token at every place
+     in the sources given and checks that poc never traps.
+   - Fixture `parser-recovery`; four fixtures' expected output is now
+     fewer messages.
    pocls needs no change for it: it uses an index made with errors as
-   any other. Its test that a parse error gives no index changes.
+   any other, and refuses a rename in a module with errors either way.
+   Its test of a text that does not parse accepts both pocs.
 4. **A module's and a record's `END`** (item 4), for the outline's
    ranges. Small: part of the feature that goes to Peaseblossom's main.
    With it, **2b, which procedure overrides which** (`decl ...

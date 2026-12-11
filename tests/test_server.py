@@ -300,12 +300,15 @@ class EndToEnd(unittest.TestCase):
         lines = edited.splitlines()
         marks = self.request("textDocument/documentHighlight", {"textDocument": doc, "position": at(7, "n")})
         self.assertEqual(ranges(marks), [(2, 4, 5), (7, 6, 7), (7, 10, 11)])
-        # a text that does not parse has no index: the scanner answers
+        # a text that does not parse: no index from a poc before parser
+        # recovery (Peaseblossom's PLAN.md item 25, step 3), and an index of
+        # what parsed from one after it; either way no rename, and a
+        # definition is still found
         self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 3},
                                                "contentChanges": [{"text": edited.replace("VAR n", "VAR n,")}]})
         error = self.request_error("textDocument/rename", {"textDocument": doc, "position": at(7, "n"),
                                                            "newName": "m"})
-        self.assertIn("no index", error["message"])
+        self.assertRegex(error["message"], "no index|errors")
         where = self.request("textDocument/definition", {"textDocument": doc, "position": at(7, "n")})
         self.assertEqual(where["range"]["start"], {"line": 2, "character": 4})
 

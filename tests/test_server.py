@@ -354,6 +354,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(hover["contents"]["value"].splitlines()[1],
                          "MODULE Later;  (* 1 variable *)")
 
+    def test_stray_interface(self):
+        # Given has no source, and its interface is in the cache. A Given.sym
+        # next to the module that imports it is never read by poc, so pocls
+        # must not key what it remembers on it.
+        def emit(text, out):
+            src = os.path.join(self.tmp.name, "given")
+            os.makedirs(src, exist_ok=True)
+            with open(os.path.join(src, "Given.Mod"), "w") as f:
+                f.write(text)
+            subprocess.run(["poc", "-output-dir", out, "-emit-interface", "Given.Mod"],
+                           cwd=src, check=True, stdout=subprocess.DEVNULL)
+            os.remove(os.path.join(src, "Given.Mod"))
+
+        text = "MODULE Use;\nIMPORT Given;\nEND Use.\n"
+        uri = Path(self.dir, "Use.Mod").as_uri()
+        self.open(uri, text)
+        pos = {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}
+        [sym_dir] = Path(self.tmp.name, "cache").glob("*/sym")
+        emit("MODULE Given;\nVAR stray*: INTEGER;\nEND Given.\n", self.dir)
+        emit("MODULE Given;\nVAR a*: INTEGER;\nEND Given.\n", str(sym_dir))
+        self.assertIn("a*: INTEGER", self.request("textDocument/hover", pos)["contents"]["value"])
+        emit("MODULE Given;\nVAR b*: INTEGER;\nEND Given.\n", str(sym_dir))
+        self.assertIn("b*: INTEGER", self.request("textDocument/hover", pos)["contents"]["value"])
+
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,
         # which uses one too

@@ -425,7 +425,7 @@ class Project:
                 continue
             src = self.locate(imp.module, from_dir)
             if read is not None and imp.module not in read:
-                read[imp.module] = self._sym_of(imp.module, src, from_dir)
+                read[imp.module] = self._sym_of(imp.module, src)
             if src is None or src in chain or src in done or src == path:
                 continue
             done.add(src)
@@ -435,14 +435,16 @@ class Project:
             self._write_interfaces(src, src_text, result, chain + (src,), done, read)
             self._emit(src, src_text, result)
 
-    def _sym_of(self, module: str, src: str | None, from_dir: str) -> str:
+    def _sym_of(self, module: str, src: str | None) -> str:
         """The interface poc reads for module: the one pocls writes when
-        its source is found, else a .sym on the search path (a module given
-        without its source), else none (the cache's, which is not there)."""
+        its source is found; else the first on poc's import path, as
+        _path_args gives it (the cache, then the import path), since poc
+        runs in a scratch directory with nothing else in it; else none
+        (the cache's, which is not there)."""
         cached = os.path.join(self.sym_dir, module + ".sym")
         if src is not None:
             return cached
-        for d in self.search_dirs(from_dir):
+        for d in [self.sym_dir] + self.env_import_path() + self.settings.import_path:
             given = os.path.join(d, module + ".sym")
             if os.path.isfile(given):
                 return given
@@ -545,7 +547,7 @@ class Project:
         from_dir = os.path.dirname(from_path) if from_path else ""
         library = self.library_of(module)
         sym = (os.path.join(library, module + ".sym") if library is not None
-               else self._sym_of(module, self.locate(module, from_dir or None), from_dir))
+               else self._sym_of(module, self.locate(module, from_dir or None)))
         key = (module, from_dir, _file_hash(sym) or "")
         if key in self._show_cache:
             return self._show_cache[key]

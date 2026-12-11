@@ -152,11 +152,12 @@ Still to do in phase A:
     another. Fixed in `oberon-pocls.el` (see its HANDOFF.md);
   - definition and hover on the module's name in `IMPORT a := M` found
     nothing (only the alias `a` was looked up). Fixed; `test_everything`.
-- `_sym_of` looks for a `.sym` in the importing module's directory too,
-  which neither `-check` nor `-show-module` reads, since both run in a
-  scratch directory with only the cache and the import path given. So
-  a check key or a hover's cached answer can depend on a file poc never
-  reads. Make it look where poc looks, or have poc read it.
+- [done] `_sym_of` looked for a `.sym` in the importing module's directory
+  too, which neither `-check` nor `-show-module` reads, since both run in
+  a scratch directory with only the cache and the import path given. So
+  a check key or a hover's cached answer could depend on a file poc never
+  reads, and miss a change to the one it does. It now looks where poc
+  looks: the cache, then the import path. `test_stray_interface`.
 - Workspace folders beyond the first; a project with several import
   path roots.
 - Library projects: modules compiled with `-library` and found through

@@ -1,0 +1,269 @@
+"""Time pocls on a real project, driving it as an editor would.
+
+    python3 tools/measure.py [--poc POC] [--cache DIR] [--log FILE] ROOT MODULE IMPORTED
+
+ROOT is the project's root; pocls reads its .pocls.json as for an
+editor. MODULE (a path under ROOT) is opened and edited in a procedure
+body; IMPORTED, a module MODULE imports, is opened, an exported constant
+is added to it in the editor and taken away again, and the references to
+its first exported procedure are asked for across the project. Each time
+runs from the request, or the edit, to pocls's answer or to the line in
+its log that says the work is done (a module without errors gets no
+diagnostics, so the log is the only sign). The "poc" figures are pocls's
+own, from its log.
+
+Run it twice with the same --cache to see a cold cache, then pocls
+started again on a warm one. Its files go in the cache directory given
+(default: a new one under ./build, kept for the second run), never in
+/tmp. pocls is run from this checkout (python3 -m pocls). The text on
+disk is never changed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+from pocls import oberon  # noqa: E402
+
+TIMEOUT = 600
+
+
+class Client:
+    def __init__(self, root: str, poc: str | None, cache: str, log: str):
+        self.log = log
+        open(log, "w").close()
+        options = {"cacheDir": cache}
+        if poc:
+            options["poc"] = poc
+        self.proc = subprocess.Popen([sys.executable, "-m", "pocls", "--stdio", "--log", log],
+                                     cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.messages: queue.Queue = queue.Queue()
+        self.next_id = 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.request("initialize", {"processId": os.getpid(), "rootUri": Path(root).as_uri(),
+                                    "capabilities": {}, "initializationOptions": options})
+        self.notify("initialized", {})
+
+    def _read(self) -> None:
+        out = self.proc.stdout
+        while True:
+            length = None
+            while True:
+                line = out.readline()
+                if not line:
+                    self.messages.put(None)
+                    return
+                line = line.strip()
+                if not line:
+                    break
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+            msg = json.loads(out.read(length))
+            if "method" in msg and "id" in msg:   # a request from pocls
+                self.send({"id": msg["id"], "result": None})
+            elif "id" in msg:
+                self.messages.put(msg)
+
+    def send(self, msg: dict) -> None:
+        body = json.dumps(msg).encode()
+        self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        self.proc.stdin.flush()
+
+    def notify(self, method: str, params) -> None:
+        self.send({"method": method, "params": params})
+
+    def request(self, method: str, params):
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        while True:
+            msg = self.messages.get(timeout=TIMEOUT)
+            if msg is None:
+                sys.exit("pocls stopped")
+            if msg.get("id") == self.next_id:
+                return msg.get("result")
+
+    def log_size(self) -> int:
+        return os.path.getsize(self.log)
+
+    def wait_log(self, since: int, pattern: str, count: int = 1) -> list[re.Match]:
+        """The first count lines of the log written after offset since
+        that match pattern, once there are that many."""
+        rx = re.compile(pattern)
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            with open(self.log, encoding="utf-8", errors="replace") as f:
+                f.seek(since)
+                found = [m for m in map(rx.search, f.read().splitlines()) if m]
+            if len(found) >= count:
+                return found[:count]
+            if time.monotonic() > deadline:
+                sys.exit("no %r in the log after %d s" % (pattern, TIMEOUT))
+            time.sleep(0.005)
+
+    def wait_indexed(self, since: int):
+        """Once pocls has indexed while idle all it last listed after
+        offset since (each list replaces the one before): how many, and
+        the matches of their "indexed" lines."""
+        listing = re.compile(r"indexing (\d+) module\(s\) while idle")
+        indexed = re.compile(r"indexed (.*) while idle in ([0-9.]+) s")
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            count, done = None, []
+            with open(self.log, encoding="utf-8", errors="replace") as f:
+                f.seek(since)
+                for line in f.read().splitlines():
+                    m = listing.search(line)
+                    if m:
+                        count, done = int(m.group(1)), []
+                    elif count is not None:
+                        m = indexed.search(line)
+                        if m:
+                            done.append(m)
+            if count is not None and len(done) >= count:
+                return count, done
+            if time.monotonic() > deadline:
+                sys.exit("indexing not finished after %d s" % TIMEOUT)
+            time.sleep(0.05)
+
+    def peak_memory(self) -> str:
+        try:
+            with open("/proc/%d/status" % self.proc.pid) as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+        return "?"
+
+    def close(self) -> None:
+        self.request("shutdown", None)
+        self.notify("exit", None)
+        self.proc.wait(timeout=60)
+
+
+def report(label: str, seconds: float, note: str = "") -> None:
+    print("%-60s %7.2f s%s" % (label, seconds, "  " + note if note else ""), flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("root")
+    parser.add_argument("module")
+    parser.add_argument("imported")
+    parser.add_argument("--poc", help="the poc to run (default: the project's setting, else poc)")
+    parser.add_argument("--cache", help="pocls's cache directory (default: build/measure-cache)")
+    parser.add_argument("--log", help="pocls's log (default: build/measure.log)")
+    args = parser.parse_args()
+    root = os.path.abspath(os.path.expanduser(args.root))
+    cache = os.path.abspath(args.cache or HERE / "build" / "measure-cache")
+    log = os.path.abspath(args.log or HERE / "build" / "measure.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    main_path = os.path.join(root, args.module)
+    lib_path = os.path.join(root, args.imported)
+    main_text = Path(main_path).read_text(encoding="utf-8")
+    lib_text = Path(lib_path).read_text(encoding="utf-8")
+    main_uri, lib_uri = Path(main_path).as_uri(), Path(lib_path).as_uri()
+    whole = time.monotonic()
+    c = Client(root, args.poc, cache, log)
+    version = {main_uri: 1, lib_uri: 1}
+
+    def checked(path: str, since: int):
+        m = c.wait_log(since, r"(checked|unchanged) %s in ([0-9.]+) s \(interfaces: (.*)\)" % re.escape(path))[0]
+        interfaces = m.group(3).split(", ") if m.group(3) != "none" else []
+        return "[poc %s s, %d interface(s) written]" % (m.group(2), len(interfaces))
+
+    def open_(uri: str, text: str, path: str, label: str) -> None:
+        since = c.log_size()
+        t = time.monotonic()
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "oberon",
+                                                           "version": 1, "text": text}})
+        note = checked(path, since)
+        report(label, time.monotonic() - t, note)
+
+    def change(uri: str, text: str, path: str, label: str, importer: str | None = None) -> None:
+        version[uri] += 1
+        since = c.log_size()
+        t = time.monotonic()
+        c.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version[uri]},
+                                            "contentChanges": [{"text": text}]})
+        note = checked(path, since)
+        report(label, time.monotonic() - t, note)
+        if importer is not None:
+            note = checked(importer, since)
+            report("  ... and %s, which imports it" % os.path.basename(importer), time.monotonic() - t, note)
+
+    def timed(label: str, method: str, params, describe=None):
+        t = time.monotonic()
+        result = c.request(method, params)
+        report(label, time.monotonic() - t, describe(result) if describe else "")
+        return result
+
+    # open MODULE: its check, then the indexing of the rest while idle
+    since = c.log_size()
+    open_(main_uri, main_text, main_path, "open %s, checked" % args.module)
+    t = time.monotonic()
+    count, done = c.wait_indexed(since)
+    report("indexing the other %d modules while idle (from now)" % count, time.monotonic() - t)
+    times = sorted(((float(m.group(2)), m.group(1)) for m in done), reverse=True)
+    each = sorted(s for s, _ in times)
+    print("  one module: median %.2f s, sum %.2f s, largest: %s" % (
+        each[len(each) // 2], sum(each),
+        ", ".join("%s %.2f s" % (os.path.relpath(p, root), s) for s, p in times[:3])), flush=True)
+
+    # an edit in a body, and back
+    tokens = oberon.tokenize(main_text)
+    begin = next(tok for tok in tokens if oberon.is_keyword(tok, "BEGIN"))
+    lines = main_text.split("\n")
+    edited = "\n".join(lines[:begin.line + 1] + [""] + lines[begin.line + 1:])
+    change(main_uri, edited, main_path, "a blank line added to a body, checked (with the pause)")
+    change(main_uri, main_text, main_path, "  taken away again, checked")
+
+    # IMPORTED: opened, its interface edited and back
+    open_(lib_uri, lib_text, lib_path, "open %s, checked" % args.imported)
+    lib_tokens = oberon.tokenize(lib_text)
+    imp = next((i for i, tok in enumerate(lib_tokens) if oberon.is_keyword(tok, "IMPORT")), 0)
+    semi = next(tok for tok in lib_tokens[imp:] if tok.text == ";")
+    lib_lines = lib_text.split("\n")
+    at = len("\n".join(lib_lines[:semi.line])) + (1 if semi.line else 0) + semi.end_column
+    probe = lib_text[:at] + "\nCONST PoclsProbe* = 1;" + lib_text[at:]
+    change(lib_uri, probe, lib_path, "an exported constant added to %s, checked" % args.imported, main_path)
+    change(lib_uri, lib_text, lib_path, "  taken away again, checked", main_path)
+
+    # requests
+    module = oberon.outline(lib_tokens)
+    target = next(s for s in module.children if s.kind == oberon.FUNCTION_KIND and s.exported)
+    params = {"textDocument": {"uri": lib_uri},
+              "position": {"line": target.name_start[0], "character": target.name_start[1]},
+              "context": {"includeDeclaration": True}}
+
+    def places(result):
+        return "(%d in %d modules)" % (len(result or []), len({r["uri"] for r in result or []}))
+
+    label = "references to %s.%s, project-wide" % (module.name, target.name)
+    timed(label, "textDocument/references", params, places)
+    timed("  again", "textDocument/references", params, places)
+    timed("workspace symbols, all", "workspace/symbol", {"query": ""},
+          lambda r: "(%d)" % len(r or []))
+    timed("  again", "workspace/symbol", {"query": ""}, lambda r: "(%d)" % len(r or []))
+    timed("outline of %s" % args.module, "textDocument/documentSymbol", {"textDocument": {"uri": main_uri}})
+    timed("completion in %s's body" % args.module, "textDocument/completion",
+          {"textDocument": {"uri": main_uri}, "position": {"line": begin.line + 1, "character": 0}},
+          lambda r: "(%d)" % len((r or {}).get("items", [])))
+    print("pocls's peak memory: %s" % c.peak_memory())
+    c.close()
+    report("the whole run", time.monotonic() - whole)
+
+
+if __name__ == "__main__":
+    main()

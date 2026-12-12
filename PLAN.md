@@ -709,7 +709,10 @@ costs poc about 0.08 s, well under the 0.3 s pause before it. The
 slowest wait is an importer's check after an interface edit (0.8 s),
 most of it spent writing the interfaces between. Indexing all 65
 modules while idle takes 3.4 to 4.4 s. Phase C is not needed at this
-size.
+size. On pofltk (436 modules indexed, 65,000 lines of its own; measured
+the same day with `tools/measure.py`), opening, edits and requests cost
+the same as on Peaseblossom; only indexing grows, to 22 to 25 s while
+idle, and pocls's peak memory to 253 MB. Not needed there either.
 
 ## Open questions
 
@@ -718,7 +721,9 @@ size.
   while idle (since 2026-12-11) or when first needed, and kept while
   pocls runs. On Peaseblossom's source, indexing every module again
   after a restart took 3.4 s while idle (`docs/performance-results.md`),
-  so not yet.
+  and on pofltk's 436 modules 25 s: still while idle, but a references
+  or workspace-symbol request in that time waits for the modules it
+  needs. Not yet.
 - Should the index (phase B) replace `-show-module` for hover, or keep
   both?
 - Which editors matter beyond Emacs (eglot)? Emacs has no Oberon-2 mode

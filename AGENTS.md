@@ -28,6 +28,8 @@ phase C, a server in Oberon-2 linking poc's front end.
   `POCLS_TEST_POC` names another poc to run, e.g. one with `-index`
   (`test_index` is skipped without it). Give one with its libraries:
   Peaseblossom's `build/bin/poc`, not `build/stage2/bin/poc`.
+- `tools/measure.py`: not a test; drives pocls on a project as an
+  editor would and times each step (`docs/performance-results.md`).
 
 Run one test file with `python3 -m unittest tests.test_oberon`.
 

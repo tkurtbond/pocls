@@ -471,8 +471,14 @@ Open, in pocls's use of the index:
   words, and a later poc's changes would not be noticed;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
-- the outline (document symbols) takes only procedures' ends from the
-  index; what is in it is still the scanner's;
+- the outline (document symbols) is the scanner's, with the ends of
+  procedures and records from the index and (built 2026-12-12) each
+  record's fields under the type, variable or field declared with it
+  (`server._add_fields`: the innermost declaration whose record, as the
+  index says where it ends, holds the field), their types by text
+  (`oberon.declaration_text`); a read-only export is shown with its
+  `-`, not `*`. Open: after an edit there are no fields until the
+  check, as the index is of the text checked;
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 

@@ -102,7 +102,9 @@ an open module and uses it while the text is the one checked:
   that a module changed by something else (`git checkout`, another
   editor) is checked again, and the open modules with it.
 - **Outline**: a procedure, the module and a record end where poc says
-  they do.
+  they do, and each record's fields, with their types, are under the
+  type, variable or field declared with it (a pointer's or an array's
+  record too), once poc has checked the module's text.
 - **Document highlights**: each place in the module naming the same
   thing.
 - **Rename**, of a name not exported, a field's included, within its

@@ -158,6 +158,43 @@ def _inner_declarations(index: name_index.Index, module: str):
 
 
 _FIELD_KIND = 8
+
+
+def _add_fields(module: oberon.Symbol, index: name_index.Index) -> None:
+    """Put the fields index declares into the outline module, each under
+    the symbol of the type, variable or field whose record has it (where
+    the index says the record ends), with its type as written; a field
+    whose record has no symbol (a record of a pointer type's, a
+    parameter's) is left out."""
+    by_place: dict[tuple[int, int], oberon.Symbol] = {}
+
+    def collect(s: oberon.Symbol) -> None:
+        by_place[s.name_start] = s
+        for c in s.children:
+            collect(c)
+
+    collect(module)
+    around = [((d.span.line, d.span.start), d.end) for d in index.decls.values()
+              if d.span is not None and d.end is not None]
+    tokens = index.tokens()
+    fields = sorted((d for d in index.decls.values() if d.kind == "field" and d.span is not None),
+                    key=lambda d: (d.span.line, d.span.start))
+    for d in fields:
+        at = (d.span.line, d.span.start)
+        holders = [start for start, end in around if start < at < end]
+        if not holders:
+            continue
+        parent = by_place.get(max(holders))
+        if parent is None:
+            continue
+        k = index.token_at(d.span)
+        decl = oberon.declaration_text(tokens, k, "field") if k is not None else None
+        detail = decl.partition(": ")[2] if decl else ""
+        field = oberon.Symbol(d.name, _FIELD_KIND, detail, at, (d.span.line, d.span.end),
+                              at, (d.span.line, d.span.end), exported=d.mark in ("*", "-"),
+                              mark=d.mark if d.mark in ("*", "-") else "")
+        parent.children.append(field)   # the fields in order: no sort
+        by_place[at] = field
 _INNER_KINDS = {"proc": oberon.FUNCTION_KIND, "const": oberon.CONSTANT_KIND, "type": oberon.CLASS_KIND}
 
 
@@ -762,7 +799,7 @@ class Server:
 
     @staticmethod
     def _describe(sym: oberon.Symbol) -> str:
-        mark = "*" if sym.exported else ""
+        mark = sym.mark or ("*" if sym.exported else "")
         if sym.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND):
             return sym.detail
         if sym.kind == oberon.VARIABLE_KIND:
@@ -1385,7 +1422,8 @@ class Server:
         declaration whose name starts at a place ends, a procedure after
         its END and the name that follows it, a type or variable declared
         with a record of its own after the record's END; the module's,
-        after its END and name, under None."""
+        after its END and name, under None. (A field declared with a
+        record of its own too.)"""
         if self.project is None or not self.project.has_index:
             return {}
         index = self.project.index_of(doc.path, doc.text)
@@ -1404,7 +1442,7 @@ class Server:
             return (last.end_line, last.end_column)
 
         for d in index.decls.values():
-            if d.kind not in ("proc", "method", "type", "var") or d.span is None or d.end is None:
+            if d.kind not in ("proc", "method", "type", "var", "field") or d.span is None or d.end is None:
                 continue
             end = after(d.end, d.kind in ("proc", "method"))
             if end is not None:
@@ -1416,6 +1454,10 @@ class Server:
         return ends
 
     def on_textDocument_documentSymbol(self, params: dict):
+        """The scanner's outline: the module's declarations, and those of
+        each procedure under it; with the module's index of its text, the
+        fields of each record under the type, variable or field declared
+        with it, and the ends of procedures and records."""
         doc = self.documents.get(params["textDocument"]["uri"])
         if doc is None:
             return None
@@ -1424,12 +1466,16 @@ class Server:
             return []
         lines = doc.lines()
         ends = self._ends(doc)
+        if self.project is not None and self.project.has_index:
+            index = self.project.index_of(doc.path, doc.text)
+            if index is not None:
+                _add_fields(module, index)
 
         def convert(s: oberon.Symbol) -> dict:
             key = None if s is module else s.name_start
             if key in ends:
                 s.end = ends[key]
-            out = {"name": s.name + ("*" if s.exported else ""),
+            out = {"name": s.name + (s.mark or ("*" if s.exported else "")),
                    "kind": s.kind,
                    "range": self.client_range(lines, s.start, max(s.end, s.name_end)),
                    "selectionRange": self.client_range(lines, s.name_start, s.name_end)}

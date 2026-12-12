@@ -742,6 +742,51 @@ class EndToEnd(unittest.TestCase):
             t = next(c for c in symbols[0]["children"] if c["name"] == "T*")
             self.assertEqual(t["range"]["end"], {"line": 2, "character": len("TYPE T* = RECORD a*: INTEGER END")})
 
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_outline_fields(self):
+        """With the index, each record's fields under the type, variable
+        or field declared with it, with their types; a field's own record
+        ends where the index says."""
+        text = ("MODULE Main;\n"
+                "TYPE R* = RECORD f*, e-: INTEGER; sub: RECORD g: CHAR END END;\n"
+                "  P = POINTER TO RECORD n: P END;\n"
+                "VAR v: RECORD h: SET END; a: ARRAY 2 OF RECORD x: CHAR END;\n"
+                "PROCEDURE Outer;\n"
+                "  TYPE L = RECORD m: INTEGER END;\n"
+                "END Outer;\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+        symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
+
+        def tree(s):
+            return (s["name"], s["kind"], s.get("detail"),
+                    [tree(c) for c in s.get("children", [])])
+
+        self.assertEqual([tree(s) for s in symbols], [
+            ("Main", 2, "MODULE", [
+                ("R*", 23, "RECORD", [("f*", 8, "INTEGER", []), ("e-", 8, "INTEGER", []),
+                                      ("sub", 8, "RECORD", [("g", 8, "CHAR", [])])]),
+                ("P", 5, "POINTER TO RECORD", [("n", 8, "P", [])]),
+                ("v", 13, "RECORD", [("h", 8, "SET", [])]),
+                ("a", 13, "ARRAY 2 OF RECORD", [("x", 8, "CHAR", [])]),
+                ("Outer", 12, "PROCEDURE Outer", [("L", 23, "RECORD", [("m", 8, "INTEGER", [])])])])])
+        r = symbols[0]["children"][0]
+        sub = r["children"][2]
+        line = text.splitlines()[1]
+        self.assertEqual(sub["range"], {"start": {"line": 1, "character": line.index("sub")},
+                                        "end": {"line": 1, "character": line.index("END END") + 3}})
+        self.assertEqual(sub["selectionRange"]["end"], {"line": 1, "character": line.index("sub") + 3})
+        self.assertEqual(r["range"]["end"], {"line": 1, "character": len(line) - 1})
+        # an index of an older text has no say: no fields until the check
+        self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
+                                               "contentChanges": [{"text": "\n" + text}]})
+        symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
+        self.assertNotIn("children", symbols[0]["children"][0])
+        self.settle(self.main_uri)
+        symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
+        self.assertEqual(len(symbols[0]["children"][0]["children"]), 3)
+
     def test_workspace_symbols(self):
         """The top-level declarations of the project's modules, by the
         scanner: an open module's text, and a module that does not parse."""

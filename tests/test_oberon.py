@@ -66,6 +66,14 @@ class Scanner(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(oberon.header(text), oberon.parse_header(oberon.tokenize(text)))
 
+    def test_marks(self):
+        module = oberon.outline(oberon.tokenize(
+            "MODULE M; CONST c* = 1; VAR r-: INTEGER; v: CHAR;\n"
+            "PROCEDURE P*; END P; PROCEDURE Q; END Q; END M."))
+        self.assertEqual([(c.name, c.mark, c.exported) for c in module.children],
+                         [("c", "*", True), ("r", "-", True), ("v", "", False),
+                          ("P", "*", True), ("Q", "", False)])
+
     def test_outline(self):
         names = [(c.name, c.kind) for c in self.module.children]
         self.assertEqual(names, [

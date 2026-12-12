@@ -207,6 +207,7 @@ class Symbol:
     name_end: tuple[int, int]
     exported: bool = False
     children: list["Symbol"] = field(default_factory=list)
+    mark: str = ""          # "*", "-" (read-only) or ""
 
     def contains(self, pos: tuple[int, int]) -> bool:
         return self.start <= pos <= self.end
@@ -349,7 +350,7 @@ def _procedure(tokens: list[Token], k: int, frames: list[_Frame]) -> int:
     detail = _text_of(tokens, k, min(h, n))
     sym = Symbol(name.text, METHOD_KIND if receiver else FUNCTION_KIND, detail,
                  _start(start), _end(tokens[min(h, n - 1)]), _start(name), _end(name),
-                 exported)
+                 exported, mark=tokens[j].text if exported else "")
     frames[-1].symbol.children.append(sym)
     frames[-1].section = None
     if not (forward or external):
@@ -363,6 +364,7 @@ def _declaration(tokens: list[Token], k: int, f: _Frame) -> None:
     n = len(tokens)
     j = k + 1
     exported = j < n and tokens[j].text in ("*", "-")
+    mark = tokens[j].text if exported else ""
     if exported:
         j += 1
     if f.section == "VAR":
@@ -382,7 +384,7 @@ def _declaration(tokens: list[Token], k: int, f: _Frame) -> None:
         elif f.section == "TYPE" and rhs < n and is_keyword(tokens[rhs], "POINTER") and detail.endswith("RECORD"):
             detail = "POINTER TO RECORD"
     f.symbol.children.append(Symbol(name.text, kind, detail, _start(name), _end(name),
-                                    _start(name), _end(name), exported))
+                                    _start(name), _end(name), exported, mark=mark))
 
 
 def _statement_end(tokens: list[Token], j: int) -> int:

@@ -724,10 +724,15 @@ analysis: scope, potential, risks, and the libraries it needs.
   exceptions, so a trap ends the server; fixed-length strings in the
   runtime; a chain of five libraries to install.
 - **If taken:** only as a replacement for pocls, once its features
-  settle; the libraries first; `tests/test_server.py`, run unchanged
-  against poclso, as the specification.
+  settle; the libraries first; `tests/test_server.py`, run against
+  poclso through `POCLS_TEST_SERVER`, as the specification, with the
+  log lines and cache layout it reads (D4.1).
 
-Not started; no decision to start it yet.
+Not started; no decision to start it yet. `docs/poclso-PLAN.md`
+(2026-12-12) is the plan: decisions to make first (D4.0), preparation
+in pocls's tests and tools (D4.1), the pounix additions and poJson
+(D4.2, D4.3), then poclso in phases D4.4 to D4.9, each ending with
+named `test_server.py` tests passing.
 
 ## Enhancements
 

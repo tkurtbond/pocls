@@ -100,11 +100,13 @@ It covers most of what pocls does with `str`:
 - **Sorting.** `Sort`, `SortList` (sorted directory names for the
   stamp of an import directory).
 
-Missing from Ropes, to add there or write in poclso: a sorted array of
-integers with a binary search (`bisect`, for line starts and the
-index's positions, about 30 lines). A tuple-keyed table: the
-`_show_cache` key `(module, poc, args)` becomes one rope joined with a
-`0X` separator.
+Not in Ropes, and not for Ropes to have: a binary search over sorted
+`(line, column)` positions (Python's `bisect`, in `index.py` and
+`members.py`), about 30 lines in poclso itself, with each pair stored
+as a record or packed into one integer. A table with a tuple as its
+key, such as `_show_cache`'s `(module, from_dir, hash of the .sym)`,
+needs nothing new: RopeTables keys it by the parts joined with a `0X`
+separator.
 
 ### JSON: to write (the largest new library)
 
@@ -373,7 +375,7 @@ fail. Start with pocls's single loop and add tasks afterwards.
 | `RunCapture` (both pipes, time limit) | pounix or poclso | 150-250 |
 | Paths | pounix or small library | 150-200 |
 | SHA-256 | new small library (with `PdSha1`) | 200 |
-| bisect on integer arrays | Ropes or poclso | 30 |
+| binary search on (line, column) positions | poclso | 30 |
 | Framing, dispatch, URIs | poclso (shareable with D3) | 350 |
 | positions | poclso | 100 |
 | scanner (`oberon.py`) | poclso | 2,500-3,500 |

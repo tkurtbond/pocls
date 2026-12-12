@@ -41,9 +41,17 @@ installed `poc`; it changes nothing in poc.
   directory; pocls never checks that file.
 - **Outline** (document symbols): constants, types, variables and
   procedures, nested procedures under the one that holds them.
+- **Workspace symbols**: the top-level declarations of the project's
+  modules (those in the root, in the open modules' directories and on
+  the import path): each module, its constants, types, variables and
+  procedures, and its type-bound procedures under their receiver's type
+  (`Fill.Box`). A query matches a name with its letters in order, in any
+  case. They come from pocls's scanner, so a query never waits on poc
+  and a module that does not parse is in them too. In Emacs, `M-x
+  xref-find-apropos` (`C-M-.`).
 
 With a poc that writes a name index (`poc -help` lists `-index`; poc's
-`pocls` branch, not yet released), pocls asks for one with each check of
+main, not yet released), pocls asks for one with each check of
 an open module and uses it while the text is the one checked:
 
 - **Go to definition** and **hover** are exact: a parameter, a local

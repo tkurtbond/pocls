@@ -462,6 +462,36 @@ class EndToEnd(unittest.TestCase):
             t = next(c for c in symbols[0]["children"] if c["name"] == "T*")
             self.assertEqual(t["range"]["end"], {"line": 2, "character": len("TYPE T* = RECORD a*: INTEGER END")})
 
+    def test_workspace_symbols(self):
+        """The top-level declarations of the project's modules, by the
+        scanner: an open module's text, and a module that does not parse."""
+        for name, text in (("Shapes.Mod", SHAPES), ("Fill.Mod", FILL),
+                           ("Half.Mod", "MODULE Half;\nVAR halfway*: INTEGER;\nPROCEDURE P")):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(text)
+        shapes_uri = Path(self.dir, "Shapes.Mod").as_uri()
+        fill_uri = Path(self.dir, "Fill.Mod").as_uri()
+
+        def query(q):
+            return sorted((s["name"], s.get("containerName"), s["location"]["uri"],
+                           s["location"]["range"]["start"]["line"],
+                           s["location"]["range"]["start"]["character"])
+                          for s in self.request("workspace/symbol", {"query": q}))
+
+        everything = query("")
+        names = {(n, c) for n, c, _, _, _ in everything}
+        self.assertTrue({("Lib", None), ("Main", None), ("Half", None), ("max", "Lib"),
+                         ("T", "Lib"), ("P", "Lib"), ("n", "Main"), ("halfway", "Half"),
+                         ("Box", "Fill"), ("b", "Fill")} <= names, names)
+        self.assertEqual(query("draw"), [("Draw", "Fill.Box", fill_uri, 4, 19),
+                                         ("Draw", "Shapes.Shape", shapes_uri, 2, 21)])
+        # the query's letters in order, any case
+        self.assertEqual([n for n, *_ in query("shdsc")], ["ShapeDesc"])
+        self.assertEqual(query("zzz"), [])
+        # an open module's text, not the file's
+        self.open(fill_uri, FILL.replace("BEGIN NEW", "PROCEDURE Extra*; END Extra;\nBEGIN NEW"))
+        self.assertEqual(query("extra"), [("Extra", "Fill", fill_uri, 5, 10)])
+
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_rename_across_project(self):
         """An exported name, renamed in every module of the project that

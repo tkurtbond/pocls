@@ -99,6 +99,7 @@ class Server:
         self.warned: set[str] = set()
         self.client_capabilities: dict = {}
         self.requests_sent = 0
+        self.outlines: dict[str, tuple[str, list[dict]]] = {}  # by path: (text, symbols)
 
     # -- output
 
@@ -270,6 +271,7 @@ class Server:
                 "hoverProvider": True,
                 "definitionProvider": True,
                 "documentSymbolProvider": True,
+                "workspaceSymbolProvider": True,
                 "referencesProvider": True,
                 "documentHighlightProvider": True,
                 "renameProvider": {"prepareProvider": True},
@@ -1154,6 +1156,78 @@ class Server:
             return out
 
         return [convert(module)]
+
+
+    # -- workspace symbols
+
+    def on_workspace_symbol(self, params: dict):
+        """The declarations of the project's modules at their top level, by
+        the scanner, so a query never waits on poc and a module that does
+        not parse has them too: each module, its constants, types,
+        variables and procedures, and its type-bound procedures, those
+        whose name matches the query (its letters in order, any case)."""
+        if self.project is None:
+            return []
+        query = params.get("query", "").lower()
+        found: list[dict] = []
+        paths = self.project.sources()
+        for path in paths:
+            for sym in self._outline_symbols(path):
+                if _matches(query, sym["name"].lower()):
+                    found.append(sym)
+        for path in set(self.outlines) - set(paths):
+            del self.outlines[path]
+        return found
+
+    def _outline_symbols(self, path: str) -> list[dict]:
+        """SymbolInformation for the module at path and what it declares
+        at its top level; kept while its text is the same."""
+        text = self.project.text_of(path)
+        if text is None:
+            return []
+        kept = self.outlines.get(path)
+        if kept is not None and kept[0] == text:
+            return kept[1]
+        symbols: list[dict] = []
+        module = oberon.outline(oberon.tokenize(text))
+        if module is not None:
+            lines = positions.split_lines(text)
+            uri = self.uri_of(path)
+
+            def info(s: oberon.Symbol, container: str | None) -> dict:
+                out = {"name": s.name, "kind": s.kind,
+                       "location": {"uri": uri,
+                                    "range": self.client_range(lines, s.name_start, s.name_end)}}
+                if container:
+                    out["containerName"] = container
+                return out
+
+            symbols.append(info(module, None))
+            for s in module.children:
+                container = module.name
+                if s.kind == oberon.METHOD_KIND:
+                    receiver = _receiver_type(s.detail)
+                    if receiver:
+                        container += "." + receiver
+                symbols.append(info(s, container))
+        self.outlines[path] = (text, symbols)
+        return symbols
+
+
+def _matches(query: str, name: str) -> bool:
+    """query's characters in name, in order; both in lower case."""
+    k = 0
+    for ch in name:
+        if k < len(query) and ch == query[k]:
+            k += 1
+    return k == len(query)
+
+
+def _receiver_type(heading: str) -> str | None:
+    """The receiver's type in a type-bound procedure's heading as the
+    outline gives it, "PROCEDURE (VAR r: T) P..." or "PROCEDURE (p: P) ..."."""
+    m = re.search(r"\(\s*(?:VAR\s+)?\w+\s*:\s*(\w+)\s*\)", heading)
+    return m.group(1) if m else None
 
 
 def main(argv: list[str] | None = None) -> int:

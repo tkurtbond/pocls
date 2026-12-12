@@ -395,6 +395,13 @@ Open, in pocls's use of the index:
 - renaming a field does not check the new name against the fields of
   an imported base type that this module never names: poc then reports
   the duplicate;
+- workspace symbols (built 2026-12-11): the project's modules'
+  top-level declarations, by the scanner's outline (kept per module
+  while its text is the same), never by poc, so a query does not wait
+  and a module that does not parse has them. Open: fields and names
+  inside procedures are left out (the index has them, but only for a
+  module poc has checked); every query reads and lists the project's
+  directories again;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the
@@ -479,7 +486,8 @@ field is ever added after all.
 - renaming (every reference is known);
 - hover with the declaration and the type;
 - completion after `M.` (from the interface) and of the names in scope;
-- workspace symbols, from the indexes of the project's modules.
+- workspace symbols, from the indexes of the project's modules (built
+  from the scanner instead, 2026-12-11: above).
 
 ### Keeping VAX/VMS as it is
 

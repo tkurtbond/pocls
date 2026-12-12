@@ -385,16 +385,19 @@ Open, in pocls's use of the index:
   that can name the target, one poc run each the first time, while the
   editor waits; a module with errors that imports the declaring module
   stops it, even when it does not name the target; a new name is
-  checked against the declaring modules' text and the members other
-  modules declare, not against an imported base record's members
-  (below);
-- renaming a type-bound procedure does not check the new name against
-  the type-bound procedures of an imported base type that this module
-  never names: if one has the new name and the same signature, the
-  renamed procedures override it, silently;
-- renaming a field does not check the new name against the fields of
-  an imported base type that this module never names: poc then reports
-  the duplicate;
+  checked against the declaring modules' text, the members their
+  records' base types have (below), and the members declared by the
+  modules that name the target, but not against those of a module that
+  extends the record without naming the target: renamed, a field there
+  is a duplicate poc reports, a type-bound procedure there with the
+  same signature overrides it, silently;
+- renaming a field or a type-bound procedure (built 2026-12-11) checks
+  the new name against the members of its record's base types, an
+  imported one's from its interface (`members.py`), so that a base this
+  module never names is seen too (`Server._base_with`); before, a
+  type-bound procedure could come to override one silently, and a field
+  was a duplicate poc reported. A base's member that its module does
+  not export is not seen, as poc does not see it;
 - workspace symbols (built 2026-12-11): the project's modules'
   top-level declarations, by the scanner's outline (kept per module
   while its text is the same), never by poc, so a query does not wait

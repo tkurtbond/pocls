@@ -402,6 +402,52 @@ class EndToEnd(unittest.TestCase):
                          [(self.lib_uri, 2), (uri, 5)])
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_rename_imported_base(self):
+        """A field or type-bound procedure is not renamed to a member of
+        an imported base type, one the module never names."""
+        with open(os.path.join(self.dir, "Shapes.Mod"), "w") as f:
+            f.write(SHAPES)
+        text = ("MODULE Ext;\n"
+                "IMPORT L := Lib, S := Shapes;\n"
+                "TYPE R = RECORD (L.T) n: INTEGER; h: PROCEDURE; m: INTEGER END;\n"
+                "  B* = POINTER TO RECORD (S.ShapeDesc) k*: INTEGER END;\n"
+                "PROCEDURE (b: B) Size(): INTEGER; BEGIN RETURN b.k END Size;\n"
+                "END Ext.\n")
+        uri = Path(self.dir, "Ext.Mod").as_uri()
+        self.open(uri, text)
+        self.settle(uri)
+
+        def rename(line, word, new):
+            params = {"textDocument": {"uri": uri}, "newName": new, "position": {
+                "line": line, "character": text.splitlines()[line].index(word)}}
+            self.next_id += 1
+            self.conn.write_message({"jsonrpc": "2.0", "id": self.next_id,
+                                     "method": "textDocument/rename", "params": params})
+            while True:
+                m = self.conn.read_message(30)
+                self.assertIsNotNone(m, "no answer to rename")
+                if m.get("id") == self.next_id:
+                    return m["error"]["message"] if "error" in m else m["result"]
+                self.notifications.append(m)
+
+        self.assertIn("base type of n's record", rename(2, "n:", "a"))
+        self.assertIn("L.T", rename(2, "n:", "a"))
+        self.assertIn("L.T", rename(2, "m:", "a"))      # after a field of a procedure type
+        self.assertIsInstance(rename(2, "n:", "z"), dict)
+        said = subprocess.run([POC, "-check", "-index", "Lib.Mod"], cwd=self.dir,
+                              capture_output=True, text=True, timeout=60)
+        if "poc-index 1\n" not in said.stdout:
+            self.assertIn("S.ShapeDesc", rename(4, "Size", "Draw"))   # bound to S.Shape
+            self.assertIn("S.ShapeDesc", rename(4, "Size", "x"))
+            self.assertIsInstance(rename(4, "Size", "Area"), dict)
+        # across the project, an exported field
+        error = self.request_error("workspace/executeCommand", {
+            "command": "pocls.renameAcrossProject", "arguments": [{
+                "textDocument": {"uri": uri}, "newName": "x", "preview": True,
+                "position": {"line": 3, "character": text.splitlines()[3].index("k*")}}]})
+        self.assertIn("S.ShapeDesc", error["message"])
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_project(self):
         """References reach the project's modules that are not open, those
         that import the module through another too; hover and the outline

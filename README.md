@@ -99,8 +99,10 @@ an open module and uses it while the text is the one checked:
   poc's index says which they are (format 2). It is refused for an
   exported name, a name from another module, an import, a type-bound
   procedure that is exported or overrides one another module declares,
-  a parameter of a forward-declared procedure, and when the module has
-  errors.
+  a parameter of a forward-declared procedure, a new name that is
+  already one in the module or a member of a base type of the record
+  (an imported base's from its interface, though the module never names
+  it), and when the module has errors.
 - **Rename across the project**, a command of its own
   (`pocls.renameAcrossProject`, by `workspace/executeCommand`): a name,
   exported or not, renamed in every module of the project that names it

@@ -923,6 +923,53 @@ class Server:
                 raise RequestFailed("%s has a forward declaration, whose parameters "
                                     "poc's index does not give" % owner.name)
 
+    def _check_bases(self, index: name_index.Index, decls: list, path: str | None,
+                     new: str) -> None:
+        """Refuses new for a field or type-bound procedure of decls when
+        a base type of its record has a member named new, read from the
+        interface of the module that declares it: one this module never
+        names, which its text does not show."""
+        for decl in decls:
+            if decl.kind in ("field", "method") and decl.span is not None:
+                base = self._base_with(index, decl, path, new)
+                if base is not None:
+                    raise RequestFailed("%s is already a field or type-bound procedure of %s, "
+                                        "a base type of %s's record" % (new, base, decl.name))
+
+    def _base_with(self, index: name_index.Index, decl: name_index.Decl, path: str | None,
+                   new: str) -> str | None:
+        """The base type, as written, of the record decl (a field or a
+        type-bound procedure) is declared in, whose members (its base
+        types' too) include new; None when none does or pocls cannot
+        tell."""
+        tokens = index.tokens()
+        k = index.token_at(decl.span)
+        if k is None:
+            return None
+        header = oberon.parse_header(tokens)
+        here = members.Context(header.name or "", tokens,
+                               {imp.alias: imp.module for imp in header.imports}, own=True)
+        resolver = self._resolver(path)
+        if decl.kind == "field":
+            start = oberon.enclosing_record(tokens, k)
+        else:   # PROCEDURE (r: T) P: T's record
+            if k < 2 or tokens[k - 1].text != ")":
+                return None
+            record = resolver.record(resolver.named(here, None, tokens[k - 2].text))
+            start = record.start if record is not None else None
+        if start is None:
+            return None
+        base, _ = oberon.record_fields(tokens, start)
+        if base is None:
+            return None
+        record = resolver.record(members.Type(tokens, base, here))
+        if record is None or not any(m.name == new for m in resolver.members(record)):
+            return None
+        q = oberon.qualident(tokens, base)
+        if q is None:
+            return "its base type"
+        return q[1] if q[0] is None else "%s.%s" % (q[0], q[1])
+
     @staticmethod
     def _check_new_name(new: str) -> None:
         if not _IDENTIFIER.match(new):
@@ -946,6 +993,7 @@ class Server:
             return None
         if any(t.kind == "ident" and t.text == new for t in oberon.tokenize(doc.text)):
             raise RequestFailed("%s is already a name in this module" % new)
+        self._check_bases(index, family, doc.path, new)
         lines = doc.lines()
         spans = {(span.line, span.start, span.end)
                  for d in family for span, _ in index.occurrences(index.target(d))}
@@ -1058,6 +1106,8 @@ class Server:
         for t, (path, _, _) in family.items():
             for user in ([path] if t[0] == "local" else [path] + self.project.users_of(path)):
                 users.setdefault(user, None)
+        for path, idx, decl in family.values():
+            self._check_bases(idx, [decl], path, new)
         members = first.kind in ("field", "method")
         places: dict = {}
         for path in users:
@@ -1315,7 +1365,7 @@ class Server:
         if found is None:
             return []
         here = members.Context.of("", doc.text, own=True)
-        resolver = self._resolver(doc)
+        resolver = self._resolver(doc.path)
         record = resolver.record(resolver.designator_type(found, here, pos))
         if record is None:
             return []
@@ -1380,16 +1430,16 @@ class Server:
         return list(items.values())
 
 
-    def _resolver(self, doc: Document) -> members.Resolver:
-        """A Resolver reading the modules doc imports: their interfaces,
-        or failing that their sources."""
+    def _resolver(self, path: str | None) -> members.Resolver:
+        """A Resolver reading the modules the module at path imports:
+        their interfaces, or failing that their sources."""
         loaded: dict[str, members.Context | None] = {}
 
         def load(module: str) -> members.Context | None:
             if module not in loaded:
-                shown = self.project.show_module(module, doc.path)
+                shown = self.project.show_module(module, path)
                 if shown is None:
-                    source = self._module_source(module, doc)
+                    source = self.project.source_of(module, path)
                     shown = self.project.text_of(source) if source else None
                 loaded[module] = members.Context.of(module, shown, own=False) if shown else None
             return loaded[module]
@@ -1461,7 +1511,7 @@ class Server:
         one line; for a variable or a field of a procedure type, one
         made from the type: "PROCEDURE h(x: INTEGER)"."""
         here = members.Context.of("", doc.text, own=True)
-        resolver = self._resolver(doc)
+        resolver = self._resolver(doc.path)
         head = callee[0][1]
         name = callee[-1][1] if callee[-1][0] in ("name", "field") else None
         if name is None:

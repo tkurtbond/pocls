@@ -919,6 +919,24 @@ class Field:
     text: str           # "f*: T"
 
 
+def enclosing_record(tokens: list[Token], k: int) -> int | None:
+    """The index of the RECORD whose fields tokens[k] is among (not a
+    record's nested in a field's type); None outside one."""
+    depth = 0
+    for j in range(k - 1, -1, -1):
+        t = tokens[j]
+        if is_keyword(t, "END"):
+            depth += 1
+        elif is_keyword(t, "RECORD"):
+            if depth == 0:
+                return j
+            depth -= 1
+        elif depth == 0 and is_keyword(t) and t.text in (
+                "BEGIN", "MODULE", "CONST", "TYPE", "VAR", "IMPORT"):
+            return None
+    return None
+
+
 def record_fields(tokens: list[Token], j: int) -> tuple[int | None, list[Field]]:
     """tokens[j] is RECORD: the index of its base type's name, if it has
     one, and its fields."""

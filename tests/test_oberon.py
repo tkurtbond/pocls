@@ -185,6 +185,19 @@ END M."""
         self.assertIsNone(call("x := b.Draw^\n  (a"))
         self.assertIsNone(call("x :=\n  (a + "))
 
+    def test_enclosing_record(self):
+        tokens = oberon.tokenize("TYPE R = RECORD (B) a: RECORD b: INTEGER END;\n"
+                                 "  h: PROCEDURE (x: INTEGER); c: INTEGER END;\n"
+                                 "VAR v: INTEGER;")
+        at = {t.text: k for k, t in enumerate(tokens)}
+        records = [k for k, t in enumerate(tokens) if t.text == "RECORD"]
+        self.assertEqual(oberon.enclosing_record(tokens, at["a"]), records[0])
+        self.assertEqual(oberon.enclosing_record(tokens, at["b"]), records[1])
+        self.assertEqual(oberon.enclosing_record(tokens, at["c"]), records[0])
+        self.assertIsNone(oberon.enclosing_record(tokens, at["v"]))
+        half = oberon.tokenize("TYPE R = RECORD a: INTEGER\nVAR v: INTEGER;")
+        self.assertIsNone(oberon.enclosing_record(half, 8))   # v, after a record not ended
+
     def test_with_guard(self):
         text = ("PROCEDURE P(x: T);\n"
                 "BEGIN\n"

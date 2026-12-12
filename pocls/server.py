@@ -813,12 +813,18 @@ class Server:
 
     @staticmethod
     def _describe_decl(index: name_index.Index, decl: name_index.Decl) -> str | None:
-        """decl, from the text around it, with where it is declared when
-        that is in a procedure or a record."""
+        """decl, from the text around it, a record it declares written out
+        to its END, with where it is declared when that is in a procedure
+        or a record."""
         k = index.token_at(decl.span)
-        text = oberon.declaration_text(index.tokens(), k, decl.kind) if k is not None else None
+        tokens = index.tokens()
+        text = oberon.declaration_text(tokens, k, decl.kind) if k is not None else None
         if text is None:
             return None
+        if decl.end is not None and decl.kind in ("type", "var", "field"):
+            end = index.token_at(name_index.Span(decl.end[0], decl.end[1], decl.end[1]))
+            if end is not None:
+                text = oberon.with_record(text, index.text, tokens, k, end)
         owner = index.decls.get(decl.scope) if decl.scope is not None else None
         if decl.kind == "param" and owner is not None:
             text += "\n(* a parameter of %s *)" % owner.name

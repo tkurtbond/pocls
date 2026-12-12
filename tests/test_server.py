@@ -861,6 +861,41 @@ class EndToEnd(unittest.TestCase):
         symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
         self.assertEqual(len(symbols[0]["children"][0]["children"]), 3)
 
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_hover_record(self):
+        """With the index, a record in a hover written out to its END, as
+        it stands in the text, dedented; a long one cut short."""
+        long = "".join("    f%d: INTEGER;\n" % i for i in range(50))
+        text = ("MODULE Main;\n"
+                "TYPE B = RECORD END;\n"
+                "  R* = RECORD (B)  (* the R *)\n"
+                "    f*: INTEGER;\n"
+                "    sub: RECORD g: CHAR END\n"
+                "  END;\n"
+                "  P = POINTER TO RECORD n: P END;\n"
+                "  Long = RECORD\n" + long + "    last: INTEGER\n  END;\n"
+                "VAR v: RECORD h: SET END;\n"
+                "BEGIN INCL(v.h, 1)\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+        lines = text.splitlines()
+
+        def hover(line, word):
+            position = {"line": line, "character": lines[line].index(word)}
+            found = self.request("textDocument/hover", {"textDocument": {"uri": self.main_uri},
+                                                        "position": position})
+            return found["contents"]["value"]
+
+        self.assertEqual(hover(2, "R*"), "```oberon\nTYPE R* = RECORD (B)  (* the R *)\n"
+                         "  f*: INTEGER;\n  sub: RECORD g: CHAR END\nEND\n```")
+        self.assertIn("sub: RECORD g: CHAR END\n(* a field of R *)", hover(4, "sub"))
+        self.assertIn("TYPE P = POINTER TO RECORD n: P END", hover(6, "P ="))
+        self.assertIn("VAR v: RECORD h: SET END", hover(len(lines) - 2, "v."))
+        shown = hover(7, "Long").split("\n")
+        self.assertEqual(shown[1:3], ["TYPE Long = RECORD", "  f0: INTEGER;"])
+        self.assertEqual(shown[-4:-1], ["  f37: INTEGER;", "  ...", "END"])
+
     def test_workspace_symbols(self):
         """The top-level declarations of the project's modules, by the
         scanner: an open module's text, and a module that does not parse."""

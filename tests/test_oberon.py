@@ -94,6 +94,37 @@ class Scanner(unittest.TestCase):
         self.assertEqual(at("List", "Put"), (7, text.splitlines()[7].index("Put")))
         self.assertEqual(at("List", "Base"), None)
 
+    def test_with_record(self):
+        text = ("MODULE M;\n"
+                "TYPE R = RECORD (B)  \n"
+                "\t\tx: INTEGER;  (* x *)\n"
+                "\n"
+                "\t\ty: RECORD z: CHAR END\n"
+                "\tEND;\n"
+                "VAR v: RECORD w: SET END; n: INTEGER;\n"
+                "END M.\n")
+        tokens = oberon.tokenize(text)
+
+        def at(line, column):
+            return next(k for k, t in enumerate(tokens) if (t.line, t.column) == (line, column))
+
+        r, v, y = at(1, 5), at(6, 4), at(4, 2)
+        ends = [k for k, t in enumerate(tokens) if t.text == "END"]
+        decl = oberon.declaration_text(tokens, r, "type")
+        self.assertEqual(decl, "TYPE R = RECORD")
+        self.assertEqual(oberon.with_record(decl, text, tokens, r, ends[1]),
+                         "TYPE R = RECORD (B)\n\tx: INTEGER;  (* x *)\n\n\ty: RECORD z: CHAR END\nEND")
+        self.assertEqual(oberon.with_record("y: RECORD", text, tokens, y, ends[0]),
+                         "y: RECORD z: CHAR END")
+        self.assertEqual(oberon.with_record("VAR v: RECORD", text, tokens, v, ends[2]),
+                         "VAR v: RECORD w: SET END")
+        # not a record's END, or a declaration that does not end in RECORD
+        self.assertEqual(oberon.with_record(decl, text, tokens, r, ends[1] + 1), decl)
+        self.assertEqual(oberon.with_record("VAR n: INTEGER", text, tokens, v + 8, ends[2]),
+                         "VAR n: INTEGER")
+        self.assertEqual(oberon.with_record(decl, text, tokens, ends[1], ends[0]), decl)
+        self.assertEqual(oberon.with_record("VAR v: SET", text, tokens, v, ends[2]), "VAR v: SET")
+
     def test_marks(self):
         module = oberon.outline(oberon.tokenize(
             "MODULE M; CONST c* = 1; VAR r-: INTEGER; v: CHAR;\n"

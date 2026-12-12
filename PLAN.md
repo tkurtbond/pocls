@@ -374,7 +374,14 @@ Open, in pocls's use of the index:
   when a request needs it; the indexes are not kept on disk, so a pocls
   started again checks the project again (below, "Open questions");
 - hover describes a declaration from its text (`oberon.declaration_text`,
-  a guess by the scanner from where the index puts the name);
+  a guess by the scanner from where the index puts the name); a record
+  that a type, variable or field declares is shown as written, from
+  its `RECORD` to the `END` the index gives (built 2026-12-12;
+  `oberon.with_record`, dedented, cut after 40 lines). Open: the rest
+  is still a guess, e.g. a constant's expression runs to the scanner's
+  idea of the statement's end, and a name declared in another module
+  that is not checked is described from its interface
+  (`poc -show-module`), never its source's record;
 - rename is refused for an exported name, an import, and a parameter of
   a forward-declared procedure (the forward declaration's parameters are
   not in the index); an exported name is renamed across the project

@@ -605,6 +605,38 @@ def declaration_text(tokens: list[Token], k: int, kind: str) -> str | None:
     return None
 
 
+RECORD_LINES = 40  # a record shown in a hover: at most so many lines
+
+
+def with_record(declaration: str, text: str, tokens: list[Token], k: int, end: int) -> str:
+    """declaration, as declaration_text gives it for the name tokens[k],
+    with its record written out: the text from the first RECORD after
+    tokens[k] to the END that is tokens[end], as it stands in text (the
+    base type, the fields and the comments), the lines after the first
+    dedented to the END's; long records cut short. declaration as it is
+    when it does not end with that RECORD."""
+    if not (declaration.endswith("RECORD") and 0 <= k < end < len(tokens)
+            and is_keyword(tokens[end], "END")):
+        return declaration
+    r = next((j for j in range(k + 1, end) if is_keyword(tokens[j], "RECORD")), None)
+    if r is None:
+        return declaration
+    lines = text.split("\n")
+    first, last = tokens[r], tokens[end]
+    if first.line == last.line:
+        body = [lines[first.line][first.column:last.end_column]]
+    else:
+        body = [lines[first.line][first.column:].rstrip()]
+        rest = [line.rstrip() for line in lines[first.line + 1:last.line]]
+        rest.append(lines[last.line][:last.end_column])
+        indent = min((len(line) - len(line.lstrip()) for line in rest if line.strip()), default=0)
+        rest = [line[indent:] for line in rest]
+        if len(rest) > RECORD_LINES:
+            rest = rest[:RECORD_LINES - 2] + ["  ...", rest[-1]]
+        body += rest
+    return declaration[:-len("RECORD")] + "\n".join(body)
+
+
 def scopes_at(module: Symbol, pos: tuple[int, int]) -> list[Symbol]:
     """The module and the procedures around pos, outermost first."""
     chain = [module]

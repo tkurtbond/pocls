@@ -85,8 +85,11 @@ an open module and uses it while the text is the one checked:
   name and a global of the same name are told apart. Definition goes
   from a field or a type-bound procedure (`x.f`, `x.P()`) to its
   declaration, in another module's source too (by that module's index,
-  poc checking it first if need be) or its interface. Hover shows parameters, fields
-  and local names too, saying which procedure or record they belong to.
+  poc checking it first if need be) or its interface. Hover shows
+  parameters, fields and local names too, saying which procedure or
+  record they belong to, and a record that a type, variable or field
+  declares as it is written, to its `END` (its base type, fields and
+  comments; a long one cut short).
 - **Find references**: within the module for its local names; for a
   module's global names, a record's fields and its type-bound
   procedures, across the project's modules that can name them: those

@@ -17,6 +17,7 @@ FILL = """\
 MODULE Fill;
 IMPORT S := Shapes;
 TYPE
+  Proc = PROCEDURE (x: INTEGER);
   Box* = POINTER TO RECORD (S.ShapeDesc) w*: INTEGER; inner: RECORD a, b: CHAR END END;
   Grid = ARRAY 3, 4 OF Box;
   Rows = ARRAY 3 OF ARRAY 4 OF Box;
@@ -33,7 +34,7 @@ END Fill.
 """
 
 
-def members_of(prefix, pos=(14, 0)):
+def members_of(prefix, pos=(15, 0)):
     """The member names after prefix, an expression ending in ".", in
     Fill's procedure P."""
     here = members.Context.of("Fill", FILL, own=True)
@@ -75,7 +76,7 @@ class Members(unittest.TestCase):
         self.assertEqual(members_of("q."), ["Len", "box", "next"])
         self.assertEqual(members_of("r."), ["Draw", "x", "y"])
         self.assertEqual(members_of("local."), members_of("b."))
-        self.assertIsNone(members_of("local.", pos=(9, 0)))   # outside P
+        self.assertIsNone(members_of("local.", pos=(10, 0)))   # outside P
         self.assertIsNone(members_of("b.w."))   # an INTEGER
         self.assertIsNone(members_of("nothing."))
 

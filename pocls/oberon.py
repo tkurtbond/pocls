@@ -501,6 +501,12 @@ def _type_text(tokens: list[Token], j: int) -> str:
     return _text_of(tokens, j, end)
 
 
+def type_text(tokens: list[Token], j: int) -> str:
+    """The type that starts at j, as written (a record's as RECORD
+    alone)."""
+    return _type_text(tokens, j)
+
+
 def declaration_text(tokens: list[Token], k: int, kind: str) -> str | None:
     """The declaration of the name tokens[k], of kind as poc's index gives
     it (const type var param field proc method), as Oberon-2 text:
@@ -608,24 +614,38 @@ def parameters(heading: str) -> list[tuple[str, str]]:
     """The receiver and the formal parameters of a procedure heading
     ("PROCEDURE (b: Box) Draw*(VAR x, y: INTEGER): INTEGER"), each as
     (name, its declaration: "VAR x: INTEGER"), in order."""
+    return [(name.text, decl) for name, decl, _ in _parameters(heading)]
+
+
+def formal_parameters(heading: str) -> list[tuple[str, str, int, int]]:
+    """The formal parameters of a procedure heading of one line, its
+    receiver left out: (name, its declaration, the name's start and end
+    columns in heading)."""
+    return [(name.text, decl, name.column, name.end_column)
+            for name, decl, receiver in _parameters(heading) if not receiver]
+
+
+def _parameters(heading: str) -> list[tuple[Token, str, bool]]:
+    """(name, declaration, whether it is the receiver) of each of a
+    heading's parameters."""
     tokens = tokenize(heading)
     n = len(tokens)
-    out: list[tuple[str, str]] = []
+    out: list[tuple[Token, str, bool]] = []
     k = 1 if n and is_keyword(tokens[0], "PROCEDURE") else 0
     if k < n and tokens[k].text == "^":
         k += 1
     groups = []
     if k < n and tokens[k].text == "(":
         end = _skip_group(tokens, k)
-        groups.append((k, end))
+        groups.append((k, end, True))
         k = end
     if k < n and is_name(tokens[k]):
         k += 1
         if k < n and tokens[k].text in ("*", "-"):
             k += 1
         if k < n and tokens[k].text == "(":
-            groups.append((k, _skip_group(tokens, k)))
-    for a, b in groups:
+            groups.append((k, _skip_group(tokens, k), False))
+    for a, b, receiver in groups:
         # sections separated by ";" at the group's own depth
         depth = 0
         section = a + 1
@@ -636,12 +656,13 @@ def parameters(heading: str) -> list[tuple[str, str]]:
             elif t in (")", "]"):
                 depth -= 1
             if depth == 0 or (depth == 1 and t == ";"):
-                out.extend(_parameter_section(tokens, section, j))
+                out.extend((name, decl, receiver)
+                           for name, decl in _parameter_section(tokens, section, j))
                 section = j + 1
     return out
 
 
-def _parameter_section(tokens: list[Token], a: int, b: int) -> list[tuple[str, str]]:
+def _parameter_section(tokens: list[Token], a: int, b: int) -> list[tuple[Token, str]]:
     """tokens[a:b]: "[VAR] x, y: T"."""
     mode = ""
     if a < b and tokens[a].kind == "ident" and tokens[a].text in ("VAR", "IN"):
@@ -651,11 +672,57 @@ def _parameter_section(tokens: list[Token], a: int, b: int) -> list[tuple[str, s
     j = a
     while j < b and tokens[j].text != ":":
         if is_name(tokens[j]):
-            names.append(tokens[j].text)
+            names.append(tokens[j])
         j += 1
     type_text = _text_of(tokens, j + 1, b) if j < b else ""
-    return [(name, "%s%s: %s" % (mode, name, type_text) if type_text else mode + name)
+    return [(name, "%s%s: %s" % (mode, name.text, type_text) if type_text else mode + name.text)
             for name in names]
+
+
+# Keywords that may be in an expression: any other ends the search for
+# the call around a position.
+_EXPRESSION_KEYWORDS = frozenset(("DIV", "MOD", "OR", "IN", "IS", "NIL"))
+
+
+def open_call(tokens: list[Token]) -> tuple[list[tuple], int] | None:
+    """tokens end inside the arguments of a call, "P(a, b": the called
+    designator (as designator gives it, a super call's "^" left out) and
+    how many arguments are before the position's (here 1). The callee
+    is read from the line of its "(" alone."""
+    depth = 0
+    commas = 0
+    k = len(tokens) - 1
+    while k >= 0:
+        t = tokens[k]
+        if t.text in (")", "]", "}"):
+            depth += 1
+        elif t.text in ("[", "{"):
+            if depth == 0:
+                commas = 0   # an index's or a set's: the call is further out
+            else:
+                depth -= 1
+        elif t.text == "(":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and t.text == ",":
+            commas += 1
+        elif depth == 0 and (t.text in (";", ":=") or (
+                is_keyword(t) and t.text not in _EXPRESSION_KEYWORDS)):
+            return None
+        k -= 1
+    if k < 1:
+        return None
+    line = tokens[k].line
+    a = k
+    while a > 0 and tokens[a - 1].line == line:
+        a -= 1
+    callee = tokens[a:k]
+    if callee and callee[-1].text == "^":
+        callee = callee[:-1]
+    dot = Token("symbol", ".", line, 0, line, 0)
+    found = designator(callee + [dot])
+    return (found, commas) if found is not None else None
 
 
 _SENTINEL = "Zq9Sentinel"
@@ -728,8 +795,10 @@ def declared(tokens: list[Token]) -> dict[str, tuple[str, int]]:
             records += 1
         elif is_keyword(t, "END") and records:
             records -= 1
-        elif depth == 0 and records == 0 and is_keyword(t) and text in (
-                "CONST", "TYPE", "VAR", "PROCEDURE", "BEGIN", "END", "IMPORT"):
+        elif depth == 0 and records == 0 and is_keyword(t) and (
+                text in ("CONST", "TYPE", "VAR", "BEGIN", "END", "IMPORT")
+                or (text == "PROCEDURE" and prev in (";", None))):
+            # a procedure's declaration; not a procedure type's PROCEDURE
             section = text if text in ("CONST", "TYPE", "VAR") else None
         elif (section in ("TYPE", "VAR") and depth == 0 and records == 0 and is_name(t)
               and prev in (";", section, ",")):

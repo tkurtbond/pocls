@@ -59,6 +59,12 @@ installed `poc`; it changes nothing in poc.
   modules, poc's predeclared names and the keywords. None in a comment
   or a string. It comes from pocls's scanner, so it works while the text
   is half typed. In Emacs, `completion-at-point` (`C-M-i`).
+- **Signature help**: while the arguments of a call are typed, the
+  called procedure's heading, with the parameter being typed marked:
+  for a procedure of the module, of an imported module (`M.P(`), a
+  type-bound procedure (`x.P(`), or a variable or field of a procedure
+  type. It comes from the text, as completion does. In Emacs, eglot
+  shows it in the echo area through eldoc.
 
 With a poc that writes a name index (`poc -help` lists `-index`; poc's
 main, not yet released), pocls asks for one with each check of
@@ -112,7 +118,8 @@ an open module and uses it while the text is the one checked:
 
 A module that does not parse has no index; then, and with an older poc,
 pocls uses the guesses above, and references, highlights and rename give
-nothing. Completion is not done; `PLAN.md` says what is left.
+nothing. Completion and signature help are not done; `PLAN.md` says what is
+left.
 
 ## Installing
 

@@ -157,6 +157,27 @@ END M."""
         self.assertEqual(p("PROCEDURE P()"), [])
         self.assertEqual(p("PROCEDURE P(a: INT"), [])  # being written
 
+    def test_formal_parameters(self):
+        heading = "PROCEDURE (b: Box) Put*(VAR x, y: INTEGER; s: ARRAY OF CHAR)"
+        got = oberon.formal_parameters(heading)
+        self.assertEqual([(n, d) for n, d, _, _ in got],
+                         [("x", "VAR x: INTEGER"), ("y", "VAR y: INTEGER"),
+                          ("s", "s: ARRAY OF CHAR")])
+        for name, _, start, end in got:
+            self.assertEqual(heading[start:end], name)
+
+    def test_open_call(self):
+        def call(text):
+            return oberon.open_call(oberon.tokenize(text))
+        self.assertEqual(call("P("), ([("name", "P")], 0))
+        self.assertEqual(call("x := M.P(a, f(b, c), "), ([("name", "M"), ("field", "P")], 2))
+        self.assertEqual(call("r.Put(a[i, j"), ([("name", "r"), ("field", "Put")], 0))
+        self.assertEqual(call("b.Draw^(x, {1, 2} "), ([("name", "b"), ("field", "Draw")], 1))
+        self.assertEqual(call("IF P(x DIV 2"), ([("name", "P")], 0))
+        self.assertIsNone(call("P(a); x := 1"))
+        self.assertIsNone(call("P(a) THEN y"))
+        self.assertIsNone(call("x := (a + "))
+
     def test_in_code(self):
         self.assertTrue(oberon.in_code("x := y"))
         self.assertTrue(oberon.in_code("x (* c *) "))

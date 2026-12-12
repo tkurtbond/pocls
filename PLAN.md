@@ -416,6 +416,14 @@ Open, in pocls's use of the index:
   from its line alone; module names in the IMPORT list are not
   offered; the client filters, so every name in scope is sent each
   time;
+- signature help (built 2026-12-11): inside a call's arguments, the
+  called procedure's heading with the current parameter marked, by
+  text: the callee from the scanner's outline, an imported module's
+  interface (or its source), a type-bound procedure through
+  `members.py`, or a variable or field of a procedure type. Open:
+  predeclared procedures (`INC`, `NEW`, ...) give nothing; the callee
+  is read from the line of its `(` alone; a `WITH` guard's type is not
+  used; a call's result (`F()(`) gives nothing;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the

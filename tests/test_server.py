@@ -548,6 +548,52 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(set(complete(13, "r.t.")), {"a"})
         self.assertEqual(set(complete(13, "r.t.a")), {"a"})  # part of the name written
 
+    def test_signature_help(self):
+        """The heading of the procedure whose arguments the position is
+        in, from the text, from Lib's interface, through a record, and of
+        a procedure type."""
+        text = ("MODULE Main;\n"
+                "IMPORT L := Lib;\n"
+                "TYPE Handler = PROCEDURE (x: INTEGER; VAR y: CHAR): BOOLEAN;\n"
+                "  Rec = POINTER TO RECORD h: Handler END;\n"
+                "VAR r: Rec; h: Handler; n: INTEGER; c: CHAR;\n"
+                "PROCEDURE (r: Rec) Put(a, b: INTEGER; s: ARRAY OF CHAR); END Put;\n"
+                "PROCEDURE Local(VAR k: INTEGER); END Local;\n"
+                "BEGIN\n"
+                "  Local(n);\n"
+                "  n := L.P(n);\n"
+                "  r.Put(1, 2, \"x\");\n"
+                "  IF r.h(1, c) & h(n, c) THEN END;\n"
+                "  n := (* Local( *) 1\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+
+        def help_at(line, word):
+            column = text.splitlines()[line].index(word) + len(word)
+            got = self.request("textDocument/signatureHelp", {
+                "textDocument": {"uri": self.main_uri},
+                "position": {"line": line, "character": column}})
+            if got is None:
+                return None
+            sig = got["signatures"][0]
+            return (sig["label"], got["activeParameter"],
+                    [(sig["label"][a:b], p["documentation"])
+                     for (a, b), p in ((p["label"], p) for p in sig["parameters"])])
+
+        self.assertEqual(help_at(8, "Local("),
+                         ("PROCEDURE Local(VAR k: INTEGER)", 0, [("k", "VAR k: INTEGER")]))
+        self.assertEqual(help_at(9, "L.P("),
+                         ("PROCEDURE P*(x: INTEGER): INTEGER", 0, [("x", "x: INTEGER")]))
+        put = help_at(10, "r.Put(1, 2, ")
+        self.assertEqual(put[:2], ("PROCEDURE (r: Rec) Put(a, b: INTEGER; s: ARRAY OF CHAR)", 2))
+        self.assertEqual([n for n, _ in put[2]], ["a", "b", "s"])  # not the receiver
+        handler = "PROCEDURE h(x: INTEGER; VAR y: CHAR): BOOLEAN"
+        self.assertEqual(help_at(11, "r.h(1, ")[:2], (handler, 1))
+        self.assertEqual(help_at(11, "& h(")[:2], (handler, 0))
+        self.assertIsNone(help_at(12, "Local("))   # in a comment
+        self.assertIsNone(help_at(12, "n := "))
+
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_rename_across_project(self):
         """An exported name, renamed in every module of the project that

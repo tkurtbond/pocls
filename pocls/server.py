@@ -283,6 +283,8 @@ class Server:
                 "documentSymbolProvider": True,
                 "workspaceSymbolProvider": True,
                 "completionProvider": {"triggerCharacters": ["."]},
+                "signatureHelpProvider": {"triggerCharacters": ["(", ","],
+                                          "retriggerCharacters": [")"]},
                 "referencesProvider": True,
                 "documentHighlightProvider": True,
                 "renameProvider": {"prepareProvider": True},
@@ -1268,18 +1270,7 @@ class Server:
         if found is None:
             return []
         here = members.Context.of("", doc.text, own=True)
-        loaded: dict[str, members.Context | None] = {}
-
-        def load(module: str) -> members.Context | None:
-            if module not in loaded:
-                shown = self.project.show_module(module, doc.path)
-                if shown is None:
-                    source = self._module_source(module, doc)
-                    shown = self.project.text_of(source) if source else None
-                loaded[module] = members.Context.of(module, shown, own=False) if shown else None
-            return loaded[module]
-
-        resolver = members.Resolver(load)
+        resolver = self._resolver(doc)
         record = resolver.record(resolver.designator_type(found, here, pos))
         if record is None:
             return []
@@ -1347,6 +1338,101 @@ class Server:
         for n in sorted(oberon.KEYWORDS):
             add(_item(n, 14, None, "4"))
         return list(items.values())
+
+
+    def _resolver(self, doc: Document) -> members.Resolver:
+        """A Resolver reading the modules doc imports: their interfaces,
+        or failing that their sources."""
+        loaded: dict[str, members.Context | None] = {}
+
+        def load(module: str) -> members.Context | None:
+            if module not in loaded:
+                shown = self.project.show_module(module, doc.path)
+                if shown is None:
+                    source = self._module_source(module, doc)
+                    shown = self.project.text_of(source) if source else None
+                loaded[module] = members.Context.of(module, shown, own=False) if shown else None
+            return loaded[module]
+
+        return members.Resolver(load)
+
+    # -- signature help
+
+    def on_textDocument_signatureHelp(self, params: dict):
+        """The heading of the procedure whose arguments the position is
+        in, its parameter there marked: a procedure in scope, M.P, a
+        type-bound procedure (x.P, x.P^), or a variable or field of a
+        procedure type."""
+        doc = self.documents.get(params["textDocument"]["uri"])
+        if doc is None:
+            return None
+        lines = doc.lines()
+        line = params["position"]["line"]
+        if not 0 <= line < len(lines):
+            return None
+        char = positions.client_to_char(lines[line], params["position"]["character"], self.encoding)
+        text = "\n".join(lines[:line] + [lines[line][:char]])
+        if not oberon.in_code(text):
+            return None
+        call = oberon.open_call(oberon.tokenize(text))
+        if call is None:
+            return None
+        callee, active = call
+        label = self._heading_of(doc, callee, (line, char))
+        if label is None:
+            return None
+        parameters = oberon.formal_parameters(label)
+        return {"signatures": [{
+                    "label": label,
+                    "parameters": [{"label": [start, end], "documentation": decl}
+                                   for _, decl, start, end in parameters]}],
+                "activeSignature": 0,
+                "activeParameter": min(active, max(len(parameters) - 1, 0))}
+
+    def _heading_of(self, doc: Document, callee: list[tuple], pos: tuple[int, int]) -> str | None:
+        """The heading of the procedure callee (a designator) names, of
+        one line; for a variable or a field of a procedure type, one
+        made from the type: "PROCEDURE h(x: INTEGER)"."""
+        here = members.Context.of("", doc.text, own=True)
+        resolver = self._resolver(doc)
+        head = callee[0][1]
+        name = callee[-1][1] if callee[-1][0] in ("name", "field") else None
+        if name is None:
+            return None
+        t = None
+        if len(callee) == 1:
+            module = oberon.outline(here.tokens)
+            sym = oberon.find_in_scope(module, head, pos) if module is not None else None
+            if sym is not None and sym.kind == oberon.FUNCTION_KIND:
+                return " ".join(sym.detail.split())
+            t = members.variable_type(here, head, pos)
+        elif len(callee) == 2 and head in here.imports and members.variable_type(here, head, pos) is None:
+            module = here.imports[head]
+            shown = self.project.show_module(module, doc.path)
+            if shown:
+                for n, section, decl in poc.interface_names(shown):
+                    if n == name and section == "PROCEDURE":
+                        return decl
+            else:
+                source = self._module_source(module, doc)
+                outline = self._outline_of(source) if source else None
+                sym = oberon.find_top_level(outline, name) if outline else None
+                if sym is not None and sym.kind == oberon.FUNCTION_KIND and sym.exported:
+                    return " ".join(sym.detail.split())
+            t = resolver.named(here, head, name, "VAR")
+        else:
+            record = resolver.record(resolver.designator_type(callee[:-1], here, pos))
+            member = next((m for m in resolver.members(record) if m.name == name), None) if record else None
+            if member is None:
+                return None
+            if not member.is_field:
+                return " ".join(member.detail.split())
+            t = member.type
+        t = resolver.resolve(t)
+        if t is None or not oberon.is_keyword(t.first(), "PROCEDURE"):
+            return None
+        rest = oberon.type_text(t.tokens, t.start)[len("PROCEDURE"):].lstrip()
+        return "PROCEDURE %s%s" % (name, rest)
 
 
 def _item(label: str, kind: int, detail: str | None, rank: str | None = None) -> dict:

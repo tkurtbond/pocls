@@ -89,7 +89,10 @@ an open module and uses it while the text is the one checked:
   parameters, fields and local names too, saying which procedure or
   record they belong to, and a record that a type, variable or field
   declares as it is written, to its `END` (its base type, fields and
-  comments; a long one cut short).
+  comments; a long one cut short). A name another module declares,
+  `M.x` or a field of one of M's records, is described from M's source
+  the same way, by M's index (poc checking M first if need be), with
+  M named; from M's interface when M has no source (a library's).
 - **Find references**: within the module for its local names; for a
   module's global names, a record's fields and its type-bound
   procedures, across the project's modules that can name them: those

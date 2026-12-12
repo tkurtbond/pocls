@@ -756,15 +756,18 @@ class Server:
             index, entry = found
             target = index.target(entry)
             decl = index.declaration(target) if target is not None else None
+            text = None
             if decl is not None and decl.span is not None:
                 text = self._describe_decl(index, decl)
                 if text is None:
                     sym = self._symbol_named_at(doc.text, decl.span)
                     text = self._describe(sym) if sym is not None else None
-                if text is not None:
-                    span = entry.span
-                    rng = self.client_range(lines, (span.line, span.start), (span.line, span.end))
-                    return self._hover(text, rng)
+            elif target is not None and target[0] == "ext" and decl is None:
+                text = self._external_hover(target[1], target[2], doc)
+            if text is not None:
+                span = entry.span
+                rng = self.client_range(lines, (span.line, span.start), (span.line, span.end))
+                return self._hover(text, rng)
         imports = self._imports(doc)
         line = params["position"]["line"]
         rng = self.client_range(lines, (line, word.start), (line, word.end))
@@ -811,11 +814,26 @@ class Server:
             return "MODULE %s" % sym.name
         return "TYPE %s%s = %s" % (sym.name, mark, sym.detail)
 
+    def _external_hover(self, module: str, name: str, doc: Document) -> str | None:
+        """What module declares as name (record.name for a member of a
+        record), from its source by its index, poc checking it first when
+        the index there is not of its text; None for a module with no
+        source (its interface, below) or a name its index does not have
+        or cannot describe."""
+        source = self._module_source(module, doc) if module != "SYSTEM" else None
+        index = self._project_index(source) if source is not None else None
+        decl = index.declaration(("ext", module, name)) if index is not None else None
+        if decl is None or decl.span is None:
+            return None
+        return self._describe_decl(index, decl, module)
+
     @staticmethod
-    def _describe_decl(index: name_index.Index, decl: name_index.Decl) -> str | None:
+    def _describe_decl(index: name_index.Index, decl: name_index.Decl,
+                       module: str | None = None) -> str | None:
         """decl, from the text around it, a record it declares written out
         to its END, with where it is declared when that is in a procedure
-        or a record."""
+        or a record; with module, the module that declares it, for a name
+        declared in another."""
         k = index.token_at(decl.span)
         tokens = index.tokens()
         text = oberon.declaration_text(tokens, k, decl.kind) if k is not None else None
@@ -829,9 +847,12 @@ class Server:
         if decl.kind == "param" and owner is not None:
             text += "\n(* a parameter of %s *)" % owner.name
         elif decl.kind == "field":
-            text += "\n(* a field of %s *)" % (decl.record or "a record")
+            record = decl.record and (module + "." + decl.record if module else decl.record)
+            text += "\n(* a field of %s *)" % (record or "a record")
         elif owner is not None:
             text += "\n(* in %s *)" % owner.name
+        elif module is not None:
+            text += "\n(* %s *)" % module
         return text
 
     @staticmethod

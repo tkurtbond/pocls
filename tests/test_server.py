@@ -254,7 +254,9 @@ class EndToEnd(unittest.TestCase):
         pos = {"line": 4, "character": MAIN.splitlines()[4].index("P(")}
         doc = {"uri": self.main_uri}
         hover = self.request("textDocument/hover", {"textDocument": doc, "position": pos})
-        self.assertIn("PROCEDURE P*(x: INTEGER): INTEGER;", hover["contents"]["value"])
+        # from Lib's interface, or with an index from its source, no ";"
+        self.assertIn("PROCEDURE P*(x: INTEGER): INTEGER", hover["contents"]["value"])
+        self.assertIn("(* Lib *)", hover["contents"]["value"])
         where = self.request("textDocument/definition", {"textDocument": doc, "position": pos})
         self.assertEqual(where["uri"], self.lib_uri)
         self.assertEqual(where["range"]["start"], {"line": 4, "character": 10})
@@ -599,6 +601,48 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(where["uri"], Path(self.dir, "Far.Mod").as_uri())
         self.assertEqual(where["range"]["start"], {"line": 2, "character": line.index("Item*")})
         far_path = os.path.join(self.dir, "Far.Mod")
+        self.assertEqual(len(self.log_lines("indexing %s for a request" % far_path)), 1)
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_hover_external_indexed(self):
+        """Hover on a name another module declares, that module not open:
+        by its index, made for the request if need be, with the module
+        named; a field of its records too, which has no other hover."""
+        self.stop()
+        self.tmp.cleanup()
+        self.begin(indexInBackground=False)
+        far = ("MODULE Far;\n"
+               "TYPE List* = RECORD (* a list *)\n"
+               "    first*: INTEGER;\n"
+               "    sub*: RECORD g*: CHAR END\n"
+               "  END;\n"
+               "PROCEDURE P*(x: INTEGER): INTEGER;\n"
+               "BEGIN RETURN x\n"
+               "END P;\n"
+               "END Far.\n")
+        far_path = os.path.join(self.dir, "Far.Mod")
+        with open(far_path, "w") as f:
+            f.write(far)
+        text = ("MODULE Main;\n"
+                "IMPORT Far;\n"
+                "VAR l: Far.List;\n"
+                "BEGIN l.first := Far.P(1); l.sub.g := 0X\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+        lines = text.splitlines()
+
+        def hover(line, word):
+            position = {"line": line, "character": lines[line].index(word)}
+            found = self.request("textDocument/hover", {"textDocument": {"uri": self.main_uri},
+                                                        "position": position})
+            return found["contents"]["value"] if found else None
+
+        self.assertEqual(hover(3, "first"), "```oberon\nfirst*: INTEGER\n(* a field of Far.List *)\n```")
+        self.assertEqual(hover(3, "g :"), "```oberon\ng*: CHAR\n(* a field of Far.List.sub *)\n```")
+        self.assertEqual(hover(2, "List"), "```oberon\nTYPE List* = RECORD (* a list *)\n"
+                         "  first*: INTEGER;\n  sub*: RECORD g*: CHAR END\nEND\n(* Far *)\n```")
+        self.assertEqual(hover(3, "P("), "```oberon\nPROCEDURE P*(x: INTEGER): INTEGER\n(* Far *)\n```")
         self.assertEqual(len(self.log_lines("indexing %s for a request" % far_path)), 1)
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")

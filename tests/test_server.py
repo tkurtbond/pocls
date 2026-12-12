@@ -448,6 +448,51 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("S.ShapeDesc", error["message"])
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_rename_extended_elsewhere(self):
+        """Across the project, a new name is checked against the members
+        of an extension in a module that never names the target."""
+        plain = ("MODULE Plain;\n"
+                 "IMPORT S := Shapes;\n"
+                 "TYPE P = RECORD (S.ShapeDesc) y: INTEGER END; Q = POINTER TO P;\n"
+                 "  A = S.ShapeDesc; E = RECORD (A) w: INTEGER END;\n"
+                 "  U = RECORD v: INTEGER END; P2 = RECORD (P) z: INTEGER END;\n"
+                 "PROCEDURE (q: Q) Area(): INTEGER; BEGIN RETURN 0 END Area;\n"
+                 "END Plain.\n")
+        for name, text in (("Shapes.Mod", SHAPES), ("Plain.Mod", plain)):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(text)
+        uri = Path(self.dir, "Shapes.Mod").as_uri()
+        self.open(uri, SHAPES)
+        self.settle(uri)
+        lines = SHAPES.splitlines()
+
+        def across(line, word, new):
+            params = {"command": "pocls.renameAcrossProject", "arguments": [{
+                "textDocument": {"uri": uri}, "newName": new, "preview": True,
+                "position": {"line": line, "character": lines[line].index(word)}}]}
+            self.next_id += 1
+            self.conn.write_message({"jsonrpc": "2.0", "id": self.next_id,
+                                     "method": "workspace/executeCommand", "params": params})
+            while True:
+                m = self.conn.read_message(30)
+                self.assertIsNotNone(m, "no answer")
+                if m.get("id") == self.next_id:
+                    return m["error"]["message"] if "error" in m else m["result"]
+                self.notifications.append(m)
+
+        error = across(1, "x*", "y")
+        self.assertIn("Plain.Mod", error)
+        self.assertIn("extends x's record", error)
+        self.assertIn("Plain.Mod", across(1, "x*", "w"))     # through A = S.ShapeDesc
+        self.assertIn("Plain.Mod", across(1, "x*", "z"))     # P2 extends P
+        self.assertEqual(across(1, "x*", "v")["places"], 2)  # U extends nothing
+        said = subprocess.run([POC, "-check", "-index", "Shapes.Mod"], cwd=self.dir,
+                              capture_output=True, text=True, timeout=60)
+        if "poc-index 1\n" not in said.stdout:
+            self.assertIn("Plain.Mod", across(2, "Draw", "Area"))
+            self.assertIsInstance(across(2, "Draw", "Paint"), dict)
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_project(self):
         """References reach the project's modules that are not open, those
         that import the module through another too; hover and the outline

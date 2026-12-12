@@ -942,8 +942,28 @@ class Server:
         type-bound procedure) is declared in, whose members (its base
         types' too) include new; None when none does or pocls cannot
         tell."""
+        found = self._record_of(index, decl, path)
+        if found is None:
+            return None
+        resolver, here, start = found
+        tokens = here.tokens
+        base, _ = oberon.record_fields(tokens, start)
+        if base is None:
+            return None
+        record = resolver.record(members.Type(tokens, base, here))
+        if record is None or not any(m.name == new for m in resolver.members(record)):
+            return None
+        q = oberon.qualident(tokens, base)
+        if q is None:
+            return "its base type"
+        return q[1] if q[0] is None else "%s.%s" % (q[0], q[1])
+
+    def _record_of(self, index: name_index.Index, decl: name_index.Decl, path: str | None):
+        """(a Resolver, the module as a members.Context, the index of its
+        RECORD) for the record decl, a field or a type-bound procedure, is
+        declared in; None when pocls cannot tell."""
         tokens = index.tokens()
-        k = index.token_at(decl.span)
+        k = index.token_at(decl.span) if decl.span is not None else None
         if k is None:
             return None
         header = oberon.parse_header(tokens)
@@ -957,18 +977,22 @@ class Server:
                 return None
             record = resolver.record(resolver.named(here, None, tokens[k - 2].text))
             start = record.start if record is not None else None
-        if start is None:
-            return None
-        base, _ = oberon.record_fields(tokens, start)
-        if base is None:
-            return None
-        record = resolver.record(members.Type(tokens, base, here))
-        if record is None or not any(m.name == new for m in resolver.members(record)):
-            return None
-        q = oberon.qualident(tokens, base)
-        if q is None:
-            return "its base type"
-        return q[1] if q[0] is None else "%s.%s" % (q[0], q[1])
+        return (resolver, here, start) if start is not None else None
+
+    def _extending(self, idx: name_index.Index, path: str, new: str, records: set) -> str | None:
+        """The name of a field or type-bound procedure named new that the
+        module at path declares in an extension of one of records ({(module,
+        type name)}); None when there is none."""
+        for d in idx.decls.values():
+            if d.kind not in ("field", "method") or d.name != new:
+                continue
+            found = self._record_of(idx, d, path)
+            if found is None:
+                continue
+            resolver, here, start = found
+            if records & set(resolver.base_names(members.Type(here.tokens, start, here))):
+                return d.record or d.name
+        return None
 
     @staticmethod
     def _check_new_name(new: str) -> None:
@@ -1109,6 +1133,11 @@ class Server:
         for path, idx, decl in family.values():
             self._check_bases(idx, [decl], path, new)
         members = first.kind in ("field", "method")
+        # the records the family's members are declared in, by name
+        records = set()
+        for path, idx, decl in family.values():
+            if decl.kind in ("field", "method") and decl.record and "." not in decl.record:
+                records.add((oberon.parse_header(idx.tokens()).name, decl.record))
         places: dict = {}
         for path in users:
             idx = self._project_index(path)
@@ -1127,6 +1156,13 @@ class Server:
                 # other modules name it qualified, M.x, but a member as r.x
                 raise RequestFailed("%s is already a field or type-bound procedure in %s"
                                     % (new, os.path.basename(path)))
+            elif members and path not in declaring:
+                # a module that extends the record without naming the target
+                where = self._extending(idx, path, new, records)
+                if where is not None:
+                    raise RequestFailed("%s is already a field or type-bound procedure of %s "
+                                        "in %s, which extends %s's record"
+                                        % (new, where, os.path.basename(path), first.name))
             if spans:
                 places[path] = spans
         return first.name, places

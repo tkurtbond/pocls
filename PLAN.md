@@ -386,11 +386,13 @@ Open, in pocls's use of the index:
   editor waits; a module with errors that imports the declaring module
   stops it, even when it does not name the target; a new name is
   checked against the declaring modules' text, the members their
-  records' base types have (below), and the members declared by the
-  modules that name the target, but not against those of a module that
-  extends the record without naming the target: renamed, a field there
-  is a duplicate poc reports, a type-bound procedure there with the
-  same signature overrides it, silently;
+  records' base types have (below), the members declared by the
+  modules that name the target, and (built 2026-12-11) the members of
+  an extension of the record in a module that does not name the target
+  (`Server._extending`, by `members.Resolver.base_names`: the names a
+  record's base types go by, through aliases, read by text); before,
+  a field there was a duplicate poc reported and a type-bound procedure
+  there with the same signature came to override the target silently;
 - renaming a field or a type-bound procedure (built 2026-12-11) checks
   the new name against the members of its record's base types, an
   imported one's from its interface (`members.py`), so that a base this

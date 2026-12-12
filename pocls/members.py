@@ -139,6 +139,33 @@ class Resolver:
             r = self.record(Type(r.tokens, base, ctx)) if base is not None else None
         return list(out.values())
 
+    def base_names(self, record: Type) -> list[tuple[str, str]]:
+        """(module, type name) for each name record's base types go by,
+        the nearest first: B, and T too where B = M.T."""
+        out: list[tuple[str, str]] = []
+        r: Type | None = record
+        for _ in range(MAX_STEPS):
+            if r is None:
+                break
+            base, _ = oberon.record_fields(r.tokens, r.start)
+            if base is None:
+                break
+            t: Type | None = Type(r.tokens, base, r.context)
+            for _ in range(MAX_STEPS):
+                tok = t.first() if t is not None else None
+                if tok is None or oberon.is_keyword(tok):
+                    break
+                q = oberon.qualident(t.tokens, t.start)
+                if q is None:
+                    break
+                module = t.context.imports.get(q[0]) if q[0] is not None else t.context.module
+                if module is None:
+                    break
+                out.append((module, q[1]))
+                t = self.named(t.context, q[0], q[1])
+            r = self.record(t)
+        return out
+
     @staticmethod
     def _names_of(record: Type) -> set[str]:
         """The type names in record's module that are record, or point

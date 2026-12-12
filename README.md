@@ -119,7 +119,9 @@ an open module and uses it while the text is the one checked:
   name declared in a library or a module whose source pocls does not
   find, for a type-bound procedure that overrides one of those, and for
   a new name the modules that declare it already have, or a member's
-  name a module naming it declares. Code outside the project, such as
+  name a module naming it declares, a base type of its record has, or
+  an extension of its record declares in another module of the
+  project. Code outside the project, such as
   another program importing the module, is not seen. In Emacs,
   `oberon-pocls.el` binds it to `C-c C-r`, and lists the modules and
   asks first.

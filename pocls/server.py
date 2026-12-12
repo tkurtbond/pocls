@@ -448,7 +448,7 @@ class Server:
             queue = []
             for path in self.project.sources():
                 if path in self.project.open_texts:
-                    continue
+                    continue   # checked as the documents are, even with no index
                 text = self.project.text_of(path)
                 if text is not None and self.project.index_of(path, text) is None:
                     queue.append(path)
@@ -456,9 +456,8 @@ class Server:
             if queue:
                 self.log("indexing %d module(s) while idle" % len(queue))
             return
+        # A module opened since was taken off: opening one lists them again.
         path = self.warm_queue.pop(0)
-        if path in self.project.open_texts:
-            return   # opened since: checked as the documents are
         started = time.monotonic()
         try:
             found = self.project.index_for(path)

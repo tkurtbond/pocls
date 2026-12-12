@@ -532,6 +532,38 @@ class EndToEnd(unittest.TestCase):
         main = os.path.join(self.dir, "Main.Mod")
         self.assertEqual(len(self.log_lines("indexing %s for a request" % main)), 1)
 
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_background_index_open(self):
+        """An open module is not indexed while idle, even one with no index
+        (poc failed on it): the editor's checks are its."""
+        self.stop()
+        self.addCleanup(self.tmp.cleanup)   # the first pocls's, now the script's
+        failing = os.path.join(self.tmp.name, "failing-poc")
+        with open(failing, "w") as f:   # poc, but failing to check a text marked so
+            f.write("#!%s\n"
+                    "import os, sys\n"
+                    "if '-check' in sys.argv:\n"
+                    "    with open(sys.argv[-1]) as f:\n"
+                    "        if '(* fail *)' in f.read():\n"
+                    "            sys.exit(3)\n"
+                    "os.execv(%r, [%r] + sys.argv[1:])\n"
+                    % (sys.executable, shutil.which(POC), shutil.which(POC)))
+        os.chmod(failing, 0o755)
+        self.begin(poc=failing)
+        lib = os.path.join(self.dir, "Lib.Mod")
+        deadline = time.monotonic() + 60
+        while len(self.log_lines("while idle in")) < 2:
+            self.assertLess(time.monotonic(), deadline, "Lib.Mod and Main.Mod not indexed")
+            time.sleep(0.1)
+        self.open(self.lib_uri, "(* fail *)\n" + LIB)
+        messages = [d["message"] for d in self.diagnostics(self.lib_uri)]
+        self.assertTrue(messages[0].startswith("poc failed"), messages)
+        for _ in range(3):
+            self.request("textDocument/hover", {"textDocument": {"uri": self.lib_uri},
+                                                "position": {"line": 2, "character": 6}})
+        self.assertEqual(len(self.log_lines("module(s) while idle")), 1)
+        self.assertEqual(len(self.log_lines("indexed %s while idle" % lib)), 1)
+
     @unittest.skipIf(HAS_INDEX, "poc writes a name index")
     def test_no_background_index(self):
         """With a poc that writes no name index, nothing is done while idle."""

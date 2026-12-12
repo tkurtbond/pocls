@@ -1,8 +1,11 @@
 """pocls end to end: the server run as the editor runs it, with the real
 poc ($POCLS_TEST_POC, else poc on the PATH). Skipped when there is no
-poc; the tests of the name index, when it does not write one (-index)."""
+poc; the tests of the name index, when it does not write one (-index).
+The server is $POCLS_TEST_SERVER, a command split as a shell would split
+it (poclso, D4), else this pocls."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,6 +43,9 @@ END Main.
 
 
 POC = os.environ.get("POCLS_TEST_POC") or "poc"
+
+SERVER = (shlex.split(os.environ.get("POCLS_TEST_SERVER") or "")
+          or [sys.executable, os.path.join(ROOT, "bin", "pocls")])
 
 
 def _has_index() -> bool:
@@ -167,8 +173,7 @@ class EndToEnd(unittest.TestCase):
 
     def start(self, workspace=None, **options):
         env = dict(os.environ, POC_IMPORT_PATH="")
-        self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls"),
-                                      "--log", os.path.join(self.tmp.name, "log")],
+        self.proc = subprocess.Popen(SERVER + ["--log", os.path.join(self.tmp.name, "log")],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.conn = Connection(self.proc.stdout.fileno(), self.proc.stdin.fileno())
         self.next_id = 0
@@ -1628,7 +1633,7 @@ class EndToEnd(unittest.TestCase):
 @unittest.skipUnless(shutil.which(POC), "no poc")
 class Scratch(unittest.TestCase):
     def start(self, cache):
-        proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls")],
+        proc = subprocess.Popen(SERVER,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 env=dict(os.environ, POC_IMPORT_PATH=""))
         conn = Connection(proc.stdout.fileno(), proc.stdin.fileno())

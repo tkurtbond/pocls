@@ -31,6 +31,9 @@ ID there; cite it in commit messages.
   `POCLS_TEST_POC` names another poc to run, e.g. 0.19.0, which has
   no `-index` (`test_index` is skipped without it). Give one with its libraries:
   Peaseblossom's `build/bin/poc`, not `build/stage2/bin/poc`.
+  `POCLS_TEST_SERVER` names another server to run, as a command (split
+  as a shell splits it), e.g. poclso (D4); `make check-server
+  SERVER=...` runs only `test_server` with it.
 - `tools/measure.py`: not a test; drives pocls on a project as an
   editor would and times each step (`docs/performance-results.md`).
 

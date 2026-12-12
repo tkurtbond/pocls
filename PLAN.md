@@ -857,10 +857,11 @@ Oberon. They also make pocls's own behaviour easier to see.
 
 ##### D4.1a. `POCLS_TEST_SERVER`
 
-Open. `test_server.py` starts the server named by `POCLS_TEST_SERVER`
-(a command, split with `shlex`), else `python3 bin/pocls`. It does this
-at both places it starts one. Beside `POCLS_TEST_POC`.
-`make check-server SERVER=...` runs only `test_server` with it.
+Done (2026-12-12). `test_server.py` starts the server named by
+`POCLS_TEST_SERVER` (a command, split with `shlex`), else `python3
+bin/pocls`. It does this at both places it starts one. Beside
+`POCLS_TEST_POC`. `make check-server SERVER=...` runs only
+`test_server` with it.
 
 ##### D4.1b. The tests that import pocls
 

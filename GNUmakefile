@@ -8,14 +8,22 @@ LIBDIR = $(PREFIX)/lib/pocls
 # The tests' temporary files go here, on disk, not in /tmp.
 TEST_TMP = $(CURDIR)/build/tmp
 
-.PHONY: all check install uninstall clean
+.PHONY: all check check-server install uninstall clean
 
 all:
-	@echo "make check | make install [PREFIX=$(PREFIX)] | make uninstall | make clean"
+	@echo "make check | make check-server [SERVER=command] | make install [PREFIX=$(PREFIX)] | make uninstall | make clean"
 
 check:
 	mkdir -p $(TEST_TMP)
 	POCLS_TEST_TMP=$(TEST_TMP) $(PYTHON) -m unittest discover -s tests -t . ; \
+	  status=$$? ; rm -rf $(TEST_TMP) ; exit $$status
+
+# Only the end-to-end tests, against SERVER if given (poclso, D4.1a),
+# else this pocls.
+check-server:
+	mkdir -p $(TEST_TMP)
+	POCLS_TEST_TMP=$(TEST_TMP) POCLS_TEST_SERVER='$(SERVER)' \
+	  $(PYTHON) -m unittest tests.test_server ; \
 	  status=$$? ; rm -rf $(TEST_TMP) ; exit $$status
 
 install:

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from pocls.rpc import Connection
-from pocls.server import file_watchers
+from pocls.server import _inner_declarations, file_watchers
 
 from .helpers import ROOT, temporary_directory
 
@@ -111,7 +111,6 @@ END Fill.
 """
 
 
-@unittest.skipUnless(shutil.which(POC), "no poc")
 class Watchers(unittest.TestCase):
     def test_file_watchers(self):
         with temporary_directory() as tmp:
@@ -127,6 +126,18 @@ class Watchers(unittest.TestCase):
             self.assertEqual(len(file_watchers([root + "x"], root, True)), 2)   # not under root
 
 
+class InnerDeclarations(unittest.TestCase):
+    def test_no_span(self):
+        """A declaration whose name the scanner did not find is left out."""
+        from pocls.index import Decl, Index, Span
+        index = Index("", "M", {(1, 1): Decl((1, 1), "field", "f", ".", None, record="T",
+                                             span=Span(0, 5, 6)),
+                                (1, 9): Decl((1, 9), "field", "g", ".", None, record="T")})
+        self.assertEqual([(d.name, kind, container) for d, kind, container in _inner_declarations(index, "M")],
+                         [("f", 8, "M")])
+
+
+@unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.begin()
@@ -750,6 +761,38 @@ class EndToEnd(unittest.TestCase):
         # an open module's text, not the file's
         self.open(fill_uri, FILL.replace("BEGIN NEW", "PROCEDURE Extra*; END Extra;\nBEGIN NEW"))
         self.assertEqual(query("extra"), [("Extra", "Fill", fill_uri, 5, 10)])
+        if not HAS_INDEX:
+            return
+        # with the index: fields, and what procedures declare but their
+        # variables and parameters
+        inner = ("MODULE Inner;\n"
+                 "TYPE R* = RECORD f*: INTEGER; sub: RECORD g: CHAR END END;\n"
+                 "VAR v: RECORD h: INTEGER END;\n"
+                 "PROCEDURE Outer*(p: INTEGER);\n"
+                 "  CONST k = 1;\n"
+                 "  TYPE L = RECORD m: INTEGER END; A = ARRAY 3 OF INTEGER;\n"
+                 "  VAR i: INTEGER;\n"
+                 "  PROCEDURE Nested; VAR j: INTEGER; BEGIN END Nested;\n"
+                 "BEGIN END Outer;\n"
+                 "END Inner.\n")
+        inner_uri = Path(self.dir, "Inner.Mod").as_uri()
+        self.open(inner_uri, inner)
+        self.settle(inner_uri)
+        found = [(s["name"], s.get("containerName"), s["kind"], s["location"]["range"]["start"]["line"])
+                 for s in self.request("workspace/symbol", {"query": ""})
+                 if s["location"]["uri"] == inner_uri]
+        self.assertEqual(sorted(found), sorted([
+            ("Inner", None, 2, 0), ("R", "Inner", 23, 1), ("v", "Inner", 13, 2), ("Outer", "Inner", 12, 3),
+            ("f", "Inner.R", 8, 1), ("sub", "Inner.R", 8, 1), ("g", "Inner.R.sub", 8, 1),
+            ("h", "Inner.v", 8, 2), ("k", "Inner.Outer", 14, 4), ("L", "Inner.Outer", 23, 5),
+            ("m", "Inner.Outer.L", 8, 5), ("A", "Inner.Outer", 5, 5), ("Nested", "Inner.Outer", 12, 7)]))
+        # an edit, not checked yet: the outline's alone; checked: the index's again
+        self.notify("textDocument/didChange", {"textDocument": {"uri": inner_uri, "version": 2},
+                                               "contentChanges": [{"text": inner + "\n"}]})
+        self.assertEqual(self.request("workspace/symbol", {"query": "nested"}), [])
+        self.settle(inner_uri)
+        self.assertEqual([s["name"] for s in self.request("workspace/symbol", {"query": "nested"})],
+                         ["Nested"])
 
     def test_completion(self):
         """After "L." the names Lib exports, from its interface; else the

@@ -421,10 +421,14 @@ Open, in pocls's use of the index:
 - workspace symbols (built 2026-12-11): the project's modules'
   top-level declarations, by the scanner's outline (kept per module
   while its text is the same), never by poc, so a query does not wait
-  and a module that does not parse has them. Open: fields and names
-  inside procedures are left out (the index has them, but only for a
-  module poc has checked); every query reads and lists the project's
-  directories again;
+  and a module that does not parse has them. Fields (also of records
+  in VAR and in local types) and the constants, types and procedures
+  declared in procedures, each under what contains it
+  (`Inner.Outer.L`), come from the module's index when there is one of
+  its current text (built 2026-12-11; with a poc that has `-index`):
+  an open module's after its check, another's after background
+  indexing. Local variables and parameters are left out on purpose.
+  Open: every query reads and lists the project's directories again;
 - completion (built 2026-12-11): after `M.` the names in `M`'s
   interface (`poc -show-module`, cached), else the names in scope by
   the scanner (the enclosing procedures' parameters and declarations,
@@ -544,7 +548,8 @@ field is ever added after all.
 - completion after `M.` (from the interface) and of the names in scope
   (built from the interface and the scanner instead, 2026-12-11: above);
 - workspace symbols, from the indexes of the project's modules (built
-  from the scanner instead, 2026-12-11: above).
+  from the scanner, with fields and inner declarations from the
+  indexes, 2026-12-11: above).
 
 ### Keeping VAX/VMS as it is
 

@@ -133,6 +133,33 @@ def file_watchers(import_path: list[str], root: str | None, relative: bool) -> l
     return watchers
 
 
+def _inner_declarations(index: name_index.Index, module: str):
+    """(declaration, symbol kind, container name) for each field in index,
+    and each procedure, constant and type declared in a procedure; the
+    container is the module, then each procedure and record it is in, by
+    the name of the procedure, or of the type, variable or field declared
+    with the record (as the index gives where they end)."""
+    around = sorted(((d.span.line, d.span.start), d.end, d.name) for d in index.decls.values()
+                    if d.span is not None and d.end is not None)
+    for d in index.decls.values():
+        if d.span is None:
+            continue
+        if d.kind == "field":
+            kind = _FIELD_KIND
+        elif d.scope is not None and d.kind in _INNER_KINDS:
+            kind = _INNER_KINDS[d.kind]
+            if d.kind == "type" and d.end is not None:
+                kind = oberon.STRUCT_KIND   # a record type
+        else:
+            continue
+        at = (d.span.line, d.span.start)
+        yield d, kind, ".".join([module] + [name for start, end, name in around if start < at < end])
+
+
+_FIELD_KIND = 8
+_INNER_KINDS = {"proc": oberon.FUNCTION_KIND, "const": oberon.CONSTANT_KIND, "type": oberon.CLASS_KIND}
+
+
 def _within(path: str, root: str) -> bool:
     """Whether path is root or a directory under it."""
     path, root = os.path.abspath(path), os.path.abspath(root)
@@ -1437,38 +1464,45 @@ class Server:
 
     def _outline_symbols(self, path: str) -> list[dict]:
         """SymbolInformation for the module at path and what it declares
-        at its top level; kept while its text is the same."""
+        at its top level, by the scanner; with its index, when poc has
+        checked this text, its fields too, and the procedures, constants
+        and types declared in procedures (not their variables and
+        parameters, one i or x to a procedure). Kept while its text, and
+        whether it has an index, are the same."""
         text = self.project.text_of(path)
         if text is None:
             return []
+        index = self.project.index_of(path, text)
         kept = self.outlines.get(path)
-        if kept is not None and kept[0] == text:
-            return kept[1]
+        if kept is not None and kept[0] == text and kept[1] is index:
+            return kept[2]
         symbols: list[dict] = []
         module = oberon.outline(oberon.tokenize(text))
         if module is not None:
             lines = positions.split_lines(text)
             uri = self.uri_of(path)
 
-            def info(s: oberon.Symbol, container: str | None) -> dict:
-                out = {"name": s.name, "kind": s.kind,
-                       "location": {"uri": uri,
-                                    "range": self.client_range(lines, s.name_start, s.name_end)}}
+            def info(name: str, kind: int, start, end, container: str | None) -> dict:
+                out = {"name": name, "kind": kind,
+                       "location": {"uri": uri, "range": self.client_range(lines, start, end)}}
                 if container:
                     out["containerName"] = container
                 return out
 
-            symbols.append(info(module, None))
+            symbols.append(info(module.name, module.kind, module.name_start, module.name_end, None))
             for s in module.children:
                 container = module.name
                 if s.kind == oberon.METHOD_KIND:
                     receiver = _receiver_type(s.detail)
                     if receiver:
                         container += "." + receiver
-                symbols.append(info(s, container))
-        self.outlines[path] = (text, symbols)
+                symbols.append(info(s.name, s.kind, s.name_start, s.name_end, container))
+            if index is not None:
+                symbols += [info(d.name, kind, (d.span.line, d.span.start), (d.span.line, d.span.end),
+                                 container)
+                            for d, kind, container in _inner_declarations(index, module.name)]
+        self.outlines[path] = (text, index, symbols)
         return symbols
-
 
     # -- completion
 

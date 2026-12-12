@@ -865,10 +865,13 @@ bin/pocls`. It does this at both places it starts one. Beside
 
 ##### D4.1b. The tests that import pocls
 
-Open. `Headings`, `Watchers` and `InnerDeclarations` test Python
-functions. Move them to a test file of their own (`test_internals.py`),
-so `test_server.py` tests only what a server says and writes. Their
-cases are ported in D4.6 and D4.7.
+Done (2026-12-12). `Headings`, `Watchers` and `InnerDeclarations` test
+Python functions. They are moved to a test file of their own
+(`test_internals.py`), so `test_server.py` tests only what a server says
+and writes; it still imports `pocls.rpc.Connection`, the test's own side
+of the framing. Their cases are ported in D4.6 (`Headings`), D4.7
+(`InnerDeclarations`) and D4.8 (`Watchers`; its outside-directory case
+could also become an end-to-end test).
 
 ##### D4.1c. Write down what the tests read besides LSP
 

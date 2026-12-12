@@ -2,7 +2,9 @@
 poc ($POCLS_TEST_POC, else poc on the PATH). Skipped when there is no
 poc; the tests of the name index, when it does not write one (-index).
 The server is $POCLS_TEST_SERVER, a command split as a shell would split
-it (poclso, D4), else this pocls."""
+it (poclso, D4), else this pocls. These tests see only what a server
+says and writes (LSP, its log, its cache), so any server can be held to
+them; tests of pocls's Python are in test_internals.py."""
 
 import os
 import shlex
@@ -13,10 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from pocls.rpc import Connection
-from pocls.server import (
-    PREDECLARED_HEADINGS, SYSTEM_HEADINGS, SYSTEM_PROCEDURES,
-    UNIVERSE_PROCEDURES, _inner_declarations, file_watchers)
+from pocls.rpc import Connection   # the test's side of the framing, not the server's
 
 from .helpers import ROOT, temporary_directory
 
@@ -117,40 +116,6 @@ PROCEDURE (b: Box) Draw*(): INTEGER; BEGIN RETURN b.Draw^() + 1 END Draw;
 BEGIN NEW(b); n := b.Draw(); b.x := 2
 END Fill.
 """
-
-
-class Headings(unittest.TestCase):
-    def test_every_predeclared_procedure(self):
-        """Signature help has a heading for each predeclared procedure,
-        and none for anything else."""
-        self.assertEqual(set(PREDECLARED_HEADINGS), UNIVERSE_PROCEDURES)
-        self.assertEqual(set(SYSTEM_HEADINGS), SYSTEM_PROCEDURES)
-
-
-class Watchers(unittest.TestCase):
-    def test_file_watchers(self):
-        with temporary_directory() as tmp:
-            root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
-            for d in (root, os.path.join(root, "sub"), outside, root + "x"):
-                os.mkdir(d)
-            dirs = [os.path.join(root, "sub"), root, outside, os.path.join(tmp, "missing")]
-            mine = [{"globPattern": "**/*.{Mod,mod}"}]
-            self.assertEqual(file_watchers(dirs, root, False), mine)
-            self.assertEqual(file_watchers(dirs, root, True), mine + [
-                {"globPattern": {"baseUri": Path(outside).as_uri(), "pattern": "*.{Mod,mod}"}}])
-            self.assertEqual(len(file_watchers(dirs, None, True)), 4)
-            self.assertEqual(len(file_watchers([root + "x"], root, True)), 2)   # not under root
-
-
-class InnerDeclarations(unittest.TestCase):
-    def test_no_span(self):
-        """A declaration whose name the scanner did not find is left out."""
-        from pocls.index import Decl, Index, Span
-        index = Index("", "M", {(1, 1): Decl((1, 1), "field", "f", ".", None, record="T",
-                                             span=Span(0, 5, 6)),
-                                (1, 9): Decl((1, 9), "field", "g", ".", None, record="T")})
-        self.assertEqual([(d.name, kind, container) for d, kind, container in _inner_declarations(index, "M")],
-                         [("f", 8, "M")])
 
 
 @unittest.skipUnless(shutil.which(POC), "no poc")

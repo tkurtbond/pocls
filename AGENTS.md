@@ -28,6 +28,9 @@ ID there; cite it in commit messages.
 - `pocls/rpc.py`: Content-Length framing.
 - `tests/`: `unittest`. `make check` runs them all. `test_server.py`
   runs the real server against the real poc and is skipped without one;
+  it looks only at what the server says and writes, so another server
+  can be held to it, and tests of pocls's own Python go elsewhere
+  (`test_internals.py` for `server.py`'s);
   `POCLS_TEST_POC` names another poc to run, e.g. 0.19.0, which has
   no `-index` (`test_index` is skipped without it). Give one with its libraries:
   Peaseblossom's `build/bin/poc`, not `build/stage2/bin/poc`.

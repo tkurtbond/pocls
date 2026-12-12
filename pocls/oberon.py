@@ -262,7 +262,11 @@ def _text_of(tokens: list[Token], a: int, b: int) -> str:
 
 def outline(tokens: list[Token]) -> Symbol | None:
     """The module and its declarations: constants, types, variables and
-    procedures, procedures holding their own. None without a MODULE."""
+    procedures, procedures holding their own. None without a MODULE. A
+    procedure ends at the END that closes what it opened, or at an
+    "END P" with its name whatever is still open in it (a statement
+    being written), or at a later "END P" past an END too many, or
+    before a PROCEDURE met in its statements (its END not written yet)."""
     if not (len(tokens) >= 2 and is_keyword(tokens[0], "MODULE") and is_name(tokens[1])):
         return None
     module = Symbol(tokens[1].text, MODULE_KIND, "MODULE", _start(tokens[0]),
@@ -286,20 +290,44 @@ def outline(tokens: list[Token]) -> Symbol | None:
         elif text in END_OPENERS:
             f.opens += 1
         elif text == "END":
-            if f.opens > 0:
+            name = tokens[k + 1] if k + 1 < n and is_name(tokens[k + 1]) else None
+            # "END P" ends the open procedure (or module) P, whatever
+            # statements before it are left open while being edited
+            target = next((i for i in range(len(frames) - 1, -1, -1)
+                           if name is not None and frames[i].symbol.name == name.text), None)
+            if target is None and name is not None and f.opens == 0 and f.symbol.children:
+                done = f.symbol.children[-1]
+                if done.kind in (FUNCTION_KIND, METHOD_KIND) and done.name == name.text:
+                    # P ended at an END too many before its own "END P"
+                    done.end = _end(name)
+                    prev = "END"
+                    k += 2
+                    continue
+            if target is None and f.opens > 0:
                 f.opens -= 1
             else:
-                last = t
-                if k + 1 < n and is_name(tokens[k + 1]):
-                    last = tokens[k + 1]
-                    k += 1
-                f.symbol.end = _end(last)
-                frames.pop()
+                if target is None:
+                    target = len(frames) - 1
+                for g in frames[target + 1:]:   # not ended while being edited
+                    g.symbol.end = _end(tokens[k - 1])
+                frames[target].symbol.end = _end(name if name is not None else t)
+                del frames[target:]
                 prev = "END"
-                k += 1
+                k += 2 if name is not None else 1
                 continue
         elif (text == "PROCEDURE" and prev in (";", "CONST", "TYPE", "VAR", None)
               and f.opens == 0 and f.depth == 0 and not f.in_body):
+            k = _procedure(tokens, k, frames)
+            prev = ";"
+            continue
+        elif text == "PROCEDURE" and f.in_body and len(frames) > 1:
+            # never in statements: the procedures whose bodies it is in
+            # are not finished yet, and it follows them
+            while len(frames) > 1 and frames[-1].in_body:
+                frames.pop().symbol.end = _end(tokens[k - 1])
+            if frames[-1].in_body:
+                k += 1
+                continue
             k = _procedure(tokens, k, frames)
             prev = ";"
             continue

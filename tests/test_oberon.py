@@ -232,6 +232,45 @@ class Scanner(unittest.TestCase):
         self.assertIsNone(oberon.outline(oberon.tokenize("")))
         oberon.tokenize('MODULE M; VAR s: ARRAY 4 OF CHAR; BEGIN s := "abc\n END M.')
 
+    def test_end_by_name(self):
+        """"END P" ends the open procedure P, whatever is left open in its
+        body while being edited; an "END P" after an END too many ends
+        P there; the procedures after it stay at their own level."""
+        def ends(text):
+            m = oberon.outline(oberon.tokenize(text))
+
+            def tree(s):
+                return (s.name, s.start[0], s.end, [tree(c) for c in s.children])
+            return tree(m) if m is not None else None
+
+        tail = "PROCEDURE Q;\nBEGIN END Q;\nEND M."
+        # an IF not closed yet
+        self.assertEqual(ends("MODULE M;\nPROCEDURE P(x: INTEGER);\nBEGIN\n  IF x > 0 THEN\nEND P;\n" + tail),
+                         ("M", 0, (7, 5), [("P", 1, (4, 5), []), ("Q", 5, (6, 11), [])]))
+        # an END too many
+        self.assertEqual(ends("MODULE M;\nPROCEDURE P(x: INTEGER);\nBEGIN\n  x := 1 END;\n  x := 2\nEND P;\n" + tail),
+                         ("M", 0, (8, 5), [("P", 1, (5, 5), []), ("Q", 6, (7, 11), [])]))
+        # nested procedures, one ended by name past a WHILE left open,
+        # one not ended: it ends before its holder's END
+        self.assertEqual(ends("MODULE M;\nPROCEDURE P;\n  PROCEDURE In; BEGIN WHILE TRUE DO END In;\n"
+                              "  PROCEDURE Open;\n  BEGIN x := 1\nEND P;\n" + tail),
+                         ("M", 0, (8, 5), [("P", 1, (5, 5), [("In", 2, (2, 42), []), ("Open", 3, (4, 14), [])]),
+                                           ("Q", 6, (7, 11), [])]))
+        # a procedure being written before another, its END not yet: a
+        # PROCEDURE is never in statements, so it ends before the next
+        self.assertEqual(ends("MODULE M;\nPROCEDURE New;\nBEGIN\n  x := 1\n" + tail),
+                         ("M", 0, (6, 5), [("New", 1, (3, 8), []), ("Q", 4, (5, 11), [])]))
+        self.assertEqual(ends("MODULE M;\nPROCEDURE P;\n  PROCEDURE In; BEGIN END In;\nBEGIN x := 1\n" + tail),
+                         ("M", 0, (6, 5), [("P", 1, (3, 12), [("In", 2, (2, 28), [])]),
+                                           ("Q", 4, (5, 11), [])]))
+        # the module, past a FOR the scanner took from a name like FOR$_X
+        self.assertEqual(ends("MODULE M;\nCONST FOR$_X* = 1;\nEND M.")[2], (2, 5))
+        # text that parses is as before: a statement's END is never followed by a name
+        text = "MODULE M;\nPROCEDURE P;\nBEGIN IF TRUE THEN END; WHILE FALSE DO END\nEND P;\n" + tail
+        self.assertEqual(ends(text), ("M", 0, (6, 5), [("P", 1, (3, 5), []), ("Q", 4, (5, 11), [])]))
+        for cut in range(len(text)):
+            ends(text[:cut])        # never fails
+
     def test_declaration_text(self):
         text = """MODULE M;
 TYPE R* = RECORD a, b*: INTEGER; s: RECORD x: CHAR END; p: PROCEDURE (x: INTEGER): BOOLEAN END;

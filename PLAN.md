@@ -507,8 +507,19 @@ Open, in pocls's use of the index:
   scanner's (built 2026-12-12; `oberon.add_fields`, the same tree as
   the index's for text that parses; for a record not finished, the
   fields written so far; a record then ends at the `END` the scanner
-  finds). Open: without the index a procedure's range is the
-  scanner's guess;
+  finds). Without the index a procedure's range is the scanner's
+  (`oberon.outline`), the index's for text that parses; while a body
+  is being written (built 2026-12-12) an `END P` ends the open
+  procedure P whatever statements are left open in it, a later `END P`
+  past an `END` too many ends P there, and a `PROCEDURE` met in a
+  body ends the procedures whose body it is in. Before, an `IF` not
+  closed yet took P's `END P`, and the procedures after P were left
+  out of the outline until the check; on Peaseblossom's 468 modules
+  only FORDEF.Mod's outline changed (its names like `FOR$_X` read as
+  `FOR` kept its module open: it now ends at `END FORDEF`). Open: a
+  text that is ambiguous without the index still gets a guess (two
+  `BEGIN`s, a nested procedure's and its holder's, read as the
+  nested one's);
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 

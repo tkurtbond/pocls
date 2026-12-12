@@ -864,7 +864,8 @@ class EndToEnd(unittest.TestCase):
     def test_outline_fields(self):
         """With the index, each record's fields under the type, variable
         or field declared with it, with their types; a field's own record
-        ends where the index says. After an edit, the scanner's, the same."""
+        ends where the index says. After an edit, the scanner's, the same,
+        procedures' and the module's ranges too."""
         text = ("MODULE Main;\n"
                 "TYPE R* = RECORD f*, e-: INTEGER; sub: RECORD g: CHAR END END;\n"
                 "  P = POINTER TO RECORD n: P END;\n"
@@ -898,11 +899,10 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r["range"]["end"], {"line": 1, "character": len(line) - 1})
 
         def placed(s, down=0):
-            """The tree with the ranges of all but procedures and the
-            module (whose ends the scanner does not know), down lines on."""
+            """The tree with its ranges, down lines on."""
             def at(p):
                 return (p["line"] + down, p["character"])
-            rng = None if s["kind"] in (2, 12) else (at(s["range"]["start"]), at(s["range"]["end"]))
+            rng = (at(s["range"]["start"]), at(s["range"]["end"]))
             return (s["name"], s["kind"], s.get("detail"), rng,
                     [placed(c, down) for c in s.get("children", [])])
 

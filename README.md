@@ -42,7 +42,9 @@ installed `poc`; it changes nothing in poc.
 - **Outline** (document symbols): constants, types, variables and
   procedures, nested procedures under the one that holds them, and
   each record's fields, with their types, under the type, variable or
-  field declared with it (by pocls's scanner; below, by poc).
+  field declared with it (by pocls's scanner; below, by poc). While a
+  procedure is being written, it still ends at its `END P`, and the
+  procedures after it stay in the outline.
 - **Workspace symbols**: the top-level declarations of the project's
   modules (those in the root, in the open modules' directories and on
   the import path): each module, its constants, types, variables and

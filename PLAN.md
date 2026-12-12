@@ -498,8 +498,14 @@ Open, in pocls's use of the index:
   (`server._add_fields`: the innermost declaration whose record, as the
   index says where it ends, holds the field), their types by text
   (`oberon.declaration_text`); a read-only export is shown with its
-  `-`, not `*`. Open: after an edit there are no fields until the
-  check, as the index is of the text checked;
+  `-`, not `*`. When there is no index of the text (after an edit,
+  until the check; a poc without `-index`) the fields are the
+  scanner's (built 2026-12-12; `oberon.add_fields`, the same tree as
+  the index's for text that parses; for a record not finished, the
+  fields written so far; a record then ends at the `END` the scanner
+  finds). Open: without the index a procedure's range is the
+  scanner's guess, and workspace symbols still list fields only from
+  an index;
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 

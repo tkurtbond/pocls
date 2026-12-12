@@ -194,6 +194,7 @@ def header(text: str) -> Header:
 # LSP SymbolKind values
 MODULE_KIND, CLASS_KIND, METHOD_KIND, FUNCTION_KIND = 2, 5, 6, 12
 VARIABLE_KIND, CONSTANT_KIND, STRUCT_KIND = 13, 14, 23
+FIELD_KIND = 8
 
 
 @dataclass
@@ -385,6 +386,126 @@ def _declaration(tokens: list[Token], k: int, f: _Frame) -> None:
             detail = "POINTER TO RECORD"
     f.symbol.children.append(Symbol(name.text, kind, detail, _start(name), _end(name),
                                     _start(name), _end(name), exported, mark=mark))
+
+
+_NOT_IN_A_TYPE = ("BEGIN", "CONST", "TYPE", "VAR", "IMPORT", "MODULE")
+
+
+def add_fields(module: Symbol, tokens: list[Token]) -> None:
+    """Put each record's fields, by the scanner, under the outline's
+    symbol of the type or variable declared with it (the last name of
+    "VAR a, b: RECORD"), a field's own record's under that field, each
+    holder ending after the record's END; with its type as written. A guess
+    by text, for when poc's index of the text is not at hand: a record
+    that is not finished has the fields written so far."""
+    by_place: dict[tuple[int, int], Symbol] = {}
+
+    def collect(s: Symbol) -> None:
+        by_place[s.name_start] = s
+        for c in s.children:
+            collect(c)
+
+    collect(module)
+    n = len(tokens)
+    k = 0
+    while k < n:
+        if not is_keyword(tokens[k], "RECORD"):
+            k += 1
+            continue
+        owner = _record_owner(tokens, k)
+        fields, end = _record_fields(tokens, k)
+        parent = by_place.get(_start(owner)) if owner is not None else None
+        if parent is not None:
+            parent.children.extend(fields)
+            if end is not None:
+                parent.end = _end(tokens[end])
+        k = end + 1 if end is not None else n
+
+
+def _record_owner(tokens: list[Token], r: int) -> Token | None:
+    """The name declared with the RECORD at r: the name before the ":" or
+    "=" that its type follows (through POINTER TO and ARRAY ... OF)."""
+    b = r - 1
+    while b >= 0 and tokens[b].text not in (":", "=", ";") and not (
+            is_keyword(tokens[b]) and tokens[b].text not in ("POINTER", "TO", "ARRAY", "OF")):
+        b -= 1
+    if b < 1 or tokens[b].text == ";" or is_keyword(tokens[b]):
+        return None
+    name = b - 1
+    if tokens[name].text in ("*", "-"):
+        name -= 1
+    return tokens[name] if name >= 0 and is_name(tokens[name]) else None
+
+
+def _record_fields(tokens: list[Token], r: int) -> tuple[list[Symbol], int | None]:
+    """The fields of the RECORD at r, a field's own record's under it, and
+    the index of the record's END; None for that when the record does
+    not end (half-typed text)."""
+    n = len(tokens)
+    fields: list[Symbol] = []
+    j = r + 1
+    if j < n and tokens[j].text == "(":
+        while j < n and tokens[j].text != ")" and not is_keyword(tokens[j]):
+            j += 1
+        if j < n and tokens[j].text == ")":
+            j += 1
+    while j < n:
+        t = tokens[j]
+        start = j
+        if is_keyword(t, "END"):
+            return fields, j
+        if is_keyword(t) and t.text in _NOT_IN_A_TYPE:
+            return fields, None
+        names: list[tuple[Token, str]] = []
+        while j < n and is_name(tokens[j]):
+            mark = tokens[j + 1].text if j + 1 < n and tokens[j + 1].text in ("*", "-") else ""
+            names.append((tokens[j], mark))
+            j += 2 if mark else 1
+            if j < n and tokens[j].text == ",":
+                j += 1
+            else:
+                break
+        if not names or not (j < n and tokens[j].text == ":"):
+            # not a field list: on to the next ";" or keyword, and past
+            # what is there when that is where it started
+            while j < n and tokens[j].text != ";" and not is_keyword(tokens[j]):
+                j += 1
+            if j == start:
+                j += 1
+            continue
+        j += 1
+        detail = _type_text(tokens, j)
+        inner: list[Symbol] = []
+        inner_end: Token | None = None
+        depth = 0
+        while j < n:
+            t = tokens[j]
+            if is_keyword(t, "RECORD"):
+                inner, e = _record_fields(tokens, j)
+                if e is None:
+                    j = n
+                    break
+                inner_end = tokens[e]
+                j = e + 1
+                continue
+            if t.text == "(":
+                depth += 1
+            elif t.text == ")":
+                depth -= 1
+            elif depth <= 0 and (t.text == ";" or is_keyword(t, "END")):
+                break
+            elif is_keyword(t) and t.text in _NOT_IN_A_TYPE:
+                break
+            j += 1
+        for i, (name, mark) in enumerate(names):
+            field = Symbol(name.text, FIELD_KIND, detail, _start(name), _end(name),
+                           _start(name), _end(name), exported=bool(mark), mark=mark)
+            if i == len(names) - 1:
+                field.children = inner
+                if inner_end is not None:
+                    field.end = _end(inner_end)
+            fields.append(field)
+    return fields, None
 
 
 def _statement_end(tokens: list[Token], j: int) -> int:

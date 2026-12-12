@@ -157,7 +157,7 @@ def _inner_declarations(index: name_index.Index, module: str):
         yield d, kind, ".".join([module] + [name for start, end, name in around if start < at < end])
 
 
-_FIELD_KIND = 8
+_FIELD_KIND = oberon.FIELD_KIND
 
 
 def _add_fields(module: oberon.Symbol, index: name_index.Index) -> None:
@@ -1484,21 +1484,27 @@ class Server:
 
     def on_textDocument_documentSymbol(self, params: dict):
         """The scanner's outline: the module's declarations, and those of
-        each procedure under it; with the module's index of its text, the
-        fields of each record under the type, variable or field declared
-        with it, and the ends of procedures and records."""
+        each procedure under it, the fields of each record under the type,
+        variable or field declared with it; with the module's index of its
+        text, the fields by the index and the ends of procedures and
+        records, else the fields by the scanner (after an edit, until the
+        check, or with a poc that has no index)."""
         doc = self.documents.get(params["textDocument"]["uri"])
         if doc is None:
             return None
-        module = oberon.outline(oberon.tokenize(doc.text))
+        tokens = oberon.tokenize(doc.text)
+        module = oberon.outline(tokens)
         if module is None:
             return []
         lines = doc.lines()
         ends = self._ends(doc)
+        index = None
         if self.project is not None and self.project.has_index:
             index = self.project.index_of(doc.path, doc.text)
-            if index is not None:
-                _add_fields(module, index)
+        if index is not None:
+            _add_fields(module, index)
+        else:
+            oberon.add_fields(module, tokens)
 
         def convert(s: oberon.Symbol) -> dict:
             key = None if s is module else s.name_start

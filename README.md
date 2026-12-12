@@ -40,7 +40,9 @@ installed `poc`; it changes nothing in poc.
   interface as `poc -show-module` prints it, written under the cache
   directory; pocls never checks that file.
 - **Outline** (document symbols): constants, types, variables and
-  procedures, nested procedures under the one that holds them.
+  procedures, nested procedures under the one that holds them, and
+  each record's fields, with their types, under the type, variable or
+  field declared with it (by pocls's scanner; below, by poc).
 - **Workspace symbols**: the top-level declarations of the project's
   modules (those in the root, in the open modules' directories and on
   the import path): each module, its constants, types, variables and
@@ -110,7 +112,8 @@ an open module and uses it while the text is the one checked:
 - **Outline**: a procedure, the module and a record end where poc says
   they do, and each record's fields, with their types, are under the
   type, variable or field declared with it (a pointer's or an array's
-  record too), once poc has checked the module's text.
+  record too), from poc once it has checked the module's text, and
+  from pocls's scanner after an edit until then.
 - **Document highlights**: each place in the module naming the same
   thing.
 - **Rename**, of a name not exported, a field's included, within its

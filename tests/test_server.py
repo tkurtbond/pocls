@@ -864,7 +864,7 @@ class EndToEnd(unittest.TestCase):
     def test_outline_fields(self):
         """With the index, each record's fields under the type, variable
         or field declared with it, with their types; a field's own record
-        ends where the index says."""
+        ends where the index says. After an edit, the scanner's, the same."""
         text = ("MODULE Main;\n"
                 "TYPE R* = RECORD f*, e-: INTEGER; sub: RECORD g: CHAR END END;\n"
                 "  P = POINTER TO RECORD n: P END;\n"
@@ -896,14 +896,26 @@ class EndToEnd(unittest.TestCase):
                                         "end": {"line": 1, "character": line.index("END END") + 3}})
         self.assertEqual(sub["selectionRange"]["end"], {"line": 1, "character": line.index("sub") + 3})
         self.assertEqual(r["range"]["end"], {"line": 1, "character": len(line) - 1})
-        # an index of an older text has no say: no fields until the check
+
+        def placed(s, down=0):
+            """The tree with the ranges of all but procedures and the
+            module (whose ends the scanner does not know), down lines on."""
+            def at(p):
+                return (p["line"] + down, p["character"])
+            rng = None if s["kind"] in (2, 12) else (at(s["range"]["start"]), at(s["range"]["end"]))
+            return (s["name"], s["kind"], s.get("detail"), rng,
+                    [placed(c, down) for c in s.get("children", [])])
+
+        by_index = placed(symbols[0], 1)
+        # an index of an older text has no say: the scanner's fields until
+        # the check, the same as the index's
         self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
                                                "contentChanges": [{"text": "\n" + text}]})
         symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
-        self.assertNotIn("children", symbols[0]["children"][0])
+        self.assertEqual(placed(symbols[0]), by_index)
         self.settle(self.main_uri)
         symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
-        self.assertEqual(len(symbols[0]["children"][0]["children"]), 3)
+        self.assertEqual(placed(symbols[0]), by_index)
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_hover_record(self):

@@ -94,6 +94,63 @@ class Scanner(unittest.TestCase):
         self.assertEqual(at("List", "Put"), (7, text.splitlines()[7].index("Put")))
         self.assertEqual(at("List", "Base"), None)
 
+    def test_add_fields(self):
+        def fields(text):
+            tokens = oberon.tokenize(text)
+            module = oberon.outline(tokens)
+            if module is None:
+                return []
+            oberon.add_fields(module, tokens)
+
+            def tree(s):
+                return (s.name + s.mark, s.detail, [tree(c) for c in s.children])
+            return [tree(c) for c in module.children]
+
+        self.assertEqual(fields(
+            "MODULE M;\n"
+            "TYPE R* = RECORD (B) a*, b-: INTEGER;; s: RECORD c: CHAR END;\n"
+            "    p: PROCEDURE (x: INTEGER; y: CHAR): R; q: ARRAY 2 OF RECORD d: SET END;\n"
+            "    e, f: RECORD g: SET END END;\n"
+            "  P = POINTER TO RECORD n: P END;\n"
+            "VAR u, v: RECORD w: SET END; i: INTEGER;\n"
+            "PROCEDURE Q(x: INTEGER);\n"
+            "  VAR l: RECORD m: CHAR END;\n"
+            "END Q;\n"
+            "END M.\n"), [
+                ("R*", "RECORD", [("a*", "INTEGER", []), ("b-", "INTEGER", []),
+                                  ("s", "RECORD", [("c", "CHAR", [])]),
+                                  ("p", "PROCEDURE (x: INTEGER; y: CHAR): R", []),
+                                  ("q", "ARRAY 2 OF RECORD", [("d", "SET", [])]),
+                                  ("e", "RECORD", []), ("f", "RECORD", [("g", "SET", [])])]),
+                ("P", "POINTER TO RECORD", [("n", "P", [])]),
+                ("u", "RECORD", []), ("v", "RECORD", [("w", "SET", [])]),
+                ("i", "INTEGER", []),
+                ("Q", "PROCEDURE Q(x: INTEGER)", [("l", "RECORD", [("m", "CHAR", [])])])])
+        # a field's record, and the type's, end after their END
+        text = "MODULE M; TYPE R = RECORD s: RECORD c: CHAR END END; END M."
+        tokens = oberon.tokenize(text)
+        module = oberon.outline(tokens)
+        oberon.add_fields(module, tokens)
+        r = module.children[0]
+        self.assertEqual(r.end, (0, text.index("END END") + 7))
+        self.assertEqual(r.children[0].end, (0, text.index("END END") + 3))
+        # half-typed: the fields written so far, no END taken for theirs;
+        # what is not a field passed over
+        for half in ("MODULE M; VAR r: RECORD a: RECORD b: INTEGER\nBEGIN END M.",
+                     "MODULE M; VAR r: RECORD a: INTEGER;\nBEGIN END M."):
+            tokens = oberon.tokenize(half)
+            module = oberon.outline(tokens)
+            oberon.add_fields(module, tokens)
+            r = module.children[0]
+            self.assertEqual((r.end, r.children[0].end), ((0, 15), (0, 25)))
+        self.assertEqual(fields("MODULE M; VAR r: RECORD a: RECORD b: INTEGER\nBEGIN END M."),
+                         [("r", "RECORD", [("a", "RECORD", [("b", "INTEGER", [])])])])
+        self.assertEqual(fields("MODULE M; TYPE R = RECORD POINTER x: INTEGER; 1 +; y: CHAR END; END M."),
+                         [("R", "RECORD", [("x", "INTEGER", []), ("y", "CHAR", [])])])
+        self.assertEqual(fields("MODULE M; TYPE R = RECORD x"), [("R", "RECORD", [])])
+        for cut in range(len(text)):
+            fields(text[:cut])      # never fails
+
     def test_with_record(self):
         text = ("MODULE M;\n"
                 "TYPE R = RECORD (B)  \n"

@@ -301,16 +301,18 @@ index", is the full description). It goes to standard output in place
 of "semantic OK"; messages stay on standard error. `@L:C` is a
 declaration in this module, by its position:
 ```
-poc-index 1
+poc-index 2                              (1 before step 2b)
 decl L C kind name mark scope [module]   (kind: const type var param proc module;
                                           mark: * - .; scope: @L:C or -)
 decl L C field name mark scope record   (record: its path, T, P.base, T.f,
 decl L C method name mark - record        A.element; - if it has none)
+     [overrides @L:C | M.record.name | -] (step 2b: the one it overrides)
 use L C text @L:C                        (text as written: x or M.x)
 use L C text M.x                         (M the imported module's own name)
 use L C name M.record.name               (a field or type-bound procedure of
                                           a record M declares)
-range L C endL endC                      (the procedure named at L C)
+range L C endL endC                      (the procedure, record or module
+                                          at L C: step 4)
 ```
 - A procedure's `L C` is its name's. Any other `L C` is the name's or
   before it (a receiver's `(`, a `WITH` guard's `WITH`, a member's `.`):
@@ -358,12 +360,39 @@ Open, in pocls's use of the index:
   background;
 - hover describes a declaration from its text (`oberon.declaration_text`,
   a guess by the scanner from where the index puts the name);
-- rename is refused for an exported name, an import, a type-bound
-  procedure (its overriding and overridden procedures would have to
-  change with it; the index does not say which override which), and a
-  parameter of a forward-declared procedure (the forward declaration's
-  parameters are not in the index); an exported name's edit would reach
-  other modules;
+- rename is refused for an exported name, an import, and a parameter of
+  a forward-declared procedure (the forward declaration's parameters are
+  not in the index); an exported name's edit would reach other modules.
+  A type-bound procedure is renamed with those it overrides and those
+  that override it (`Index.override_family`), from a format 2 index
+  only, and refused when one of them is exported or overrides one an
+  import declares;
+- **next: rename across the project**, for an exported name, as the
+  user asked (2026-12-11): an action of its own, not ordinary rename,
+  and presented differently. Ordinary rename (`textDocument/rename`)
+  stays as it is, within one module, and still refuses an exported
+  name, its message naming the other action. The new one is a command,
+  `pocls.renameAcrossProject` (`workspace/executeCommand`, listed in
+  `executeCommandProvider`; arguments the document, the position and
+  the new name), which the editor binds to its own key and prompt (the
+  Emacs glue, `oberon-pocls.el` in oberon-mode-tweaks, gets a command
+  for it). pocls answers with the edit sent by `workspace/applyEdit`,
+  every module of the project that names the target, found as
+  references are (`Project.users_of`, `Project.index_for`), with the
+  override family across modules for a type-bound procedure (an
+  importing module's index says `overrides M.record.name`). Before it
+  is applied the user sees which modules change and how many places in
+  each, and confirms: the edit's `changeAnnotations` with
+  `needsConfirmation`, and in the Emacs glue a list of the files and a
+  yes-or-no question. It refuses when a module it would edit has errors
+  or no index, when the name is a library module's, or when a member of
+  the family overrides one declared outside the project. Code outside
+  the project (other programs importing the module) is not seen, and
+  the confirmation says so. No change to poc;
+- renaming a type-bound procedure does not check the new name against
+  the type-bound procedures of an imported base type that this module
+  never names: if one has the new name and the same signature, the
+  renamed procedures override it, silently;
 - renaming a field does not check the new name against the fields of
   an imported base type that this module never names: poc then reports
   the duplicate;
@@ -408,19 +437,30 @@ The order of the work is now:
    any other, and refuses a rename in a module with errors either way.
    Its test of a text that does not parse accepts both pocs.
 4. **A module's and a record's `END`** (item 4), for the outline's
-   ranges (built on the branch 2026-12-11 as ed049840; gate and VAX/VMS measurement
-   in Peaseblossom's PLAN item 25). Index format 1 gains `range` lines,
-   after the procedures': the module's at its `MODULE`, and one at each
-   type, variable or field declared with a record written there
-   (`RECORD`, `POINTER TO RECORD`, `ARRAY n OF RECORD`), to the record's
-   `END`. A record whose `END` a parse error left out has none. pocls's
-   outline uses them (`Index.module_end`, `Decl.end`, `server._ends`):
-   the module's range ends with the name after its `END`, a record
-   type's or variable's with the record's `END`; a poc without them
-   leaves the scanner's ranges. Small: part of the feature that goes to
-   Peaseblossom's main. With it, **2b, which procedure overrides which**
-   (`decl ... overrides ...`), so pocls can rename a type-bound
-   procedure, still to do. Main gets steps 1 to 4 and 2b together.
+   ranges (built on the branch 2026-12-11 as ed049840; the gate and the
+   VAX/VMS measurement are in Peaseblossom's PLAN item 25). Index format
+   1 gains `range` lines, after the procedures': the module's at its
+   `MODULE`, and one at each type, variable or field declared with a
+   record written there (`RECORD`, `POINTER TO RECORD`, `ARRAY n OF
+   RECORD`), to the record's `END`. A record whose `END` a parse error
+   left out has none. pocls's outline uses them (`Index.module_end`,
+   `Decl.end`, `server._ends`): the module's range ends with the name
+   after its `END`, a record type's or variable's with the record's
+   `END`; a poc without them leaves the scanner's ranges. Small: part of
+   the feature that goes to Peaseblossom's main. With it, **2b, which
+   procedure overrides which** (built on the branch 2026-12-11): a
+   type-bound procedure's `decl` line ends `overrides target` when it
+   overrides one of a base type, `target` as a member's use gives it, or
+   `-` for one of an imported record without a path. `NameIndex` finds
+   it when it writes the index, as the checker's `CheckOverride` does,
+   so the checker is unchanged, and nothing changes on VAX/VMS
+   (`NameIndex` is the LLVM driver's). The index is now format 2, so
+   that a type-bound procedure without `overrides` means one that
+   overrides nothing; pocls reads 1 and 2. pocls renames a type-bound
+   procedure with its family (above). A procedure's rename now changes
+   the name after its `END` as well (`Index.end_name`, from the `range`
+   line), which it had left out; highlights show it, references do not.
+   Main gets steps 1 to 4 and 2b together.
 5. **Collected diagnostics** (item 1), only if phase C happens. pocls
    reads poc's messages well enough as text.
 

@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 from . import oberon, positions
 
-VERSION_LINE = "poc-index 1"
+# The formats this pocls reads; 2 says what a type-bound procedure overrides
+VERSION_LINES = {"poc-index 1": 1, "poc-index 2": 2}
 
 # How far past poc's position its name may be, in tokens.
 _REACH = 40
@@ -49,6 +50,10 @@ class Decl:
     end: tuple[int, int] | None = None  # pocls's position of the END of a
                                         # procedure, or of the record a type,
                                         # variable or field is declared with
+    overrides: tuple[int, int] | None = None  # a method's: the one of a base
+                                              # type it overrides, declared here
+    overrides_external: str | None = None  # ... declared by an import:
+                                           # M.record.name, or "-"
 
 
 @dataclass
@@ -97,6 +102,7 @@ class Index:
     uses: list[Use] = field(default_factory=list)
     path: str = ""
     errors: bool = False       # poc found errors in the module
+    format: int = 1            # poc-index N: 2 says what each method overrides
     module_end: tuple[int, int] | None = None  # the module's END, pocls's position
     _token_list: list[oberon.Token] | None = field(default=None, repr=False, compare=False)
     _starts: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
@@ -134,18 +140,52 @@ class Index:
                 return d
         return None
 
-    def occurrences(self, target: Target) -> list[tuple[Span, bool]]:
+    def occurrences(self, target: Target, ends: bool = True) -> list[tuple[Span, bool]]:
         """Each place in this module that names target, with True for its
-        declaration, in the order of the text."""
+        declaration, in the order of the text; a procedure's name after
+        its END among them when ends."""
         found: list[tuple[Span, bool]] = []
         decl = self.declaration(target)
         if decl is not None and decl.span is not None:
             found.append((decl.span, True))
+            after = self.end_name(decl) if ends else None
+            if after is not None:
+                found.append((after, False))
         for u in self.uses:
             if u.span is not None and self.target(u) == target:
                 found.append((u.span, False))
         found.sort(key=lambda f: (f[0].line, f[0].start))
         return found
+
+    def end_name(self, decl: Decl) -> Span | None:
+        """The name after a procedure's END, when it is decl's."""
+        if decl.kind not in ("proc", "method") or decl.end is None:
+            return None
+        tokens = self._tokens()
+        k = bisect.bisect_left(self._starts, decl.end)
+        if (k + 1 < len(tokens) and self._starts[k] == decl.end and oberon.is_keyword(tokens[k], "END")
+                and tokens[k + 1].kind == "ident" and tokens[k + 1].text == decl.name):
+            t = tokens[k + 1]
+            return Span(t.line, t.column, t.end_column)
+        return None
+
+    def override_family(self, decl: Decl) -> list[Decl]:
+        """The type-bound procedures of this module connected to decl by
+        overriding, in either direction, decl among them, in the order of
+        the text. Those that override one an import declares are among
+        them (overrides_external)."""
+        family = {decl.at: decl}
+        todo = [decl]
+        while todo:
+            d = todo.pop()
+            linked = [o for o in self.decls.values() if o.kind == "method" and o.overrides == d.at]
+            if d.overrides is not None and d.overrides in self.decls:
+                linked.append(self.decls[d.overrides])
+            for o in linked:
+                if o.at not in family:
+                    family[o.at] = o
+                    todo.append(o)
+        return sorted(family.values(), key=lambda d: d.at)
 
     def is_forward(self, use: Use) -> bool:
         """Whether use is a forward declaration's name: PROCEDURE ^ P, or
@@ -200,11 +240,10 @@ def parse(output: str, text: str, path: str = "") -> Index | None:
     """The index in poc's standard output, for text; None if it has none
     (a module that did not parse, from a poc before parser recovery)."""
     lines = output.splitlines()
-    try:
-        first = lines.index(VERSION_LINE)
-    except ValueError:
+    first = next((i for i, line in enumerate(lines) if line in VERSION_LINES), None)
+    if first is None:
         return None
-    index = Index(text, oberon.header(text).name, path=path)
+    index = Index(text, oberon.header(text).name, path=path, format=VERSION_LINES[lines[first]])
     ranges: dict[tuple[int, int], tuple[int, int]] = {}
     for line in lines[first + 1:]:
         f = line.split()
@@ -216,6 +255,11 @@ def parse(output: str, text: str, path: str = "") -> Index | None:
                     d.module = f[7]
                 if d.kind in _MEMBER_KINDS and len(f) >= 8 and f[7] != "-":
                     d.record = f[7]
+                if d.kind == "method" and len(f) >= 10 and f[8] == "overrides":
+                    if f[9].startswith("@"):
+                        d.overrides = _key(f[9])
+                    else:
+                        d.overrides_external = f[9]
                 index.decls[at] = d
             elif f[0] == "use" and len(f) >= 5:
                 target = f[4]

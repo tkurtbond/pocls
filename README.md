@@ -59,14 +59,18 @@ an open module and uses it while the text is the one checked:
   directory, the directories of the open modules and on the import path.
   pocls checks those that are not open the first time it needs them
   (one `poc -check -index` each), and again only when they change.
-- **Outline**: a procedure ends where poc says it does.
+- **Outline**: a procedure, the module and a record end where poc says
+  they do.
 - **Document highlights**: each place in the module naming the same
   thing.
 - **Rename**, of a name not exported, a field's included, within its
-  module. It is refused for an exported name, a name from another
-  module, an import, a type-bound procedure (its overriding procedures
-  would have to change too), a parameter of a forward-declared
-  procedure, and when the module has errors.
+  module; a procedure's name after its `END` too. A type-bound procedure
+  is renamed with those it overrides and those that override it, when
+  poc's index says which they are (format 2). It is refused for an
+  exported name, a name from another module, an import, a type-bound
+  procedure that is exported or overrides one another module declares,
+  a parameter of a forward-declared procedure, and when the module has
+  errors.
 
 A module that does not parse has no index; then, and with an older poc,
 pocls uses the guesses above, and references, highlights and rename give

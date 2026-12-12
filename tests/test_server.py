@@ -64,11 +64,11 @@ END Uses.
 MEMBERS = """\
 MODULE Members;
 IMPORT L := Lib;
-TYPE R = POINTER TO RD; RD = RECORD n: INTEGER END;
+TYPE R = POINTER TO RD; RD = RECORD n: INTEGER END; E = POINTER TO RECORD (RD) END;
 VAR t: L.T; r: R;
 PROCEDURE (p: R) Get(): INTEGER;
 BEGIN RETURN p.n + t.a
-END Get;
+END Get; PROCEDURE (s: E) Get(): INTEGER; BEGIN RETURN s.Get^() END Get;
 BEGIN
   NEW(r); r.n := r.Get()
 END Members.
@@ -352,11 +352,25 @@ class EndToEnd(unittest.TestCase):
                                                     "newName": "S"})
         self.assertEqual(ranges({"range": e["range"]} for e in edit["changes"][uri]),
                          [(2, 5, 6), (3, 15, 16), (4, 14, 15)])
-        for position, why in ((at(4, "Get"), "type-bound procedure"),
-                              (at(5, "a"), "another module")):
-            error = self.request_error("textDocument/rename", {"textDocument": doc, "position": position,
-                                                               "newName": "zz"})
-            self.assertIn(why, error["message"])
+        error = self.request_error("textDocument/rename", {"textDocument": doc, "position": at(5, "a"),
+                                                           "newName": "zz"})
+        self.assertIn("another module", error["message"])
+        # a type-bound procedure, with the one that overrides it, from a
+        # poc whose index says what overrides what (Peaseblossom's PLAN.md
+        # item 25, step 2b), and each END's name
+        said = subprocess.run([POC, "-check", "-index", "Lib.Mod"], cwd=self.dir,
+                              capture_output=True, text=True, timeout=60)
+        position = {"textDocument": doc, "position": at(6, "Get", 1), "newName": "Fetch"}
+        if "poc-index 1\n" in said.stdout:
+            error = self.request_error("textDocument/rename", position)
+            self.assertIn("newer poc", error["message"])
+        else:
+            edit = self.request("textDocument/rename", position)
+            self.assertEqual(ranges({"range": e["range"]} for e in edit["changes"][uri]),
+                             sorted([(4, at(4, "Get")["character"], at(4, "Get")["character"] + 3)]
+                                    + [(6, at(6, "Get", k)["character"], at(6, "Get", k)["character"] + 3)
+                                       for k in range(4)]
+                                    + [(8, at(8, "Get")["character"], at(8, "Get")["character"] + 3)]))
 
         # with Lib open, by its index; and its declaration among the references
         self.open(self.lib_uri, LIB)

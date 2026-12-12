@@ -145,13 +145,22 @@ MODULE Members;
   BEGIN r.a := 1
   END Local;
 
+  PROCEDURE Leaves;
+    TYPE Leaf = POINTER TO RECORD (NodeDesc) END;
+    PROCEDURE (m: Leaf) Size(): INTEGER;
+    BEGIN RETURN 0
+    END Size;
+    PROCEDURE (m: Leaf) Show*;
+    END Show;
+  END Leaves;
+
 BEGIN
   NEW(n); n.value := n.Size(); l.head := n; v.Show; Lib.global.f := 2; p := origin
 END Members.
 """
 
 MEMBERS_OUTPUT = """\
-poc-index 1
+poc-index 2
 decl 2 10 module Lib . - Lib
 decl 4 5 type Node . -
 use 4 23 NodeDesc @5:5
@@ -192,7 +201,7 @@ use 15 52 next @5:38
 use 15 57 Size @13:23
 decl 18 13 param m . @18:23
 use 18 13 Node @4:5
-decl 18 23 method Show * - NodeDesc
+decl 18 23 method Show * - NodeDesc overrides Lib.NodeDesc.Show
 use 19 9 m @18:13
 use 19 10 Show Lib.NodeDesc.Show
 use 19 18 m @18:13
@@ -207,22 +216,41 @@ decl 24 9 var r . @22:13
 use 24 12 R @23:10
 use 25 9 r @24:9
 use 25 10 a @23:21
-use 29 7 n @9:7
-use 29 11 n @9:7
-use 29 12 value Lib.NodeDesc.value
-use 29 22 n @9:7
-use 29 23 Size @13:23
-use 29 32 l @9:16
-use 29 33 head @6:31
-use 29 42 n @9:7
-use 29 45 v @9:25
-use 29 46 Show Lib.NodeDesc.Show
-use 29 53 Lib.global Lib.global
-use 29 72 p @9:38
-use 29 77 origin @8:9
+decl 28 13 proc Leaves . -
+decl 29 10 type Leaf . @28:13
+use 29 28 NodeDesc @5:5
+decl 30 15 param m . @30:25
+use 30 15 Leaf @29:10
+decl 30 25 method Size . - - overrides @13:23
+decl 33 15 param m . @33:25
+use 33 15 Leaf @29:10
+decl 33 25 method Show * - - overrides @18:23
+use 38 7 n @9:7
+use 38 11 n @9:7
+use 38 12 value Lib.NodeDesc.value
+use 38 22 n @9:7
+use 38 23 Size @13:23
+use 38 32 l @9:16
+use 38 33 head @6:31
+use 38 42 n @9:7
+use 38 45 v @9:25
+use 38 46 Show Lib.NodeDesc.Show
+use 38 53 Lib.global Lib.global
+use 38 72 p @9:38
+use 38 77 origin @8:9
+range 1 1 39 1
 range 13 23 16 3
 range 18 23 20 3
 range 22 13 26 3
+range 28 13 35 3
+range 30 25 32 5
+range 33 25 34 5
+range 5 5 5 80
+range 5 50 5 76
+range 6 5 6 43
+range 7 5 7 31
+range 23 10 23 32
+range 29 10 29 46
 """
 
 
@@ -351,7 +379,23 @@ class Members(unittest.TestCase):
         target = ix.target(size)
         self.assertEqual(target, ("ext", "Members", "NodeDesc.Size"))
         self.assertEqual([(s.line, s.start, d) for s, d in ix.occurrences(target)],
-                         [(10, 24, False), (12, 22, True), (14, 57, False), (28, 23, False)])
+                         [(10, 24, False), (12, 22, True), (14, 57, False), (15, 6, False), (37, 23, False)])
+
+    def test_overrides(self):
+        ix = self.index
+        self.assertEqual(ix.format, 2)
+        size, show = ix.decls[(13, 23)], ix.decls[(18, 23)]
+        leaf_size, leaf_show = ix.decls[(30, 25)], ix.decls[(33, 25)]
+        self.assertEqual((size.overrides, size.overrides_external), (None, None))
+        self.assertEqual((show.overrides, show.overrides_external), (None, "Lib.NodeDesc.Show"))
+        self.assertEqual((leaf_size.overrides, leaf_show.overrides), ((13, 23), (18, 23)))
+        # from either end, and only those connected
+        self.assertEqual(ix.override_family(size), [size, leaf_size])
+        self.assertEqual(ix.override_family(leaf_size), [size, leaf_size])
+        self.assertEqual(ix.override_family(leaf_show), [show, leaf_show])
+        # format 1 does not say: a method there overrides nothing
+        old = index.parse(MEMBERS_OUTPUT.replace("poc-index 2", "poc-index 1", 1), MEMBERS)
+        self.assertEqual(old.format, 1)
 
 
 if __name__ == "__main__":

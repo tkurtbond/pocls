@@ -766,7 +766,7 @@ class Server:
                 if other is not None:
                     indexes.append((path, other))
         for path, other in indexes:
-            for span, is_decl in other.occurrences(target):
+            for span, is_decl in other.occurrences(target, ends=False):
                 declared |= is_decl
                 if with_declaration or not is_decl:
                     result.append(self._span_location(path, span))
@@ -791,7 +791,9 @@ class Server:
                 for span, _ in index.occurrences(target)]
 
     def _renamable(self, doc: Document | None, params: dict):
-        """(index, the declaration to rename, the entry at the position);
+        """(index, the declaration to rename, the entry at the position,
+        the declarations whose names change with it: itself, or for a
+        type-bound procedure those it overrides or is overridden by);
         RequestFailed, saying why, for a name pocls will not rename."""
         if doc is None:
             raise RequestFailed("pocls does not have this document")
@@ -810,33 +812,41 @@ class Server:
         if decl is None:
             raise RequestFailed("%s is declared in another module" % entry.text
                                 if isinstance(entry, name_index.Use) else "not a name pocls can rename")
+        family = [decl]
         if decl.kind == "method":
-            # its overriding and overridden procedures would have to change too
-            raise RequestFailed("pocls cannot rename a type-bound procedure, %s, yet" % decl.name)
-        if decl.kind not in ("const", "type", "var", "param", "proc", "field"):
+            # those it overrides and those that override it change with it
+            if index.format < 2:
+                raise RequestFailed("renaming a type-bound procedure needs a newer poc, "
+                                    "whose index says what each overrides")
+            family = index.override_family(decl)
+            if any(d.overrides_external is not None for d in family):
+                raise RequestFailed("%s overrides a type-bound procedure another module "
+                                    "declares" % decl.name)
+        elif decl.kind not in ("const", "type", "var", "param", "proc", "field"):
             raise RequestFailed("pocls cannot rename an import, %s" % decl.name)
-        if decl.mark != ".":
-            raise RequestFailed("%s is exported: other modules may use it" % decl.name)
+        for d in family:
+            if d.mark != ".":
+                raise RequestFailed("%s is exported: other modules may use it" % decl.name)
+            if d.span is None:
+                raise RequestFailed("poc's index does not say where %s is" % d.name)
         if decl.kind == "param":
             owner = index.decls.get(decl.scope) if decl.scope else None
             if owner is not None and any(index.is_forward(u) for u in index.uses
                                          if u.local == owner.at):
                 raise RequestFailed("%s has a forward declaration, whose parameters "
                                     "poc's index does not give" % owner.name)
-        if decl.span is None:
-            raise RequestFailed("poc's index does not say where %s is" % decl.name)
-        return index, decl, entry
+        return index, decl, entry, family
 
     def on_textDocument_prepareRename(self, params: dict):
         doc = self.documents.get(params["textDocument"]["uri"])
-        _, decl, entry = self._renamable(doc, params)
+        _, decl, entry, _ = self._renamable(doc, params)
         span = entry.span
         return {"range": self.client_range(doc.lines(), (span.line, span.start), (span.line, span.end)),
                 "placeholder": decl.name}
 
     def on_textDocument_rename(self, params: dict):
         doc = self.documents.get(params["textDocument"]["uri"])
-        index, decl, _ = self._renamable(doc, params)
+        index, decl, _, family = self._renamable(doc, params)
         new = params.get("newName") or ""
         if not _IDENTIFIER.match(new):
             raise RequestFailed("%r is not an identifier" % new)
@@ -847,9 +857,10 @@ class Server:
         if any(t.kind == "ident" and t.text == new for t in oberon.tokenize(doc.text)):
             raise RequestFailed("%s is already a name in this module" % new)
         lines = doc.lines()
-        edits = [{"range": self.client_range(lines, (span.line, span.start), (span.line, span.end)),
-                  "newText": new}
-                 for span, _ in index.occurrences(index.target(decl))]
+        spans = {(span.line, span.start, span.end)
+                 for d in family for span, _ in index.occurrences(index.target(d))}
+        edits = [{"range": self.client_range(lines, (line, start), (line, end)), "newText": new}
+                 for line, start, end in sorted(spans)]
         return {"changes": {doc.uri: edits}}
 
     def _ends(self, doc: Document) -> dict[tuple[int, int] | None, tuple[int, int]]:

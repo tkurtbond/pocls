@@ -91,7 +91,11 @@ an open module and uses it while the text is the one checked:
   while the editor is idle, after it starts and when a module is opened
   or closed, and again only when they change; one it has not reached
   yet is checked when a request needs it. A request that comes while
-  one is being checked waits for that run only.
+  one is being checked waits for that run only. pocls asks the editor
+  to tell it of the sources changed on disk (`workspace/didChangeWatchedFiles`,
+  which eglot does), those in the workspace and on the import path, so
+  that a module changed by something else (`git checkout`, another
+  editor) is checked again, and the open modules with it.
 - **Outline**: a procedure, the module and a record end where poc says
   they do.
 - **Document highlights**: each place in the module naming the same

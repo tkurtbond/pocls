@@ -363,11 +363,16 @@ Open, in pocls's use of the index:
   (`Server.warm_step`, between messages), after the settings are read
   and each time a module is opened or closed; the setting
   `indexInBackground` (default true) turns it off. A request that comes
-  during a run waits for that one run. Open: a module changed on disk
-  by something other than the editor is checked again only at the next
-  open or close, or when a request needs it; the indexes are not kept
-  on disk, so a pocls started again checks the project again (below,
-  "Open questions");
+  during a run waits for that one run. A source changed on disk by
+  something other than the editor (built 2026-12-11) is indexed again
+  while idle, and the open modules are checked again: pocls registers
+  for `workspace/didChangeWatchedFiles` when the client can register it
+  (eglot can), the workspace's sources, and with relative patterns the
+  import path's directories outside it (`server.file_watchers`),
+  registered again when the import path changes. Open: with a client
+  that cannot, such a change is seen only at the next open or close, or
+  when a request needs it; the indexes are not kept on disk, so a pocls
+  started again checks the project again (below, "Open questions");
 - hover describes a declaration from its text (`oberon.declaration_text`,
   a guess by the scanner from where the index puts the name);
 - rename is refused for an exported name, an import, and a parameter of

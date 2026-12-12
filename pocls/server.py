@@ -120,6 +120,25 @@ def path_to_uri(path: str) -> str:
     return Path(path).as_uri()
 
 
+def file_watchers(import_path: list[str], root: str | None, relative: bool) -> list[dict]:
+    """The watchers of the project's sources: those in the workspace,
+    and, if the client takes relative patterns, those in each directory
+    of the import path outside it (that exists)."""
+    pattern = "*.{%s}" % ",".join(s.lstrip(".") for s in poc.SOURCE_SUFFIXES)
+    watchers: list[dict] = [{"globPattern": "**/" + pattern}]
+    if relative:
+        for d in import_path:
+            if os.path.isdir(d) and not (root and _within(d, root)):
+                watchers.append({"globPattern": {"baseUri": path_to_uri(d), "pattern": pattern}})
+    return watchers
+
+
+def _within(path: str, root: str) -> bool:
+    """Whether path is root or a directory under it."""
+    path, root = os.path.abspath(path), os.path.abspath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 @dataclass
 class Document:
     uri: str
@@ -158,6 +177,7 @@ class Server:
         self.background_index = True
         self.warm_needed = False         # the project's modules to be listed again
         self.warm_queue: list[str] = []  # those still to index
+        self.watching: list | None = None  # the file watchers registered with the client
 
     # -- output
 
@@ -348,7 +368,42 @@ class Server:
         }
 
     def on_initialized(self, params: dict) -> None:
-        pass
+        self._watch()
+
+    def _watch(self) -> None:
+        """Asks the client to tell of the project's sources changed on disk
+        (workspace/didChangeWatchedFiles), if it can be asked: those in the
+        workspace, and with relative patterns those on the import path."""
+        watched = ((self.client_capabilities.get("workspace") or {})
+                   .get("didChangeWatchedFiles") or {})
+        if not watched.get("dynamicRegistration") or self.project is None:
+            return
+        watchers = file_watchers(self.project.env_import_path() + self.project.settings.import_path,
+                                 self.root, bool(watched.get("relativePatternSupport")))
+        if watchers == self.watching:
+            return
+        if self.watching is not None:
+            self.request("client/unregisterCapability", {"unregisterations": [
+                {"id": "pocls-watch", "method": "workspace/didChangeWatchedFiles"}]})
+        self.request("client/registerCapability", {"registrations": [
+            {"id": "pocls-watch", "method": "workspace/didChangeWatchedFiles",
+             "registerOptions": {"watchers": watchers}}]})
+        self.watching = watchers
+
+    def on_workspace_didChangeWatchedFiles(self, params: dict) -> None:
+        """A source changed on disk: one that is not open is indexed again
+        while idle, and the open modules are checked again, as they may
+        import it."""
+        changed = False
+        for change in params.get("changes") or []:
+            path = uri_to_path(change.get("uri", ""))
+            if path is None or not path.endswith(poc.SOURCE_SUFFIXES) or path in self.project.open_texts:
+                continue   # an open module's text is the editor's
+            self.project.indexes.pop(path, None)   # never of the new text (or none): memory
+            changed = True
+        if changed:
+            self.warm_needed = True
+            self.schedule(None)
 
     def on_shutdown(self, params) -> None:
         self.shutdown_requested = True
@@ -362,6 +417,7 @@ class Server:
             self.client_settings = settings.get("pocls", {}) or {}
             if self._apply_settings():
                 self.schedule(None)
+                self._watch()   # the import path, maybe another
 
     # -- documents
 

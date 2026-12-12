@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from pocls.rpc import Connection
+from pocls.server import file_watchers
 
 from .helpers import ROOT, temporary_directory
 
@@ -111,12 +112,28 @@ END Fill.
 
 
 @unittest.skipUnless(shutil.which(POC), "no poc")
+class Watchers(unittest.TestCase):
+    def test_file_watchers(self):
+        with temporary_directory() as tmp:
+            root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
+            for d in (root, os.path.join(root, "sub"), outside, root + "x"):
+                os.mkdir(d)
+            dirs = [os.path.join(root, "sub"), root, outside, os.path.join(tmp, "missing")]
+            mine = [{"globPattern": "**/*.{Mod,mod}"}]
+            self.assertEqual(file_watchers(dirs, root, False), mine)
+            self.assertEqual(file_watchers(dirs, root, True), mine + [
+                {"globPattern": {"baseUri": Path(outside).as_uri(), "pattern": "*.{Mod,mod}"}}])
+            self.assertEqual(len(file_watchers(dirs, None, True)), 4)
+            self.assertEqual(len(file_watchers([root + "x"], root, True)), 2)   # not under root
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.begin()
 
-    def begin(self, **options):
-        """A project of Lib and Main, and pocls started on it with options."""
+    def begin(self, workspace=None, **options):
+        """A project of Lib and Main, and pocls started on it with options
+        (workspace: more of the client's workspace capabilities)."""
         self.tmp = temporary_directory()
         self.dir = os.path.join(self.tmp.name, "project")
         os.mkdir(self.dir)
@@ -125,9 +142,9 @@ class EndToEnd(unittest.TestCase):
                 f.write(text)
         self.main_uri = Path(self.dir, "Main.Mod").as_uri()
         self.lib_uri = Path(self.dir, "Lib.Mod").as_uri()
-        self.start(**options)
+        self.start(workspace, **options)
 
-    def start(self, **options):
+    def start(self, workspace=None, **options):
         env = dict(os.environ, POC_IMPORT_PATH="")
         self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls"),
                                       "--log", os.path.join(self.tmp.name, "log")],
@@ -139,7 +156,8 @@ class EndToEnd(unittest.TestCase):
             "processId": os.getpid(), "rootUri": Path(self.dir).as_uri(),
             "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]},
                              "workspace": {"applyEdit": True, "workspaceEdit": {
-                                 "documentChanges": True, "changeAnnotationSupport": {}}}},
+                                 "documentChanges": True, "changeAnnotationSupport": {}},
+                                 **(workspace or {})}},
             "initializationOptions": {"cacheDir": os.path.join(self.tmp.name, "cache"),
                                       "debounceMs": 50, "poc": shutil.which(POC), **options}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
@@ -563,6 +581,74 @@ class EndToEnd(unittest.TestCase):
                                                 "position": {"line": 2, "character": 6}})
         self.assertEqual(len(self.log_lines("module(s) while idle")), 1)
         self.assertEqual(len(self.log_lines("indexed %s while idle" % lib)), 1)
+
+    def test_watched_files(self):
+        """A client that can be asked is asked to tell of the sources changed
+        on disk, those on the import path outside the workspace too; a
+        change checks the open modules again, and indexes the module again."""
+        self.stop()
+        self.tmp.cleanup()
+        self.begin({"didChangeWatchedFiles": {"dynamicRegistration": True,
+                                              "relativePatternSupport": True}})
+        self.open(self.main_uri, MAIN)
+        before = self.diagnostics(self.main_uri)
+        sent = [m for m in self.notifications if m.get("method").endswith("registerCapability")]
+        self.assertEqual([m["method"] for m in sent], ["client/registerCapability"])
+        [registration] = sent[0]["params"]["registrations"]
+        self.assertEqual(registration["method"], "workspace/didChangeWatchedFiles")
+        self.assertEqual(registration["registerOptions"]["watchers"], [{"globPattern": "**/*.{Mod,mod}"}])
+        lib = os.path.join(self.dir, "Lib.Mod")
+        if HAS_INDEX:
+            deadline = time.monotonic() + 60
+            while not self.log_lines("indexed %s while idle" % lib):
+                self.assertLess(time.monotonic(), deadline, "Lib.Mod not indexed")
+                time.sleep(0.1)
+        with open(lib, "w") as f:
+            f.write(LIB.replace("CONST max* = 10;", ""))
+        self.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": self.lib_uri, "type": 2}]})
+        after = self.diagnostics(self.main_uri)
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertIn("max", after[0]["message"] + after[1]["message"])
+        if HAS_INDEX:
+            deadline = time.monotonic() + 60
+            while len(self.log_lines("indexed %s while idle" % lib)) < 2:
+                self.assertLess(time.monotonic(), deadline, "Lib.Mod not indexed again")
+                time.sleep(0.1)
+        # an import path: one directory in the workspace, one outside it
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        for d in (os.path.join(self.dir, "inside"), elsewhere):
+            os.mkdir(d)
+        self.notify("workspace/didChangeConfiguration", {"settings": {"pocls": {
+            "importPath": ["inside", elsewhere]}}})
+        self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
+        sent = [m for m in self.notifications if m.get("method").endswith("registerCapability")]
+        self.assertEqual([m["method"] for m in sent], ["client/registerCapability",
+                                                     "client/unregisterCapability",
+                                                     "client/registerCapability"])
+        self.assertEqual(sent[2]["params"]["registrations"][0]["registerOptions"]["watchers"], [
+            {"globPattern": "**/*.{Mod,mod}"},
+            {"globPattern": {"baseUri": Path(elsewhere).as_uri(), "pattern": "*.{Mod,mod}"}}])
+        self.diagnostics(self.main_uri)   # checked again for the settings
+        # another setting: the same watchers, not asked again
+        self.notify("workspace/didChangeConfiguration", {"settings": {"pocls": {
+            "importPath": ["inside", elsewhere], "strict": True}}})
+        self.settle(self.main_uri)
+        self.assertEqual(len([m for m in self.notifications
+                              if m.get("method").endswith("registerCapability")]), 3)
+        # an open module's file, and a file that is not a source: nothing
+        checks = len(self.log_lines("checked ")) + len(self.log_lines("unchanged "))
+        with open(os.path.join(self.dir, "notes.txt"), "w") as f:
+            f.write("notes\n")
+        self.notify("workspace/didChangeWatchedFiles", {"changes": [
+            {"uri": self.main_uri, "type": 2}, {"uri": Path(self.dir, "notes.txt").as_uri(), "type": 1}]})
+        self.settle(self.main_uri)
+        self.assertEqual(len(self.log_lines("checked ")) + len(self.log_lines("unchanged ")), checks)
+
+    def test_no_watched_files(self):
+        """A client that cannot be asked is not."""
+        self.open(self.main_uri, MAIN)
+        self.diagnostics(self.main_uri)
+        self.assertEqual([m for m in self.notifications if m.get("method") == "client/registerCapability"], [])
 
     @unittest.skipIf(HAS_INDEX, "poc writes a name index")
     def test_no_background_index(self):

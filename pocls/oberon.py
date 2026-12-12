@@ -430,8 +430,10 @@ def find_member(tokens: list[Token], record: str, name: str) -> Token | None:
         if not (j < n and tokens[j].text == "="):
             continue
         depth = 0
+        brackets = 0
         want = list(parts)
-        for t in tokens[j + 1:]:
+        for i in range(j + 1, n):
+            t = tokens[i]
             if is_keyword(t, "RECORD"):
                 depth += 1
             elif is_keyword(t, "END"):
@@ -439,7 +441,12 @@ def find_member(tokens: list[Token], record: str, name: str) -> Token | None:
             elif depth <= 0 and (t.text == ";" or depth < 0 or t.text in (
                     "PROCEDURE", "BEGIN", "CONST", "TYPE", "VAR")):
                 break
-            elif is_name(t) and t.text == want[0]:
+            elif t.text in ("(", "["):
+                brackets += 1
+            elif t.text in (")", "]"):
+                brackets -= 1
+            elif (is_name(t) and t.text == want[0] and brackets == 0
+                  and depth == len(parts) - len(want) + 1 and _names_field(tokens, i)):
                 want.pop(0)
                 if not want:
                     return t
@@ -463,6 +470,17 @@ def find_member(tokens: list[Token], record: str, name: str) -> Token | None:
     if found:
         return min(found, key=lambda f: (f[0], f[1]))[2]
     return None
+
+
+def _names_field(tokens: list[Token], i: int) -> bool:
+    """Whether the name tokens[i], in a record outside brackets, is where a
+    field's name is: after RECORD, a ";", a "," or the base type's ")",
+    and before a mark, a "," or the ":" (not a type's name, nor an
+    array's length)."""
+    before = tokens[i - 1]
+    after = tokens[i + 1].text if i + 1 < len(tokens) else ""
+    return ((is_keyword(before, "RECORD") or before.text in (";", ",", ")"))
+            and after in ("*", "-", ",", ":"))
 
 
 def _type_end(tokens: list[Token], j: int) -> int:

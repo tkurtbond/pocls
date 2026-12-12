@@ -469,8 +469,16 @@ Open, in pocls's use of the index:
   `SYSTEM.PUT` were corrected, and a test keeps the table's names the
   predeclared procedures'. Open: their parameter types are said in
   words, and a later poc's changes would not be noticed;
-- definition of a member of a module that is not open finds it by text
-  (`oberon.find_member`), a guess;
+- definition of a name or member that another module declares goes by
+  that module's index, made for the request when it is not of the
+  module's text (built 2026-12-12, as references do; before, a module
+  not indexed was searched by text). By text (`oberon.find_member`)
+  still when poc has no `-index`, for a library's interface, and when
+  the check fails; that guess now takes a name only where a field's
+  name is, at the depth of the record path, so a field named as a
+  type used before it, or one of a nested record, is no longer found
+  in the wrong place (built 2026-12-12). Open: the guess is still a
+  guess;
 - the outline (document symbols) is the scanner's, with the ends of
   procedures and records from the index and (built 2026-12-12) each
   record's fields under the type, variable or field declared with it

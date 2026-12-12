@@ -84,8 +84,8 @@ an open module and uses it while the text is the one checked:
 - **Go to definition** and **hover** are exact: a parameter, a local
   name and a global of the same name are told apart. Definition goes
   from a field or a type-bound procedure (`x.f`, `x.P()`) to its
-  declaration, in another module's source too (found by text when that
-  module is not open) or its interface. Hover shows parameters, fields
+  declaration, in another module's source too (by that module's index,
+  poc checking it first if need be) or its interface. Hover shows parameters, fields
   and local names too, saying which procedure or record they belong to.
 - **Find references**: within the module for its local names; for a
   module's global names, a record's fields and its type-bound

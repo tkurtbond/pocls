@@ -66,6 +66,34 @@ class Scanner(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(oberon.header(text), oberon.parse_header(oberon.tokenize(text)))
 
+    def test_find_member(self):
+        text = ("MODULE M;\n"
+                "CONST n = 2;\n"
+                "TYPE Item* = INTEGER; Base = RECORD END;\n"
+                "  List* = RECORD (Base) first*: Item; Item*, n-: INTEGER;\n"
+                "    a: ARRAY n OF CHAR; h: PROCEDURE (x, y: INTEGER);\n"
+                "    sub: RECORD g, y: CHAR END END;\n"
+                "  P = POINTER TO RECORD x: INTEGER END;\n"
+                "PROCEDURE (VAR l: List) Put*; END Put;\n"
+                "END M.\n")
+        tokens = oberon.tokenize(text)
+
+        def at(record, name):
+            t = oberon.find_member(tokens, record, name)
+            return None if t is None else (t.line, t.column)
+
+        line3, line4, line5 = text.splitlines()[3:6]
+        self.assertEqual(at("List", "first"), (3, line3.index("first")))
+        self.assertEqual(at("List", "Item"), (3, line3.index("Item*")))   # not the type
+        self.assertEqual(at("List", "n"), (3, line3.index("n-")))
+        self.assertEqual(at("List", "y"), None)          # a parameter, not a field
+        self.assertEqual(at("List", "a"), (4, line4.index("a:")))
+        self.assertEqual(at("List.sub", "y"), (5, line5.index("y:")))
+        self.assertEqual(at("List.sub", "g"), (5, line5.index("g,")))
+        self.assertEqual(at("P.base", "x"), (6, text.splitlines()[6].index("x:")))
+        self.assertEqual(at("List", "Put"), (7, text.splitlines()[7].index("Put")))
+        self.assertEqual(at("List", "Base"), None)
+
     def test_marks(self):
         module = oberon.outline(oberon.tokenize(
             "MODULE M; CONST c* = 1; VAR r-: INTEGER; v: CHAR;\n"

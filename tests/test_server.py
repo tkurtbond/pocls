@@ -572,6 +572,36 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(self.log_lines("indexing %s for a request" % main)), 1)
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_definition_member_indexed(self):
+        """The definition of a member of a module that is not open, by that
+        module's index, made for the request if need be: the field Item,
+        not the type Item that the field before it has."""
+        self.stop()
+        self.tmp.cleanup()
+        self.begin(indexInBackground=False)
+        far = ("MODULE Far;\n"
+               "TYPE Item* = INTEGER;\n"
+               "  List* = RECORD first*: Item; Item*: INTEGER END;\n"
+               "END Far.\n")
+        with open(os.path.join(self.dir, "Far.Mod"), "w") as f:
+            f.write(far)
+        text = ("MODULE Main;\n"
+                "IMPORT Far;\n"
+                "VAR l: Far.List;\n"
+                "BEGIN l.Item := 1\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+        where = self.request("textDocument/definition", {
+            "textDocument": {"uri": self.main_uri},
+            "position": {"line": 3, "character": text.splitlines()[3].index("Item")}})
+        line = far.splitlines()[2]
+        self.assertEqual(where["uri"], Path(self.dir, "Far.Mod").as_uri())
+        self.assertEqual(where["range"]["start"], {"line": 2, "character": line.index("Item*")})
+        far_path = os.path.join(self.dir, "Far.Mod")
+        self.assertEqual(len(self.log_lines("indexing %s for a request" % far_path)), 1)
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_background_index_open(self):
         """An open module is not indexed while idle, even one with no index
         (poc failed on it): the editor's checks are its."""

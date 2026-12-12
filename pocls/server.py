@@ -863,15 +863,16 @@ class Server:
 
     def _external_location(self, module: str, name: str, doc: Document):
         """Where module declares name (record.name for a member of a
-        record): in its source, by its index when it has a fresh one, else
-        by the scanner; or in its interface."""
+        record): in its source, by its index (poc checks it first when
+        the index there is not of its text), else by the scanner; or in
+        its interface."""
         if module == "SYSTEM":
             return None
         source = self._module_source(module, doc)
         if source is None:
             return self._interface_location(module, doc, name)
         text = self.project.text_of(source)
-        index = self.project.index_of(source, text) if text is not None else None
+        index = self._project_index(source) if text is not None else None
         decl = index.declaration(("ext", module, name)) if index is not None else None
         if decl is not None and decl.span is not None:
             return self._span_location(source, decl.span)

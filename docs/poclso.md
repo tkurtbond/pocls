@@ -41,9 +41,12 @@ would have to be written.
   follows pocls once pocls's features settle, never as a second server
   developed alongside it. Build the libraries first, since each is
   useful on its own. Run the existing `tests/test_server.py` against
-  poclso unchanged: it talks LSP over a pipe and doesn't care what
-  language the server is written in. That suite is what makes the port
-  safe.
+  poclso. It talks LSP over a pipe, so the language a server is written
+  in doesn't matter to it, but it needs some changes first. It starts
+  `bin/pocls` by name, so it needs a way to be given another server. It
+  reads pocls's log lines and cache layout, which poclso must
+  reproduce. Three of its classes import pocls's Python. With those
+  changes, that suite is what makes the port safe.
 
 ## What pocls is now
 
@@ -395,10 +398,11 @@ A suggested order, each step usable when it is done:
    oracle).
 3. **A skeleton poclso**: framing, dispatch, `initialize`/`shutdown`/
    `exit`, `didOpen`/`didChange`/`didClose`, and diagnostics from
-   `poc -check` on the open module only. Point `test_server.py` at it
-   through an environment variable (a `POCLS_TEST_SERVER` holding the
-   command, beside `POCLS_TEST_POC`) and watch the diagnostics tests
-   pass.
+   `poc -check` on the open module only. Teach `test_server.py` to
+   start another server through an environment variable (a
+   `POCLS_TEST_SERVER` holding the command, beside `POCLS_TEST_POC`;
+   it now starts `bin/pocls` by name), point it at poclso, and watch
+   the diagnostics tests pass.
 4. **The interface cache** (`poc.py`'s `Project`): writing interfaces
    bottom up, stamps, library ownership, scratch directories.
 5. **The scanner**, then outline, hover, definition, signature help and

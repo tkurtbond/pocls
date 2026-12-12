@@ -418,6 +418,16 @@ class EndToEnd(unittest.TestCase):
         symbols = self.request("textDocument/documentSymbol", {"textDocument": far})
         q = next(c for c in symbols[0]["children"] if c["name"] == "Q")
         self.assertEqual(q["range"]["end"], {"line": 5, "character": 5})
+        # and the module's after the name after its END, and a record
+        # type's after the record's END, from a poc that gives their
+        # ranges (Peaseblossom's PLAN item 25, step 4)
+        said = subprocess.run([POC, "-check", "-index", "Lib.Mod"], cwd=self.dir,
+                              capture_output=True, text=True, timeout=60)
+        if "range 1 1 " in said.stdout:
+            symbols = self.request("textDocument/documentSymbol", {"textDocument": doc})
+            self.assertEqual(symbols[0]["range"]["end"], {"line": 7, "character": 7})
+            t = next(c for c in symbols[0]["children"] if c["name"] == "T*")
+            self.assertEqual(t["range"]["end"], {"line": 2, "character": len("TYPE T* = RECORD a*: INTEGER END")})
 
     def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""

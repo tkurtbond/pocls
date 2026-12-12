@@ -408,10 +408,19 @@ The order of the work is now:
    any other, and refuses a rename in a module with errors either way.
    Its test of a text that does not parse accepts both pocs.
 4. **A module's and a record's `END`** (item 4), for the outline's
-   ranges. Small: part of the feature that goes to Peaseblossom's main.
-   With it, **2b, which procedure overrides which** (`decl ...
-   overrides ...`), so pocls can rename a type-bound procedure. Main gets
-   steps 1 to 4 and 2b together.
+   ranges (built on the branch 2026-12-11 as ed049840; gate and VAX/VMS measurement
+   in Peaseblossom's PLAN item 25). Index format 1 gains `range` lines,
+   after the procedures': the module's at its `MODULE`, and one at each
+   type, variable or field declared with a record written there
+   (`RECORD`, `POINTER TO RECORD`, `ARRAY n OF RECORD`), to the record's
+   `END`. A record whose `END` a parse error left out has none. pocls's
+   outline uses them (`Index.module_end`, `Decl.end`, `server._ends`):
+   the module's range ends with the name after its `END`, a record
+   type's or variable's with the record's `END`; a poc without them
+   leaves the scanner's ranges. Small: part of the feature that goes to
+   Peaseblossom's main. With it, **2b, which procedure overrides which**
+   (`decl ... overrides ...`), so pocls can rename a type-bound
+   procedure, still to do. Main gets steps 1 to 4 and 2b together.
 5. **Collected diagnostics** (item 1), only if phase C happens. pocls
    reads poc's messages well enough as text.
 

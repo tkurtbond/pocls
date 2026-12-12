@@ -852,25 +852,39 @@ class Server:
                  for span, _ in index.occurrences(index.target(decl))]
         return {"changes": {doc.uri: edits}}
 
-    def _procedure_ends(self, doc: Document) -> dict[tuple[int, int], tuple[int, int]]:
+    def _ends(self, doc: Document) -> dict[tuple[int, int] | None, tuple[int, int]]:
         """From doc's name index, when it has a fresh one: where each
-        procedure whose name starts at a place ends, after its END and the
-        name that follows it."""
+        declaration whose name starts at a place ends, a procedure after
+        its END and the name that follows it, a type or variable declared
+        with a record of its own after the record's END; the module's,
+        after its END and name, under None."""
         if self.project is None or not self.project.has_index:
             return {}
         index = self.project.index_of(doc.path, doc.text)
         if index is None:
             return {}
         tokens = index.tokens()
-        ends = {}
-        for d in index.decls.values():
-            if d.kind not in ("proc", "method") or d.span is None or d.end is None:
-                continue
-            k = index.token_at(name_index.Span(d.end[0], d.end[1], d.end[1]))
+        ends: dict[tuple[int, int] | None, tuple[int, int]] = {}
+
+        def after(end: tuple[int, int], named: bool) -> tuple[int, int] | None:
+            k = index.token_at(name_index.Span(end[0], end[1], end[1]))
             if k is None or not oberon.is_keyword(tokens[k], "END"):
+                return None
+            last = tokens[k]
+            if named and k + 1 < len(tokens) and oberon.is_name(tokens[k + 1]):
+                last = tokens[k + 1]
+            return (last.end_line, last.end_column)
+
+        for d in index.decls.values():
+            if d.kind not in ("proc", "method", "type", "var") or d.span is None or d.end is None:
                 continue
-            last = tokens[k + 1] if k + 1 < len(tokens) and oberon.is_name(tokens[k + 1]) else tokens[k]
-            ends[(d.span.line, d.span.start)] = (last.end_line, last.end_column)
+            end = after(d.end, d.kind in ("proc", "method"))
+            if end is not None:
+                ends[(d.span.line, d.span.start)] = end
+        if index.module_end is not None:
+            end = after(index.module_end, True)
+            if end is not None:
+                ends[None] = end
         return ends
 
     def on_textDocument_documentSymbol(self, params: dict):
@@ -881,11 +895,12 @@ class Server:
         if module is None:
             return []
         lines = doc.lines()
-        ends = self._procedure_ends(doc)
+        ends = self._ends(doc)
 
         def convert(s: oberon.Symbol) -> dict:
-            if s.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND) and s.name_start in ends:
-                s.end = ends[s.name_start]
+            key = None if s is module else s.name_start
+            if key in ends:
+                s.end = ends[key]
             out = {"name": s.name + ("*" if s.exported else ""),
                    "kind": s.kind,
                    "range": self.client_range(lines, s.start, max(s.end, s.name_end)),

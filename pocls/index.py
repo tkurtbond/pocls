@@ -46,7 +46,9 @@ class Decl:
     module: str | None = None  # an import's module
     record: str | None = None  # a field's or method's record, by its path: T, P.base, T.f
     span: Span | None = None
-    end: tuple[int, int] | None = None  # a procedure's END, pocls's position
+    end: tuple[int, int] | None = None  # pocls's position of the END of a
+                                        # procedure, or of the record a type,
+                                        # variable or field is declared with
 
 
 @dataclass
@@ -95,6 +97,7 @@ class Index:
     uses: list[Use] = field(default_factory=list)
     path: str = ""
     errors: bool = False       # poc found errors in the module
+    module_end: tuple[int, int] | None = None  # the module's END, pocls's position
     _token_list: list[oberon.Token] | None = field(default=None, repr=False, compare=False)
     _starts: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
 
@@ -257,13 +260,22 @@ def _place(index: Index, ranges: dict[tuple[int, int], tuple[int, int]]) -> None
         t = tokens[j]
         return Span(t.line, t.column, t.end_column)
 
+    def place(end: tuple[int, int] | None) -> tuple[int, int] | None:
+        if end is None or not 0 < end[0] <= len(lines):
+            return None
+        return (end[0] - 1, positions.poc_to_char(lines[end[0] - 1], end[1]))
+
     for d in index.decls.values():
         j = first_token(d.at, d.name)
         if j is not None:
             d.span = span(j)
-        end = ranges.get(d.at)
-        if end is not None and 0 < end[0] <= len(lines):
-            d.end = (end[0] - 1, positions.poc_to_char(lines[end[0] - 1], end[1]))
+        d.end = place(ranges.get(d.at))
+    # the module's range is at its MODULE, which no declaration is
+    if tokens and oberon.is_keyword(tokens[0], "MODULE"):
+        for at, end in ranges.items():
+            if (at not in index.decls and 0 < at[0] <= len(lines) and at[0] - 1 == tokens[0].line
+                    and positions.poc_to_char(lines[at[0] - 1], at[1]) == tokens[0].column):
+                index.module_end = place(end)
     for u in index.uses:
         qualifier, _, name = u.text.rpartition(".")
         if not qualifier:

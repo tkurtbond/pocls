@@ -896,13 +896,24 @@ is still to port is never guessed. This is the main defence against
 
 ##### D4.1e. Transcripts
 
-Open. `tools/transcript.py` runs a scripted session (the
-`test_server.py` projects, plus Peaseblossom's source) against a server
-and writes every message both ways as normalized JSON lines: ids
-renumbered, paths made relative, timings dropped. Diffing pocls's and
-poclso's transcripts shows differences the tests don't assert. The
-analysis expects these: order, number formatting, `split` rules,
-`normpath`.
+Done (2026-12-12). `tools/transcript.py` runs a scripted session
+against a server (`--server CMD`, as D4.1a) and writes every message
+both ways as normalized JSON lines: keys sorted, the server's request
+ids renumbered, the root and cache written as `$ROOT` and `$CACHE`,
+the cache's hashed names and the process id replaced. The log lines of
+D4.1c are written too, without their times. The session is on
+`test_server.py`'s modules, or on modules of a project given (e.g.
+Peaseblossom's source, with `--every N` to ask at every Nth name only):
+for each, open, outline, then at each name hover, definition,
+references, highlights and prepareRename, signature help after each
+`name(`, completion after each `name.`, one rename, a break and a mend
+of the last `END`, close, workspace symbols. Background indexing is
+off, and each notification waits for its check's log line and is
+followed by a request in the same group, so a transcript doesn't depend
+on how fast the server is: runs of pocls, one after another and four at
+once, gave the same bytes. Diffing pocls's and poclso's transcripts
+shows differences the tests don't assert. The analysis expects these:
+order, number formatting, `split` rules, `normpath`.
 
 ##### D4.1f. `measure.py` for any server
 

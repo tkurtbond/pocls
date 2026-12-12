@@ -37,6 +37,11 @@ ID there; cite it in commit messages.
   `POCLS_TEST_SERVER` names another server to run, as a command (split
   as a shell splits it), e.g. poclso (D4); `make check-server
   SERVER=...` runs only `test_server` with it.
+- `tools/transcript.py`: not a test; runs a scripted session against a
+  server (`--server`, default pocls) on `test_server.py`'s modules, or
+  on modules of a project given, and writes every message and the log
+  lines above as normalized JSON lines, the same at every run: diff two
+  servers' transcripts (D4.1e). `--every N` asks at every Nth name only.
 - `tools/measure.py`: not a test; drives pocls on a project as an
   editor would and times each step (`docs/performance-results.md`).
 

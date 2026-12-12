@@ -47,13 +47,11 @@ installed `poc`; it changes nothing in poc.
   modules (those in the root, in the open modules' directories and on
   the import path): each module, its constants, types, variables and
   procedures, and its type-bound procedures under their receiver's type
-  (`Fill.Box`); with a poc that has `-index`, also the fields and the
-  constants, types and procedures declared inside procedures, under
-  what contains them (`Inner.Outer`), once pocls has indexed the
-  module's current text. A query matches a name with its letters in
-  order, in any case. The top-level ones come from pocls's scanner, so
-  a query never waits on poc and a module that does not parse has them
-  too. In Emacs, `M-x xref-find-apropos` (`C-M-.`).
+  (`Fill.Box`); also the records' fields and the constants, types and
+  procedures declared inside procedures, under what contains them
+  (`Inner.Outer`). A query matches a name with its letters in order, in
+  any case. They come from pocls's scanner, so a query never waits on
+  poc and a module that does not parse has them too; below, by poc. In Emacs, `M-x xref-find-apropos` (`C-M-.`).
 - **Completion**: after `M.`, the names the imported module `M` exports,
   from its interface (`SYSTEM.`'s too); after `x.`, where `x` is a
   variable or a parameter of a record type or a pointer to one, its
@@ -114,6 +112,10 @@ an open module and uses it while the text is the one checked:
   type, variable or field declared with it (a pointer's or an array's
   record too), from poc once it has checked the module's text, and
   from pocls's scanner after an edit until then.
+- **Workspace symbols**: the fields and inner declarations come from
+  poc's index of a module's current text when there is one, and from
+  pocls's scanner otherwise (an edit not checked yet, a module not
+  reached yet by the indexing while idle).
 - **Document highlights**: each place in the module naming the same
   thing.
 - **Rename**, of a name not exported, a field's included, within its

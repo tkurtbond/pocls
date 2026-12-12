@@ -981,10 +981,9 @@ class EndToEnd(unittest.TestCase):
         # an open module's text, not the file's
         self.open(fill_uri, FILL.replace("BEGIN NEW", "PROCEDURE Extra*; END Extra;\nBEGIN NEW"))
         self.assertEqual(query("extra"), [("Extra", "Fill", fill_uri, 5, 10)])
-        if not HAS_INDEX:
-            return
-        # with the index: fields, and what procedures declare but their
-        # variables and parameters
+        # fields, and what procedures declare but their variables and
+        # parameters: from the index of the text, and by the scanner
+        # when there is none (a poc without -index; an edit not checked)
         inner = ("MODULE Inner;\n"
                  "TYPE R* = RECORD f*: INTEGER; sub: RECORD g: CHAR END END;\n"
                  "VAR v: RECORD h: INTEGER END;\n"
@@ -997,22 +996,28 @@ class EndToEnd(unittest.TestCase):
                  "END Inner.\n")
         inner_uri = Path(self.dir, "Inner.Mod").as_uri()
         self.open(inner_uri, inner)
+        expected = sorted([
+            ("Inner", None, 2, 0, 7), ("R", "Inner", 23, 1, 5), ("v", "Inner", 13, 2, 4),
+            ("Outer", "Inner", 12, 3, 10), ("f", "Inner.R", 8, 1, 17), ("sub", "Inner.R", 8, 1, 30),
+            ("g", "Inner.R.sub", 8, 1, 42), ("h", "Inner.v", 8, 2, 14), ("k", "Inner.Outer", 14, 4, 8),
+            ("L", "Inner.Outer", 23, 5, 7), ("m", "Inner.Outer.L", 8, 5, 18), ("A", "Inner.Outer", 5, 5, 34),
+            ("Nested", "Inner.Outer", 12, 7, 12)])
+
+        def found():
+            return sorted((s["name"], s.get("containerName"), s["kind"],
+                           s["location"]["range"]["start"]["line"], s["location"]["range"]["start"]["character"])
+                          for s in self.request("workspace/symbol", {"query": ""})
+                          if s["location"]["uri"] == inner_uri)
+
+        self.assertEqual(found(), expected)
         self.settle(inner_uri)
-        found = [(s["name"], s.get("containerName"), s["kind"], s["location"]["range"]["start"]["line"])
-                 for s in self.request("workspace/symbol", {"query": ""})
-                 if s["location"]["uri"] == inner_uri]
-        self.assertEqual(sorted(found), sorted([
-            ("Inner", None, 2, 0), ("R", "Inner", 23, 1), ("v", "Inner", 13, 2), ("Outer", "Inner", 12, 3),
-            ("f", "Inner.R", 8, 1), ("sub", "Inner.R", 8, 1), ("g", "Inner.R.sub", 8, 1),
-            ("h", "Inner.v", 8, 2), ("k", "Inner.Outer", 14, 4), ("L", "Inner.Outer", 23, 5),
-            ("m", "Inner.Outer.L", 8, 5), ("A", "Inner.Outer", 5, 5), ("Nested", "Inner.Outer", 12, 7)]))
-        # an edit, not checked yet: the outline's alone; checked: the index's again
+        self.assertEqual(found(), expected)
+        # an edit, not checked yet: the scanner's; checked: the index's again
         self.notify("textDocument/didChange", {"textDocument": {"uri": inner_uri, "version": 2},
                                                "contentChanges": [{"text": inner + "\n"}]})
-        self.assertEqual(self.request("workspace/symbol", {"query": "nested"}), [])
+        self.assertEqual(found(), expected)
         self.settle(inner_uri)
-        self.assertEqual([s["name"] for s in self.request("workspace/symbol", {"query": "nested"})],
-                         ["Nested"])
+        self.assertEqual(found(), expected)
 
     def test_completion(self):
         """After "L." the names Lib exports, from its interface; else the

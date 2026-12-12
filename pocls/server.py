@@ -157,6 +157,19 @@ def _inner_declarations(index: name_index.Index, module: str):
         yield d, kind, ".".join([module] + [name for start, end, name in around if start < at < end])
 
 
+def _inner_symbols(symbol: oberon.Symbol, container: str):
+    """(symbol, container name) for each field under symbol in the
+    scanner's outline, and each procedure, constant and type declared in
+    a procedure there: what _inner_declarations gives from an index, for
+    a text that has none. The container is the module, then each
+    procedure and record holder the symbol is in, as there."""
+    for c in symbol.children:
+        if c.kind == oberon.FIELD_KIND or (c.kind != oberon.VARIABLE_KIND and symbol.kind in _PROCEDURE_KINDS):
+            yield c, container
+        yield from _inner_symbols(c, container + "." + c.name)
+
+
+_PROCEDURE_KINDS = (oberon.FUNCTION_KIND, oberon.METHOD_KIND)
 _FIELD_KIND = oberon.FIELD_KIND
 
 
@@ -1529,8 +1542,10 @@ class Server:
         """The declarations of the project's modules at their top level, by
         the scanner, so a query never waits on poc and a module that does
         not parse has them too: each module, its constants, types,
-        variables and procedures, and its type-bound procedures, those
-        whose name matches the query (its letters in order, any case)."""
+        variables and procedures, and its type-bound procedures, with
+        records' fields and what procedures declare (_outline_symbols),
+        those whose name matches the query (its letters in order, any
+        case)."""
         if self.project is None:
             return []
         query = params.get("query", "").lower()
@@ -1546,10 +1561,11 @@ class Server:
 
     def _outline_symbols(self, path: str) -> list[dict]:
         """SymbolInformation for the module at path and what it declares
-        at its top level, by the scanner; with its index, when poc has
-        checked this text, its fields too, and the procedures, constants
-        and types declared in procedures (not their variables and
-        parameters, one i or x to a procedure). Kept while its text, and
+        at its top level, by the scanner; its fields too, and the
+        procedures, constants and types declared in procedures (not their
+        variables and parameters, one i or x to a procedure), from its
+        index when poc has checked this text, else by the scanner (an
+        edit not checked yet, a poc without -index). Kept while its text, and
         whether it has an index, are the same; a module that is not open
         is read again only when its file's stamp has changed."""
         kept = self.outlines.get(path)
@@ -1569,7 +1585,8 @@ class Server:
             self.outlines[path] = kept[:3] + (stamp,)
             return kept[2]
         symbols: list[dict] = []
-        module = oberon.outline(oberon.tokenize(text))
+        tokens = oberon.tokenize(text)
+        module = oberon.outline(tokens)
         if module is not None:
             lines = positions.split_lines(text)
             uri = self.uri_of(path)
@@ -1593,6 +1610,11 @@ class Server:
                 symbols += [info(d.name, kind, (d.span.line, d.span.start), (d.span.line, d.span.end),
                                  container)
                             for d, kind, container in _inner_declarations(index, module.name)]
+            else:
+                oberon.add_fields(module, tokens)
+                for s in module.children:
+                    symbols += [info(c.name, c.kind, c.name_start, c.name_end, container)
+                                for c, container in _inner_symbols(s, module.name + "." + s.name)]
         self.outlines[path] = (text, index, symbols, stamp)
         return symbols
 

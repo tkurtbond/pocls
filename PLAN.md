@@ -437,7 +437,11 @@ Open, in pocls's use of the index:
   (`Inner.Outer.L`), come from the module's index when there is one of
   its current text (built 2026-12-11; with a poc that has `-index`):
   an open module's after its check, another's after background
-  indexing. Local variables and parameters are left out on purpose.
+  indexing. Without one (an edit not checked yet, a module not indexed
+  yet, a poc without `-index`) they come from the scanner's outline
+  (built 2026-12-12; `server._inner_symbols`, with `oberon.add_fields`),
+  the same list for text that parses; before, there were none. Local
+  variables and parameters are left out on purpose.
   The directories' listings are kept (below, completion), and a module
   that is not open is read again only when its file's modification
   time, size or inode changes (built 2026-12-12; `poc.file_stamp`: a
@@ -504,8 +508,7 @@ Open, in pocls's use of the index:
   the index's for text that parses; for a record not finished, the
   fields written so far; a record then ends at the `END` the scanner
   finds). Open: without the index a procedure's range is the
-  scanner's guess, and workspace symbols still list fields only from
-  an index;
+  scanner's guess;
 - an index is kept only while the text is the one checked; after an
   edit, a request waiting on a check runs the check at once.
 

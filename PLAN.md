@@ -343,20 +343,17 @@ that is not open is checked for its index when first needed
 name from its declaration's text; the outline's procedures end where the
 index says.
 
+Merged into Peaseblossom's main on 2026-12-11 (37902763), steps 1 to 4
+and 2b. Each step passed the host gate on atla, cymoril, artos and
+alerik, and was measured on the VAX/VMS guest (below, "Keeping VAX/VMS
+as it is", and Peaseblossom's PLAN item 25): no slower, and the higher
+peaks are when the heap grows, not what poc keeps. 2b is not in the VMS
+image.
+
 Open:
-- the merge into Peaseblossom's main. Step 1: the host gate passed on
-  atla, cymoril, artos and alerik (2026-12-11), and the VAX/VMS guest
-  measurement is done (2026-12-11; below, "Keeping VAX/VMS as it is"):
-  no slower, and the extra memory is when the heap grows, not what poc
-  keeps. Step 2: the host gate passed on atla, cymoril, artos and alerik
-  (2026-12-11), and the guest measurement is done (2026-12-11; below):
-  the same, and once again the extra memory comes from when the heap
-  grows. Steps 3 and 4: the host gate passed on all four, and the guest
-  measurements are done (2026-12-11; Peaseblossom's PLAN item 25):
-  step 4 makes `POC.EXE` one block larger and is no slower; its peaks
-  differ only by when the heap grows (with the census on, 20,808 and
-  20,809 pages). 2b is not in the VMS image. What is left is the merge
-  itself: the gate on main's merge, and the user's approval.
+- a Peaseblossom release with `-index`, so that an installed poc has
+  it; until then pocls uses it only with a poc built from main, and
+  works without it as before.
 
 Open, in pocls's use of the index:
 - references across the project check each of its modules that can
@@ -368,7 +365,7 @@ Open, in pocls's use of the index:
 - rename is refused for an exported name, an import, and a parameter of
   a forward-declared procedure (the forward declaration's parameters are
   not in the index); an exported name is renamed across the project
-  instead (next). A type-bound procedure is renamed with those it overrides and those
+  instead (below). A type-bound procedure is renamed with those it overrides and those
   that override it (`Index.override_family`), from a format 2 index
   only, and refused when one of them is exported or overrides one an
   import declares;

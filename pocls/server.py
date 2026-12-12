@@ -50,6 +50,11 @@ SEVERITY = {"error": 1, "warning": 2, "note": 3}
 # How long past the pause checks wait for the client to stop sending (s).
 MAX_DELAY = 2.0
 
+# The command that renames a name in every module of the project that
+# names it (workspace/executeCommand): ordinary rename stays in one module.
+RENAME_ACROSS = "pocls.renameAcrossProject"
+_RENAME_ANNOTATION = "pocls.renameAcrossProject"
+
 
 def uri_to_path(uri: str) -> str | None:
     parsed = urlparse(uri)
@@ -92,6 +97,8 @@ class Server:
         self.deadline: float | None = None
         self.published: set[str] = set()
         self.warned: set[str] = set()
+        self.client_capabilities: dict = {}
+        self.requests_sent = 0
 
     # -- output
 
@@ -106,6 +113,11 @@ class Server:
 
     def notify(self, method: str, params) -> None:
         self.send({"method": method, "params": params})
+
+    def request(self, method: str, params) -> None:
+        """Sends a request to the client; its answer is only logged."""
+        self.requests_sent += 1
+        self.send({"id": "pocls-%d" % self.requests_sent, "method": method, "params": params})
 
     def show(self, message: str, kind: int = 1) -> None:
         """Tells the user once (kind 1 error, 2 warning, 3 info)."""
@@ -141,7 +153,10 @@ class Server:
     def dispatch(self, message: dict) -> None:
         method = message.get("method")
         is_request = "id" in message
-        if method is None:  # a response to us; we send no requests
+        if method is None:  # an answer to a request of ours
+            result = message.get("result")
+            if "error" in message or (isinstance(result, dict) and result.get("applied") is False):
+                self.log("request %s: %s" % (message.get("id"), message.get("error") or result))
             return
         handler = getattr(self, "on_" + method.replace("/", "_").replace("$", "S"), None)
         params = message.get("params") or {}
@@ -232,7 +247,8 @@ class Server:
     # -- lifecycle
 
     def on_initialize(self, params: dict) -> dict:
-        offered = ((params.get("capabilities") or {}).get("general") or {}).get("positionEncodings") or []
+        self.client_capabilities = params.get("capabilities") or {}
+        offered = (self.client_capabilities.get("general") or {}).get("positionEncodings") or []
         self.encoding = "utf-8" if "utf-8" in offered else "utf-16"
         root_uri = params.get("rootUri")
         folders = params.get("workspaceFolders") or []
@@ -257,6 +273,7 @@ class Server:
                 "referencesProvider": True,
                 "documentHighlightProvider": True,
                 "renameProvider": {"prepareProvider": True},
+                "executeCommandProvider": {"commands": [RENAME_ACROSS]},
             },
             "serverInfo": {"name": "pocls", "version": __version__},
         }
@@ -713,6 +730,14 @@ class Server:
         entry = index.entry_at(line, char)
         return (index, entry) if entry is not None else None
 
+    def _project_index(self, path: str) -> name_index.Index | None:
+        """The name index of a module of the project, of its editor text if
+        it is open, checking it if need be."""
+        doc = self.documents.get(self.uri_of(path))
+        if doc is not None and doc.path == path:
+            return self._index(doc)
+        return self.project.index_for(path)
+
     def _declaration_location(self, target, doc: Document):
         if target[0] == "local":
             index = self.project.indexes.get(target[1])
@@ -760,9 +785,7 @@ class Server:
             key = doc.path if module == index.module else self.project.module_key(module, doc.path)
             indexes = []
             for path in self.project.users_of(key):
-                other_doc = self.documents.get(self.uri_of(path))
-                other = (self._index(other_doc) if other_doc is not None and other_doc.path == path
-                         else self.project.index_for(path))
+                other = self._project_index(path)
                 if other is not None:
                     indexes.append((path, other))
         for path, other in indexes:
@@ -826,16 +849,28 @@ class Server:
             raise RequestFailed("pocls cannot rename an import, %s" % decl.name)
         for d in family:
             if d.mark != ".":
-                raise RequestFailed("%s is exported: other modules may use it" % decl.name)
+                raise RequestFailed("%s is exported: other modules may use it; rename it "
+                                    "across the project instead" % decl.name)
             if d.span is None:
                 raise RequestFailed("poc's index does not say where %s is" % d.name)
+        self._check_param(index, decl)
+        return index, decl, entry, family
+
+    @staticmethod
+    def _check_param(index: name_index.Index, decl: name_index.Decl) -> None:
         if decl.kind == "param":
             owner = index.decls.get(decl.scope) if decl.scope else None
             if owner is not None and any(index.is_forward(u) for u in index.uses
                                          if u.local == owner.at):
                 raise RequestFailed("%s has a forward declaration, whose parameters "
                                     "poc's index does not give" % owner.name)
-        return index, decl, entry, family
+
+    @staticmethod
+    def _check_new_name(new: str) -> None:
+        if not _IDENTIFIER.match(new):
+            raise RequestFailed("%r is not an identifier" % new)
+        if new in oberon.KEYWORDS or new in PREDECLARED:
+            raise RequestFailed("%s is a keyword or a predeclared name" % new)
 
     def on_textDocument_prepareRename(self, params: dict):
         doc = self.documents.get(params["textDocument"]["uri"])
@@ -848,10 +883,7 @@ class Server:
         doc = self.documents.get(params["textDocument"]["uri"])
         index, decl, _, family = self._renamable(doc, params)
         new = params.get("newName") or ""
-        if not _IDENTIFIER.match(new):
-            raise RequestFailed("%r is not an identifier" % new)
-        if new in oberon.KEYWORDS or new in PREDECLARED:
-            raise RequestFailed("%s is a keyword or a predeclared name" % new)
+        self._check_new_name(new)
         if new == decl.name:
             return None
         if any(t.kind == "ident" and t.text == new for t in oberon.tokenize(doc.text)):
@@ -862,6 +894,205 @@ class Server:
         edits = [{"range": self.client_range(lines, (line, start), (line, end)), "newText": new}
                  for line, start, end in sorted(spans)]
         return {"changes": {doc.uri: edits}}
+
+    # -- rename across the project (a command of its own)
+
+    def on_workspace_executeCommand(self, params: dict):
+        command = params.get("command")
+        arguments = params.get("arguments") or []
+        if command == RENAME_ACROSS:
+            if len(arguments) != 1 or not isinstance(arguments[0], dict):
+                raise RequestFailed("%s takes one argument: the document, the position "
+                                    "and the new name" % command)
+            return self._rename_across_project(arguments[0])
+        raise RequestFailed("no command %s" % command)
+
+    def _rename_across_project(self, args: dict):
+        """Renames a name in every module of the project that names it:
+        with "preview" true, answers what would change, {name, newName,
+        modules: [{uri, path, count}], places, edit}, and changes nothing;
+        otherwise sends the edit by workspace/applyEdit and answers the
+        same, without the edit. "expect", the number of places a preview
+        gave, refuses the edit if there are now more or fewer."""
+        uri = (args.get("textDocument") or {}).get("uri")
+        doc = self.documents.get(uri)
+        new = args.get("newName") or ""
+        old, places = self._project_rename(doc, args, new)
+        modules = [{"uri": self.uri_of(path), "path": path, "count": len(spans)}
+                   for path, spans in sorted(places.items())]
+        total = sum(m["count"] for m in modules)
+        summary = {"name": old, "newName": new, "modules": modules, "places": total}
+        label = "Rename %s to %s: %d place%s in %d module%s" % (
+            old, new, total, "" if total == 1 else "s", len(modules), "" if len(modules) == 1 else "s")
+        edit = self._workspace_edit(places, new, label) if places else None
+        if args.get("preview"):
+            return dict(summary, edit=edit)
+        expect = args.get("expect")
+        if expect is not None and expect != total:
+            raise RequestFailed("the project changed: %s is now named in %d places, not %d; "
+                                "try again" % (old, total, expect))
+        if edit is not None:
+            if not (self.client_capabilities.get("workspace") or {}).get("applyEdit"):
+                raise RequestFailed("the editor does not take edits from pocls (applyEdit)")
+            self.request("workspace/applyEdit", {"label": label, "edit": edit})
+        return summary
+
+    def _workspace_edit(self, places: dict, new: str, label: str) -> dict:
+        """The edit putting new at places ({path: {(line, start, end)}}), as
+        the client takes one: each module's edits under its version when
+        it is open, and to be confirmed when the client can ask."""
+        edit_caps = (self.client_capabilities.get("workspace") or {}).get("workspaceEdit") or {}
+        annotate = bool(edit_caps.get("documentChanges")) and "changeAnnotationSupport" in edit_caps
+        changes: dict = {}
+        document_changes: list = []
+        for path in sorted(places):
+            lines = self.lines_of(path)
+            edits = []
+            for line, start, end in sorted(places[path]):
+                e = {"range": self.client_range(lines, (line, start), (line, end)), "newText": new}
+                if annotate:
+                    e["annotationId"] = _RENAME_ANNOTATION
+                edits.append(e)
+            uri = self.uri_of(path)
+            doc = self.documents.get(uri)
+            changes[uri] = edits
+            document_changes.append({"textDocument": {"uri": uri, "version": doc.version if doc else None},
+                                     "edits": edits})
+        if not edit_caps.get("documentChanges"):
+            return {"changes": changes}
+        edit: dict = {"documentChanges": document_changes}
+        if annotate:
+            edit["changeAnnotations"] = {_RENAME_ANNOTATION: {
+                "label": label, "needsConfirmation": True,
+                "description": "every module of the project that names it; "
+                               "code outside the project is not seen"}}
+        return edit
+
+    def _project_rename(self, doc: Document | None, args: dict, new: str):
+        """(the name, {path: {(line, start, end)}}): every place in the
+        project's modules that names what is at the position, or a member
+        of its override family; RequestFailed, saying why, when pocls will
+        not rename it."""
+        if doc is None:
+            raise RequestFailed("pocls does not have this document")
+        if not self.project.has_index:
+            raise RequestFailed("renaming needs a poc that writes a name index (-index)")
+        if self._index(doc) is None:
+            raise RequestFailed("poc has no index of this text yet (does it parse?)")
+        if not isinstance(args.get("position"), dict):
+            raise RequestFailed("no position")
+        found = self._entry(doc, args)
+        if found is None:
+            raise RequestFailed("no name here")
+        index, entry = found
+        target = index.target(entry)
+        if target is None:
+            raise RequestFailed("not a name pocls can rename")
+        self._check_new_name(new)
+        family = self._family_across(target, doc.path)
+        first = family[target][2]
+        if new == first.name:
+            return first.name, {}
+        # every module that can name a member of the family, by the
+        # modules that declare them
+        declaring = {path for path, _, _ in family.values()}
+        users: dict[str, None] = {}
+        for t, (path, _, _) in family.items():
+            for user in ([path] if t[0] == "local" else [path] + self.project.users_of(path)):
+                users.setdefault(user, None)
+        members = first.kind in ("field", "method")
+        places: dict = {}
+        for path in users:
+            idx = self._project_index(path)
+            if idx is None:
+                raise RequestFailed("poc has no index of %s (does it parse?)" % os.path.basename(path))
+            if idx.errors:
+                raise RequestFailed("poc finds errors in %s, which may name %s: fix them first"
+                                    % (os.path.basename(path), first.name))
+            spans = {(span.line, span.start, span.end)
+                     for t in family for span, _ in idx.occurrences(t)}
+            if path in declaring:
+                if any(tok.kind == "ident" and tok.text == new for tok in idx.tokens()):
+                    raise RequestFailed("%s is already a name in %s" % (new, os.path.basename(path)))
+            elif spans and members and any(d.kind in ("field", "method") and d.name == new
+                                           for d in idx.decls.values()):
+                # other modules name it qualified, M.x, but a member as r.x
+                raise RequestFailed("%s is already a field or type-bound procedure in %s"
+                                    % (new, os.path.basename(path)))
+            if spans:
+                places[path] = spans
+        return first.name, places
+
+    def _family_across(self, target, from_path: str) -> dict:
+        """{target: (path, index, declaration)} for target and, for a
+        type-bound procedure, every one of the project's that overrides it
+        or that it overrides, directly or not."""
+        family: dict = {}
+        todo = [(target, from_path, None)]
+        while todo:
+            t, from_path, via = todo.pop()
+            if t in family:
+                continue
+            path, idx, decl = self._declared(t, from_path, via)
+            family[t] = (path, idx, decl)
+            if decl.kind != "method":
+                continue
+            if idx.format < 2:
+                raise RequestFailed("renaming a type-bound procedure needs a newer poc, "
+                                    "whose index says what each overrides")
+            for d in idx.override_family(decl):
+                todo.append((idx.target(d), path, decl))
+                if d.overrides_external == "-":
+                    raise RequestFailed("%s overrides a type-bound procedure whose record poc's "
+                                        "index does not name" % d.name)
+                if d.overrides_external is not None:
+                    module, _, name = d.overrides_external.partition(".")
+                    todo.append((("ext", module, name), path, decl))
+            here = idx.target(decl)
+            if here[0] == "ext":
+                overridden = here[1] + "." + here[2]
+                for user in self.project.users_of(path):
+                    other = self._project_index(user) if user != path else None
+                    for d in (other.decls.values() if other is not None else ()):
+                        if d.kind == "method" and d.overrides_external == overridden:
+                            todo.append((other.target(d), user, decl))
+        return family
+
+    def _declared(self, target, from_path: str, via):
+        """(path, index, declaration) of target, declared in a module of
+        the project that pocls can rename it in; via, the type-bound
+        procedure that led to it, if any."""
+        what = target[2] if target[0] == "ext" else "this name"
+        if target[0] == "local":
+            path = target[1]
+        else:
+            module = target[1]
+            key = self.project.module_key(module, from_path)
+            index = self.project.indexes.get(from_path)
+            if index is not None and index.module == module:
+                key = from_path
+            if not isinstance(key, str):
+                where = ("the library module %s" if key[0] == "library"
+                         else "%s, whose source pocls does not find") % module
+                if via is not None:
+                    raise RequestFailed("%s overrides a type-bound procedure of %s, outside the "
+                                        "project" % (via.name, where))
+                raise RequestFailed("%s is declared in %s" % (what, where))
+            path = key
+        idx = self._project_index(path)
+        if idx is None:
+            raise RequestFailed("poc has no index of %s (does it parse?)" % os.path.basename(path))
+        if idx.errors:
+            raise RequestFailed("poc finds errors in %s: fix them first" % os.path.basename(path))
+        decl = idx.declaration(target)
+        if decl is None:
+            raise RequestFailed("poc's index of %s does not declare %s" % (os.path.basename(path), what))
+        if decl.kind not in ("const", "type", "var", "param", "proc", "field", "method"):
+            raise RequestFailed("pocls cannot rename an import, %s" % decl.name)
+        if decl.span is None:
+            raise RequestFailed("poc's index does not say where %s is" % decl.name)
+        self._check_param(idx, decl)
+        return path, idx, decl
 
     def _ends(self, doc: Document) -> dict[tuple[int, int] | None, tuple[int, int]]:
         """From doc's name index, when it has a fresh one: where each

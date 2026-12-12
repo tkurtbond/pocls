@@ -351,7 +351,12 @@ Open:
   keeps. Step 2: the host gate passed on atla, cymoril, artos and alerik
   (2026-12-11), and the guest measurement is done (2026-12-11; below):
   the same, and once again the extra memory comes from when the heap
-  grows.
+  grows. Steps 3 and 4: the host gate passed on all four, and the guest
+  measurements are done (2026-12-11; Peaseblossom's PLAN item 25):
+  step 4 makes `POC.EXE` one block larger and is no slower; its peaks
+  differ only by when the heap grows (with the census on, 20,808 and
+  20,809 pages). 2b is not in the VMS image. What is left is the merge
+  itself: the gate on main's merge, and the user's approval.
 
 Open, in pocls's use of the index:
 - references across the project check each of its modules that can
@@ -362,33 +367,30 @@ Open, in pocls's use of the index:
   a guess by the scanner from where the index puts the name);
 - rename is refused for an exported name, an import, and a parameter of
   a forward-declared procedure (the forward declaration's parameters are
-  not in the index); an exported name's edit would reach other modules.
-  A type-bound procedure is renamed with those it overrides and those
+  not in the index); an exported name is renamed across the project
+  instead (next). A type-bound procedure is renamed with those it overrides and those
   that override it (`Index.override_family`), from a format 2 index
   only, and refused when one of them is exported or overrides one an
   import declares;
-- **next: rename across the project**, for an exported name, as the
-  user asked (2026-12-11): an action of its own, not ordinary rename,
-  and presented differently. Ordinary rename (`textDocument/rename`)
-  stays as it is, within one module, and still refuses an exported
-  name, its message naming the other action. The new one is a command,
-  `pocls.renameAcrossProject` (`workspace/executeCommand`, listed in
-  `executeCommandProvider`; arguments the document, the position and
-  the new name), which the editor binds to its own key and prompt (the
-  Emacs glue, `oberon-pocls.el` in oberon-mode-tweaks, gets a command
-  for it). pocls answers with the edit sent by `workspace/applyEdit`,
-  every module of the project that names the target, found as
-  references are (`Project.users_of`, `Project.index_for`), with the
-  override family across modules for a type-bound procedure (an
-  importing module's index says `overrides M.record.name`). Before it
-  is applied the user sees which modules change and how many places in
-  each, and confirms: the edit's `changeAnnotations` with
-  `needsConfirmation`, and in the Emacs glue a list of the files and a
-  yes-or-no question. It refuses when a module it would edit has errors
-  or no index, when the name is a library module's, or when a member of
-  the family overrides one declared outside the project. Code outside
-  the project (other programs importing the module) is not seen, and
-  the confirmation says so. No change to poc;
+- rename across the project (built 2026-12-11, as the user asked: an
+  action of its own, presented differently from ordinary rename, which
+  stays within one module and refuses an exported name, its message
+  naming the other action): the command `pocls.renameAcrossProject`
+  (`workspace/executeCommand`; README). The family of a type-bound
+  procedure reaches across modules by the importing modules'
+  `overrides M.record.name` (`Server._family_across`); the places are
+  found as references are (`Project.users_of`, `Project.index_for`). A
+  preview answers what would change; the edit goes by
+  `workspace/applyEdit`, annotated `needsConfirmation`. In Emacs,
+  `oberon-pocls.el`'s `oberon-pocls-rename-across-project` (`C-c C-r`)
+  lists the modules and the places in each, asks, then has pocls apply
+  it with eglot's own confirmation off. Open: it checks every module
+  that can name the target, one poc run each the first time, while the
+  editor waits; a module with errors that imports the declaring module
+  stops it, even when it does not name the target; a new name is
+  checked against the declaring modules' text and the members other
+  modules declare, not against an imported base record's members
+  (below);
 - renaming a type-bound procedure does not check the new name against
   the type-bound procedures of an imported base type that this module
   never names: if one has the new name and the same signature, the
@@ -437,8 +439,9 @@ The order of the work is now:
    any other, and refuses a rename in a module with errors either way.
    Its test of a text that does not parse accepts both pocs.
 4. **A module's and a record's `END`** (item 4), for the outline's
-   ranges (built on the branch 2026-12-11 as ed049840; the gate and the
-   VAX/VMS measurement are in Peaseblossom's PLAN item 25). Index format
+   ranges (built on the branch 2026-12-11 as ed049840; the gate passed,
+   and on the VAX/VMS guest it is one block larger and no slower:
+   Peaseblossom's PLAN item 25). Index format
    1 gains `range` lines, after the procedures': the module's at its
    `MODULE`, and one at each type, variable or field declared with a
    record written there (`RECORD`, `POINTER TO RECORD`, `ARRAY n OF

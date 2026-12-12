@@ -71,6 +71,26 @@ an open module and uses it while the text is the one checked:
   procedure that is exported or overrides one another module declares,
   a parameter of a forward-declared procedure, and when the module has
   errors.
+- **Rename across the project**, a command of its own
+  (`pocls.renameAcrossProject`, by `workspace/executeCommand`): a name,
+  exported or not, renamed in every module of the project that names it
+  (those references find), from its declaration or any use of it; a
+  type-bound procedure with the project's procedures that override it or
+  that it overrides, in any module. Its one argument is an object with
+  `textDocument`, `position` and `newName`, as rename's; with `preview`
+  true pocls answers `{name, newName, modules: [{uri, path, count}],
+  places, edit}` and changes nothing; otherwise it sends the edit by
+  `workspace/applyEdit`, to be confirmed when the editor can ask
+  (`changeAnnotations`, `needsConfirmation`), and refuses it if
+  `expect`, the `places` of a preview, no longer holds. It is refused
+  when a module that may name it has errors or does not parse, for a
+  name declared in a library or a module whose source pocls does not
+  find, for a type-bound procedure that overrides one of those, and for
+  a new name the modules that declare it already have, or a member's
+  name a module naming it declares. Code outside the project, such as
+  another program importing the module, is not seen. In Emacs,
+  `oberon-pocls.el` binds it to `C-c C-r`, and lists the modules and
+  asks first.
 
 A module that does not parse has no index; then, and with an older poc,
 pocls uses the guesses above, and references, highlights and rename give

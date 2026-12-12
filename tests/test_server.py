@@ -92,6 +92,23 @@ END Q;
 END Far.
 """
 
+SHAPES = """\
+MODULE Shapes;
+TYPE Shape* = POINTER TO ShapeDesc; ShapeDesc* = RECORD x*: INTEGER END;
+PROCEDURE (s: Shape) Draw*(): INTEGER; BEGIN RETURN s.x END Draw;
+END Shapes.
+"""
+
+FILL = """\
+MODULE Fill;
+IMPORT S := Shapes;
+TYPE Box* = POINTER TO RECORD (S.ShapeDesc) END;
+VAR b: Box; n: INTEGER;
+PROCEDURE (b: Box) Draw*(): INTEGER; BEGIN RETURN b.Draw^() + 1 END Draw;
+BEGIN NEW(b); n := b.Draw(); b.x := 2
+END Fill.
+"""
+
 
 @unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
@@ -116,7 +133,9 @@ class EndToEnd(unittest.TestCase):
         self.notifications = []
         result = self.request("initialize", {
             "processId": os.getpid(), "rootUri": Path(self.dir).as_uri(),
-            "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]}},
+            "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]},
+                             "workspace": {"applyEdit": True, "workspaceEdit": {
+                                 "documentChanges": True, "changeAnnotationSupport": {}}}},
             "initializationOptions": {"cacheDir": os.path.join(self.tmp.name, "cache"),
                                       "debounceMs": 50, "poc": shutil.which(POC)}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
@@ -442,6 +461,102 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(symbols[0]["range"]["end"], {"line": 7, "character": 7})
             t = next(c for c in symbols[0]["children"] if c["name"] == "T*")
             self.assertEqual(t["range"]["end"], {"line": 2, "character": len("TYPE T* = RECORD a*: INTEGER END")})
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_rename_across_project(self):
+        """An exported name, renamed in every module of the project that
+        names it, by a command of its own."""
+        for name, text in (("Shapes.Mod", SHAPES), ("Fill.Mod", FILL)):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(text)
+        shapes_uri = Path(self.dir, "Shapes.Mod").as_uri()
+        fill_uri = Path(self.dir, "Fill.Mod").as_uri()
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+
+        def at(text, line, word, nth=0):
+            column = -1
+            for _ in range(nth + 1):
+                column = text.splitlines()[line].index(word, column + 1)
+            return {"line": line, "character": column}
+
+        def across(uri, position, new, **more):
+            return dict({"command": "pocls.renameAcrossProject",
+                         "arguments": [dict({"textDocument": {"uri": uri}, "position": position,
+                                             "newName": new}, **more)]})
+
+        def places(answer):
+            return sorted((c["textDocument"]["uri"], e["range"]["start"]["line"],
+                           e["range"]["start"]["character"], e["newText"])
+                          for c in answer["edit"]["documentChanges"] for e in c["edits"])
+
+        error = self.request_error("workspace/executeCommand", {"command": "nonesuch"})
+        self.assertIn("no command", error["message"])
+        # ordinary rename refuses an exported name, naming the other action
+        error = self.request_error("textDocument/rename", {"textDocument": {"uri": self.lib_uri},
+                                                           "position": at(LIB, 1, "max"), "newName": "top"})
+        self.assertIn("across the project", error["message"])
+        # Main, which names max, has an error
+        error = self.request_error("workspace/executeCommand",
+                                   across(self.lib_uri, at(LIB, 1, "max"), "top", preview=True))
+        self.assertIn("errors in Main.Mod", error["message"])
+        fixed = MAIN.replace("n := undeclared", "n := 0")
+        self.open(self.main_uri, fixed)
+        self.settle(self.main_uri)
+        # from a use in Main: Lib's declaration and Main's use
+        answer = self.request("workspace/executeCommand",
+                              across(self.main_uri, at(fixed, 4, "max"), "top", preview=True))
+        self.assertEqual((answer["name"], answer["newName"], answer["places"]), ("max", "top", 2))
+        self.assertEqual([(m["uri"], m["count"]) for m in answer["modules"]],
+                         sorted([(self.lib_uri, 1), (self.main_uri, 1)]))
+        preview = answer["edit"]
+        self.assertEqual(places(answer), sorted([(self.lib_uri, 1, 6, "top"), (self.main_uri, 4, at(fixed, 4, "max")["character"], "top")]))
+        note = answer["edit"]["changeAnnotations"]["pocls.renameAcrossProject"]
+        self.assertTrue(note["needsConfirmation"])
+        self.assertIn("outside the project", note["description"])
+        self.assertTrue(all(e["annotationId"] == "pocls.renameAcrossProject"
+                            for c in answer["edit"]["documentChanges"] for e in c["edits"]))
+        # applied: sent to the editor as workspace/applyEdit
+        self.notifications.clear()
+        answer = self.request("workspace/executeCommand",
+                              across(self.main_uri, at(fixed, 4, "max"), "top", expect=2))
+        self.assertNotIn("edit", answer)
+        sent = [m for m in self.notifications if m.get("method") == "workspace/applyEdit"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["params"]["edit"], preview)
+        self.conn.write_message({"jsonrpc": "2.0", "id": sent[0]["id"], "result": {"applied": True}})
+        error = self.request_error("workspace/executeCommand",
+                                   across(self.main_uri, at(fixed, 4, "max"), "top", expect=3))
+        self.assertIn("changed", error["message"])
+        for new, why in (("P", "already a name in Lib.Mod"), ("INTEGER", "predeclared"),
+                         ("2x", "not an identifier")):
+            error = self.request_error("workspace/executeCommand",
+                                       across(self.lib_uri, at(LIB, 1, "max"), new, preview=True))
+            self.assertIn(why, error["message"])
+
+        # a type-bound procedure and the one another module's overrides it with
+        said = subprocess.run([POC, "-check", "-index", "Lib.Mod"], cwd=self.dir,
+                              capture_output=True, text=True, timeout=60)
+        if "poc-index 1\n" in said.stdout:
+            return
+        self.open(fill_uri, FILL)
+        self.settle(fill_uri)
+        answer = self.request("workspace/executeCommand",
+                              across(fill_uri, at(FILL, 5, "Draw"), "Paint", preview=True))
+        draw = [(fill_uri, 4, at(FILL, 4, "Draw", k)["character"], "Paint") for k in range(3)]
+        draw += [(fill_uri, 5, at(FILL, 5, "Draw")["character"], "Paint")]
+        draw += [(shapes_uri, 2, at(SHAPES, 2, "Draw", k)["character"], "Paint") for k in range(2)]
+        self.assertEqual(places(answer), sorted(draw))
+        self.assertEqual([(m["uri"], m["count"]) for m in answer["modules"]],
+                         sorted([(fill_uri, 4), (shapes_uri, 2)]))
+        # from b.Draw^, which names Shapes's, Shapes not being open
+        answer = self.request("workspace/executeCommand",
+                              across(fill_uri, at(FILL, 4, "Draw", 1), "Paint", preview=True))
+        self.assertEqual(places(answer), sorted(draw))
+        # a field: x, not to a name a record that extends it has
+        error = self.request_error("workspace/executeCommand",
+                                   across(fill_uri, at(FILL, 5, "x"), "Draw", preview=True))
+        self.assertIn("already a", error["message"])
 
     def checked(self, what="checked"):
         """The paths of the log's checks, one for each check."""

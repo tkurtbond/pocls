@@ -2,7 +2,7 @@
 
 pocls is to be a language server for Oberon-2 that gets everything it
 knows about a program from poc, the Peaseblossom compiler, so that the
-editor and the compiler never disagree. It is built in three phases; each
+editor and the compiler never disagree. It is built in phases; each
 is useful on its own, and the later ones are taken only if the earlier
 ones leave something worth having.
 
@@ -13,6 +13,8 @@ ones leave something worth having.
   reads the index.
 - **C.** Possibly: a server written in Oberon-2 that links poc's front
   end and keeps it in memory.
+- **D.** Possibly: poclso, phase A's server rewritten in Oberon-2, still
+  running poc through its command line (`docs/poclso.md`).
 
 ## Phase A: the wrapper
 
@@ -713,6 +715,36 @@ size. On pofltk (436 modules indexed, 65,000 lines of its own; measured
 the same day with `tools/measure.py`), opening, edits and requests cost
 the same as on Peaseblossom; only indexing grows, to 22 to 25 s while
 idle, and pocls's peak memory to 253 MB. Not needed there either.
+
+## Phase D: poclso, pocls in Oberon-2 (maybe)
+
+pocls rewritten in Oberon-2 with poc, doing what it does now (running
+poc, reading its messages, interfaces and index) without linking poc's
+front end as phase C would. `docs/poclso.md` (2026-12-12) is the
+analysis: scope, potential, risks, and the libraries it needs.
+
+- **Size.** About 9,000 to 12,000 lines of Oberon-2 for pocls's 3,800
+  of Python, and 2,000 to 3,000 more in libraries.
+- **Libraries that exist:** Ropes and RopeTables (text, tables keyed by
+  strings), pounix (child processes, waiting on a descriptor,
+  directories), pounicode (UTF-16 columns), poc's runtime
+  (`StopRequests`, `Tasks`, `Platform`), ArgParser.
+- **Libraries to write:** a JSON library with accessors that keep the
+  handlers readable (the largest piece), paths, SHA-256, `file://` URIs.
+- **Additions to pounix:** a child's working directory and time limit,
+  both pipes read together, `stat` with nanoseconds, size and inode,
+  `rmdir`, a signal to a bare pid, a `PATH` search, `getcwd`.
+- **Gains:** no Python needed, less memory, reading the editor while
+  poc runs (through `Tasks`), and the JSON, LSP and scanner layers that
+  phase C would need. Checks would not be faster: their time is poc's.
+- **Risks:** two servers to keep in step while pocls still changes; no
+  exceptions, so a trap ends the server; fixed-length strings in the
+  runtime; a chain of five libraries to install.
+- **If taken:** only as a replacement for pocls, once its features
+  settle; the libraries first; `tests/test_server.py`, run unchanged
+  against poclso, as the specification.
+
+Not started; no decision to start it yet.
 
 ## Open questions
 

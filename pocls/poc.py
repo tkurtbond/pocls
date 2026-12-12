@@ -155,6 +155,13 @@ def _file_hash(path: str) -> str | None:
         return None
 
 
+def _listdir(d: str) -> list[str]:
+    try:
+        return sorted(os.listdir(d))
+    except OSError:
+        return []
+
+
 def _poc_stamp(poc: str) -> str:
     """Which poc this is: its file, size and time, so that a poc
     reinstalled or rebuilt does not trust the interfaces an earlier one
@@ -379,6 +386,26 @@ class Project:
                 return positions.decode(f.read())
         except OSError:
             return None
+
+    def importable(self, from_dir: str | None) -> dict[str, str]:
+        """The modules a module in from_dir can import, as poc finds them,
+        each with where: a library's (its .owner), a source in from_dir or
+        on the import path, or an interface (.sym) on the import path."""
+        found: dict[str, str] = {}
+        for d in self.library_dirs:
+            for name in _listdir(d):
+                if name.endswith(".owner"):
+                    found.setdefault(name[:-len(".owner")], d)
+        import_path = self.env_import_path() + self.settings.import_path
+        for d in ([from_dir] if from_dir else []) + import_path:
+            for name in _listdir(d):
+                stem, suffix = os.path.splitext(name)
+                if suffix in SOURCE_SUFFIXES or (suffix == ".sym" and d in import_path):
+                    found.setdefault(stem, os.path.join(d, name))
+        for path in self.open_texts:
+            if os.path.dirname(path) == from_dir and path.endswith(SOURCE_SUFFIXES):
+                found.setdefault(os.path.splitext(os.path.basename(path))[0], path)
+        return found
 
     def locate(self, module: str, from_dir: str | None) -> str | None:
         """The source of module, an open one first."""

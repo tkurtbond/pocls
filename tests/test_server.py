@@ -594,6 +594,70 @@ class EndToEnd(unittest.TestCase):
         self.assertIsNone(help_at(12, "Local("))   # in a comment
         self.assertIsNone(help_at(12, "n := "))
 
+    def test_signature_help_predeclared(self):
+        """A predeclared procedure's forms, the one with the parameter
+        being typed active; SYSTEM's; a type-bound procedure through a
+        WITH guard; nothing for a name the module declares itself."""
+        text = ("MODULE Main;\n"
+                "IMPORT S := SYSTEM;\n"
+                "TYPE R = RECORD END; P = POINTER TO R;\n"
+                "  Q = POINTER TO RECORD (R) END;\n"
+                "VAR n: INTEGER; p: P;\n"
+                "PROCEDURE (q: Q) Put(k: INTEGER); END Put;\n"
+                "PROCEDURE HALT; END HALT;\n"
+                "BEGIN\n"
+                "  INC(n); INC(n, 2); S.MOVE(0, 0, n);\n"
+                "  WITH p: Q DO p.Put(n) END;\n"
+                "  HALT()\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+
+        def help_at(line, word):
+            column = text.splitlines()[line].index(word) + len(word)
+            return self.request("textDocument/signatureHelp", {
+                "textDocument": {"uri": self.main_uri},
+                "position": {"line": line, "character": column}})
+
+        one = help_at(8, "INC(")
+        self.assertEqual([s["label"] for s in one["signatures"]],
+                         ["PROCEDURE INC(VAR v: integer type)",
+                          "PROCEDURE INC(VAR v: integer type; n: integer type)"])
+        self.assertEqual((one["activeSignature"], one["activeParameter"]), (0, 0))
+        two = help_at(8, "INC(n, ")
+        self.assertEqual((two["activeSignature"], two["activeParameter"]), (1, 1))
+        move = help_at(8, "S.MOVE(0, 0, ")
+        self.assertEqual(move["signatures"][0]["label"],
+                         "PROCEDURE MOVE(a0, a1: ADDRESS; n: integer type)")
+        self.assertEqual(move["activeParameter"], 2)
+        self.assertEqual(help_at(9, "p.Put(")["signatures"][0]["label"],
+                         "PROCEDURE (q: Q) Put(k: INTEGER)")
+        self.assertEqual(help_at(10, "HALT(")["signatures"][0]["label"], "PROCEDURE HALT")
+
+    def test_completion_import(self):
+        """In the IMPORT list, the modules that can be imported, but the
+        module itself and those it imports already."""
+        text = "MODULE Main;\nIMPORT A := Li, Lib, \nEND Main.\n"
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+
+        def complete(word):
+            column = text.splitlines()[1].index(word) + len(word)
+            return {i["label"]: i for i in self.request("textDocument/completion", {
+                "textDocument": {"uri": self.main_uri},
+                "position": {"line": 1, "character": column}})}
+
+        after = complete("Lib, ")
+        self.assertIn("SYSTEM", after)
+        self.assertNotIn("Main", after)
+        self.assertNotIn("Lib", after)                # imported already
+        self.assertNotIn("INTEGER", complete("A := "))
+        # Lib, the name being typed, is not taken for an import
+        text = "MODULE Main;\nIMPORT A := Lib\nEND Main.\n"
+        self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
+                                               "contentChanges": [{"text": text}]})
+        self.assertEqual(complete("A := Lib")["Lib"]["kind"], 9)
+
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_rename_across_project(self):
         """An exported name, renamed in every module of the project that

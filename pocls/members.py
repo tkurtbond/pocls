@@ -11,6 +11,7 @@ module its import names.
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -204,7 +205,12 @@ class Resolver:
 
 
 def variable_type(here: Context, name: str, pos: tuple[int, int]) -> Type | None:
-    """The type of the variable or parameter name, in scope at pos."""
+    """The type of the variable or parameter name, in scope at pos: the
+    type of a WITH clause that guards it there, else its declared type."""
+    k = bisect.bisect_left([(t.line, t.column) for t in here.tokens], pos)
+    guard = oberon.with_guard(here.tokens, k, name)
+    if guard is not None:
+        return Type(here.tokens, guard, here)
     module = oberon.outline(here.tokens)
     if module is None:
         return None

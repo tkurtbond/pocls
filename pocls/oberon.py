@@ -725,6 +725,70 @@ def open_call(tokens: list[Token]) -> tuple[list[tuple], int] | None:
     return (found, commas) if found is not None else None
 
 
+# Statements that END (or UNTIL) closes, and a record type.
+_OPENERS = frozenset(("IF", "CASE", "WHILE", "FOR", "LOOP", "WITH", "REPEAT", "RECORD"))
+
+
+def with_guard(tokens: list[Token], k: int, name: str) -> int | None:
+    """Where tokens[k] is, inside the clause "name: T DO" of a WITH
+    statement, the index of T's first token; None outside one. The
+    innermost WITH that guards name is the one."""
+    depth = 0
+    seen_do = False      # the clause around k found: a DO, or an ELSE
+    guard = None         # its "name: T", when it is one
+    for j in range(min(k, len(tokens)) - 1, -1, -1):
+        t = tokens[j]
+        if not is_keyword(t):
+            continue
+        if t.text in ("END", "UNTIL"):
+            depth += 1
+        elif t.text in _OPENERS:
+            if depth > 0:
+                depth -= 1
+                continue
+            if t.text == "WITH" and guard is not None:
+                return guard
+            seen_do, guard = False, None
+        elif depth > 0:
+            continue
+        elif t.text == "DO" and not seen_do:
+            seen_do = True
+            guard = _guard_before(tokens, j, name)
+        elif t.text == "ELSE" and not seen_do:
+            seen_do = True
+        elif t.text in ("BEGIN", "PROCEDURE", "MODULE", "CONST", "TYPE", "VAR", "IMPORT"):
+            return None
+    return None
+
+
+def _guard_before(tokens: list[Token], j: int, name: str) -> int | None:
+    """Where tokens[j] is the DO of a WITH clause "| name: M.T DO", the
+    index of M.T's first token."""
+    a = j - 1
+    if a < 0 or not is_name(tokens[a]):
+        return None
+    if a >= 2 and tokens[a - 1].text == "." and is_name(tokens[a - 2]):
+        a -= 2
+    if (a >= 3 and tokens[a - 1].text == ":" and tokens[a - 2].text == name
+            and is_name(tokens[a - 2])
+            and (tokens[a - 3].text == "|" or is_keyword(tokens[a - 3], "WITH"))):
+        return a
+    return None
+
+
+def in_import_list(tokens: list[Token]) -> bool:
+    """Whether tokens end where an IMPORT list wants a module's name:
+    after IMPORT, a "," or a ":=" of the list."""
+    if not tokens or not (is_keyword(tokens[-1], "IMPORT") or tokens[-1].text in (",", ":=")):
+        return False
+    for t in reversed(tokens):
+        if is_keyword(t, "IMPORT"):
+            return True
+        if not (is_name(t) or t.text in (",", ":=")):
+            return False
+    return False
+
+
 _SENTINEL = "Zq9Sentinel"
 
 

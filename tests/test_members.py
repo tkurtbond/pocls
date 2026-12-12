@@ -80,6 +80,30 @@ class Members(unittest.TestCase):
         self.assertIsNone(members_of("b.w."))   # an INTEGER
         self.assertIsNone(members_of("nothing."))
 
+    def test_with(self):
+        """In a WITH clause a variable has the clause's type."""
+        text = ("MODULE W;\n"
+                "IMPORT S := Shapes;\n"
+                "TYPE B = POINTER TO RECORD (S.ShapeDesc) w: INTEGER END;\n"
+                "PROCEDURE P(s: S.Shape);\n"
+                "BEGIN\n"
+                "  WITH s: S.Shape DO s.\n"
+                "  | s: B DO s.\n"
+                "  END; s.\n"
+                "END P;\n"
+                "END W.\n")
+        here = members.Context.of("W", text, own=True)
+        shapes = members.Context.of("Shapes", SHAPES, own=False)
+        resolver = members.Resolver(lambda m: shapes if m == "Shapes" else None)
+
+        def names(line):
+            pos = (line, text.splitlines()[line].rindex("s.") + 2)
+            record = resolver.record(resolver.designator_type([("name", "s")], here, pos))
+            return sorted(m.name for m in resolver.members(record))
+        self.assertEqual(names(5), ["Draw", "x", "y"])
+        self.assertEqual(names(6), ["Draw", "w", "x", "y"])
+        self.assertEqual(names(7), ["Draw", "x", "y"])   # after the WITH
+
     def test_cycle(self):
         here = members.Context.of("C", "MODULE C;\nTYPE A = B; B = A;\n"
                                   "  R = POINTER TO RD; RD = RECORD (R) f: INTEGER END;\n"

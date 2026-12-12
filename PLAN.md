@@ -409,21 +409,25 @@ Open, in pocls's use of the index:
   never waiting on a check. After `x.` (with selectors: fields, `^`,
   indexes, type guards) the fields and type-bound procedures of `x`'s
   record and its base types, by text (`members.py`): the type of `x`
-  from its declaration, type names followed through the module and the
-  interfaces of those it imports. Open: a `WITH` guard's type is not
-  used (`x.` in `WITH x: T DO` gives `x`'s declared type's members); a
-  procedure's result (`F().`) gives nothing; the designator is read
-  from its line alone; module names in the IMPORT list are not
-  offered; the client filters, so every name in scope is sent each
-  time;
+  from the `WITH` clause around the position that guards it, else from
+  its declaration, type names followed through the module and the
+  interfaces of those it imports. In the IMPORT list, the modules poc
+  would find (libraries' `.owner`s, sources in the module's directory
+  and on the import path, `.sym`s on the import path, `SYSTEM`), but
+  the module and those it imports. Open: a procedure's result (`F().`)
+  gives nothing; the designator is read from its line alone; the
+  client filters, so every name in scope is sent each time; the IMPORT
+  list's modules are listed from the directories with each request;
 - signature help (built 2026-12-11): inside a call's arguments, the
   called procedure's heading with the current parameter marked, by
   text: the callee from the scanner's outline, an imported module's
   interface (or its source), a type-bound procedure through
-  `members.py`, or a variable or field of a procedure type. Open:
-  predeclared procedures (`INC`, `NEW`, ...) give nothing; the callee
-  is read from the line of its `(` alone; a `WITH` guard's type is not
-  used; a call's result (`F()(`) gives nothing;
+  `members.py` (a `WITH` guard's type used), a variable or field of a
+  procedure type, or a predeclared procedure (`INC`, `SYSTEM.MOVE`),
+  from a table in `server.py`, one signature for each of its forms.
+  Open: the callee is read from the line of its `(` alone; a call's
+  result (`F()(`) gives nothing; the predeclared procedures' parameter
+  types are said in words, not checked against poc's;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the

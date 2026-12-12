@@ -53,18 +53,23 @@ installed `poc`; it changes nothing in poc.
   from its interface (`SYSTEM.`'s too); after `x.`, where `x` is a
   variable or a parameter of a record type or a pointer to one, its
   fields and type-bound procedures, its base types' included, also after
-  selectors (`x.next^.box.`, `a[i, j].`, `s(Box).`); elsewhere the names
-  in scope at the position, the innermost first: the enclosing
-  procedures' parameters and declarations, the module's, the imported
-  modules, poc's predeclared names and the keywords. None in a comment
-  or a string. It comes from pocls's scanner, so it works while the text
-  is half typed. In Emacs, `completion-at-point` (`C-M-i`).
+  selectors (`x.next^.box.`, `a[i, j].`, `s(Box).`), and inside `WITH
+  x: T DO` those of `T`; in the IMPORT list, the modules that can be
+  imported (the libraries', and those in the module's directory and on
+  the import path); elsewhere the names in scope at the position, the
+  innermost first: the enclosing procedures' parameters and
+  declarations, the module's, the imported modules, poc's predeclared
+  names and the keywords. None in a comment or a string. It comes from
+  pocls's scanner, so it works while the text is half typed. In Emacs,
+  `completion-at-point` (`C-M-i`).
 - **Signature help**: while the arguments of a call are typed, the
   called procedure's heading, with the parameter being typed marked:
   for a procedure of the module, of an imported module (`M.P(`), a
   type-bound procedure (`x.P(`), or a variable or field of a procedure
-  type. It comes from the text, as completion does. In Emacs, eglot
-  shows it in the echo area through eldoc.
+  type, or a predeclared one (`INC(`, `SYSTEM.MOVE(`: each of its
+  forms, the one with the parameter being typed shown). It comes from
+  the text, as completion does. In Emacs, eglot shows it in the echo
+  area through eldoc.
 
 With a poc that writes a name index (`poc -help` lists `-index`; poc's
 main, not yet released), pocls asks for one with each check of

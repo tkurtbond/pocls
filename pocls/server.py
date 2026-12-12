@@ -51,6 +51,49 @@ SYSTEM_PROCEDURES = frozenset("ADR GET PUT VAL MOVE BIT LSH ROT NEW".split())
 # A rename never makes one of them.
 PREDECLARED = (UNIVERSE_TYPES | UNIVERSE_CONSTANTS | UNIVERSE_PROCEDURES
                | SYSTEM_TYPES | SYSTEM_PROCEDURES | {"SYSTEM"})
+# The predeclared procedures' headings, for signature help, the forms of
+# one with optional parameters in order (the Oberon-2 report's 10.3, poc's
+# VAL); the parameters' types are said in words.
+PREDECLARED_HEADINGS = {
+    "ABS": ["PROCEDURE ABS(x: numeric type): type of x"],
+    "ASH": ["PROCEDURE ASH(x, n: integer type): LONGINT"],
+    "CAP": ["PROCEDURE CAP(x: CHAR): CHAR"],
+    "CHR": ["PROCEDURE CHR(x: integer type): CHAR"],
+    "ENTIER": ["PROCEDURE ENTIER(x: real type): LONGINT"],
+    "LEN": ["PROCEDURE LEN(v: array): LONGINT",
+            "PROCEDURE LEN(v: array; n: integer constant): LONGINT"],
+    "LONG": ["PROCEDURE LONG(x: SHORTINT, INTEGER or REAL): the next larger type"],
+    "MAX": ["PROCEDURE MAX(T: basic type or SET): T or INTEGER"],
+    "MIN": ["PROCEDURE MIN(T: basic type or SET): T or INTEGER"],
+    "ODD": ["PROCEDURE ODD(x: integer type): BOOLEAN"],
+    "ORD": ["PROCEDURE ORD(x: CHAR): INTEGER"],
+    "SHORT": ["PROCEDURE SHORT(x: LONGINT, INTEGER or LONGREAL): the next smaller type"],
+    "SIZE": ["PROCEDURE SIZE(T: any type): integer type"],
+    "VAL": ["PROCEDURE VAL(T: integer type; x: integer type): T"],
+    "ASSERT": ["PROCEDURE ASSERT(x: BOOLEAN)",
+               "PROCEDURE ASSERT(x: BOOLEAN; n: integer constant)"],
+    "COPY": ["PROCEDURE COPY(x: character array or string; VAR v: character array)"],
+    "DEC": ["PROCEDURE DEC(VAR v: integer type)",
+            "PROCEDURE DEC(VAR v: integer type; n: integer type)"],
+    "EXCL": ["PROCEDURE EXCL(VAR v: SET; x: integer type)"],
+    "HALT": ["PROCEDURE HALT(n: integer constant)"],
+    "INC": ["PROCEDURE INC(VAR v: integer type)",
+            "PROCEDURE INC(VAR v: integer type; n: integer type)"],
+    "INCL": ["PROCEDURE INCL(VAR v: SET; x: integer type)"],
+    "NEW": ["PROCEDURE NEW(VAR v: pointer type)",
+            "PROCEDURE NEW(VAR v: pointer to open array; n0, n1: integer type)"],
+}
+SYSTEM_HEADINGS = {
+    "ADR": ["PROCEDURE ADR(v: any variable): ADDRESS"],
+    "BIT": ["PROCEDURE BIT(a: ADDRESS; n: integer type): BOOLEAN"],
+    "GET": ["PROCEDURE GET(a: ADDRESS; VAR v: basic type)"],
+    "PUT": ["PROCEDURE PUT(a: ADDRESS; x: basic type)"],
+    "LSH": ["PROCEDURE LSH(x: integer type or SET; n: integer type): type of x"],
+    "ROT": ["PROCEDURE ROT(x: integer type or SET; n: integer type): type of x"],
+    "MOVE": ["PROCEDURE MOVE(a0, a1: ADDRESS; n: integer type)"],
+    "NEW": ["PROCEDURE NEW(VAR v: pointer type; n: integer type)"],
+    "VAL": ["PROCEDURE VAL(T: any type; x: any expression): T"],
+}
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _QUALIFIED_REST = re.compile(r"\s*\.\s*[A-Za-z_][A-Za-z0-9_]*")
@@ -1250,6 +1293,9 @@ class Server:
         prefix = m.group(2)
         if prefix[:1].isdigit():
             return []
+        if m.group(1) is None and oberon.in_import_list(
+                oberon.tokenize("\n".join(lines[:line] + [before[:m.start(2)]]))):
+            return self._modules_to_import(doc, prefix)
         if m.group(1) is None:
             if before[:m.start(2)].rstrip().endswith(".") and not before[:m.start(2)].rstrip().endswith(".."):
                 return []   # a field, after something not a name
@@ -1275,21 +1321,16 @@ class Server:
         if record is None:
             return []
         return [_item(m.name, 5 if m.is_field else 2, m.detail) for m in resolver.members(record)]
-        at = {(t.line, t.column): k for k, t in enumerate(here.tokens)}
-        for scope in reversed(oberon.scopes_at(module, pos)):
-            sym = next((c for c in scope.children if c.name == name), None)
-            if sym is not None:
-                if sym.kind != oberon.VARIABLE_KIND or sym.name_start not in at:
-                    return None
-                j = oberon.type_start(here.tokens, at[sym.name_start])
-                return members.Type(here.tokens, j, here) if j is not None else None
-            if scope.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND):
-                for pname, decl in oberon.parameters(scope.detail):
-                    if pname == name:
-                        tokens = oberon.tokenize(decl)
-                        colon = next((k for k, t in enumerate(tokens) if t.text == ":"), None)
-                        return members.Type(tokens, colon + 1, here) if colon is not None else None
-        return None
+
+    def _modules_to_import(self, doc: Document, prefix: str) -> list[dict]:
+        """The modules the module of doc can import, but itself and those
+        it imports already (prefix, the name being typed, is not one)."""
+        header = oberon.parse_header(oberon.tokenize(doc.text))
+        taken = {imp.module for imp in header.imports} - {prefix} | {header.name}
+        found = self.project.importable(os.path.dirname(doc.path) if doc.path else None)
+        found.setdefault("SYSTEM", "poc")
+        return [_item(name, 9, "MODULE %s\n(* %s *)" % (name, where))
+                for name, where in sorted(found.items()) if name not in taken]
 
     def _names_exported(self, module: str, doc: Document) -> list[dict]:
         if module == "SYSTEM":
@@ -1378,16 +1419,43 @@ class Server:
         if call is None:
             return None
         callee, active = call
-        label = self._heading_of(doc, callee, (line, char))
-        if label is None:
+        labels = self._headings_of(doc, callee, (line, char))
+        if not labels:
             return None
-        parameters = oberon.formal_parameters(label)
-        return {"signatures": [{
-                    "label": label,
-                    "parameters": [{"label": [start, end], "documentation": decl}
-                                   for _, decl, start, end in parameters]}],
-                "activeSignature": 0,
-                "activeParameter": min(active, max(len(parameters) - 1, 0))}
+        signatures = []
+        chosen = None
+        for n, label in enumerate(labels):
+            parameters = oberon.formal_parameters(label)
+            signatures.append({
+                "label": label,
+                "parameters": [{"label": [start, end], "documentation": decl}
+                               for _, decl, start, end in parameters],
+                "activeParameter": min(active, max(len(parameters) - 1, 0))})
+            if chosen is None and active < len(parameters):
+                chosen = n
+        chosen = len(labels) - 1 if chosen is None else chosen
+        return {"signatures": signatures, "activeSignature": chosen,
+                "activeParameter": signatures[chosen]["activeParameter"]}
+
+    def _headings_of(self, doc: Document, callee: list[tuple], pos: tuple[int, int]) -> list[str]:
+        """The headings of the procedure callee names: its own, or a
+        predeclared procedure's forms (INC(v), INC(v, n))."""
+        heading = self._heading_of(doc, callee, pos)
+        if heading is not None:
+            return [heading]
+        if not all(sel[0] in ("name", "field") for sel in callee):
+            return []
+        here = members.Context.of("", doc.text, own=True)
+        name = callee[-1][1]
+        if len(callee) == 1:
+            module = oberon.outline(here.tokens)
+            if (module is not None and oberon.find_in_scope(module, name, pos) is None
+                    and members.variable_type(here, name, pos) is None):
+                return PREDECLARED_HEADINGS.get(name, [])
+        elif (len(callee) == 2 and here.imports.get(callee[0][1]) == "SYSTEM"
+                and members.variable_type(here, callee[0][1], pos) is None):
+            return SYSTEM_HEADINGS.get(name, [])
+        return []
 
     def _heading_of(self, doc: Document, callee: list[tuple], pos: tuple[int, int]) -> str | None:
         """The heading of the procedure callee (a designator) names, of

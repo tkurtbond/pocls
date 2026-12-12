@@ -178,6 +178,48 @@ END M."""
         self.assertIsNone(call("P(a) THEN y"))
         self.assertIsNone(call("x := (a + "))
 
+    def test_with_guard(self):
+        text = ("PROCEDURE P(x: T);\n"
+                "BEGIN\n"
+                "  WITH x: M.A DO a1\n"
+                "    IF c THEN WHILE d DO END; a2 END\n"
+                "  | x: B DO b1;\n"
+                "    WITH y: C DO c1 END; b2\n"
+                "  | y: D DO d1\n"
+                "  ELSE e1\n"
+                "  END;\n"
+                "  f1\n"
+                "END P\n")
+        tokens = oberon.tokenize(text)
+        at = {t.text: k for k, t in enumerate(tokens)}
+
+        def guard(word, name="x"):
+            j = oberon.with_guard(tokens, at[word], name)
+            return None if j is None else tokens[j].text + (
+                "." + tokens[j + 2].text if tokens[j + 1].text == "." else "")
+        self.assertEqual(guard("a1"), "M.A")
+        self.assertEqual(guard("a2"), "M.A")
+        self.assertEqual(guard("b1"), "B")
+        self.assertEqual(guard("c1"), "B")
+        self.assertEqual(guard("c1", "y"), "C")
+        self.assertEqual(guard("b2"), "B")
+        self.assertIsNone(guard("b2", "y"))      # after the inner WITH
+        self.assertIsNone(guard("d1"))           # this clause guards y
+        self.assertEqual(guard("d1", "y"), "D")
+        self.assertIsNone(guard("e1"))
+        self.assertIsNone(guard("e1", "y"))      # the ELSE part: no clause
+        self.assertIsNone(guard("f1"))
+
+    def test_in_import_list(self):
+        def at(text):
+            return oberon.in_import_list(oberon.tokenize(text))
+        self.assertTrue(at("MODULE M; IMPORT "))
+        self.assertTrue(at("MODULE M; IMPORT A, "))
+        self.assertTrue(at("MODULE M;\nIMPORT A,\n  S := "))
+        self.assertFalse(at("MODULE M; IMPORT A "))       # an alias's ":=" or a "," next
+        self.assertFalse(at("MODULE M; IMPORT A; VAR x, "))
+        self.assertFalse(at("MODULE M; VAR x := "))
+
     def test_in_code(self):
         self.assertTrue(oberon.in_code("x := y"))
         self.assertTrue(oberon.in_code("x (* c *) "))

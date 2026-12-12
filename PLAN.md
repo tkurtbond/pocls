@@ -688,12 +688,23 @@ Phase C is worth it only if phase B's per-edit cost (a poc run per check
 plus the index) turns out too slow on real projects; phase A's numbers on
 Peaseblossom's own source will say.
 
+**Measured on 2026-12-12** on Peaseblossom's own source (65 modules,
+56,000 lines) with the pocls branch's poc; the numbers and how they
+were taken are in `docs/performance-results.md`. A check after an edit
+costs poc about 0.08 s, well under the 0.3 s pause before it. The
+slowest wait is an importer's check after an interface edit (0.8 s),
+most of it spent writing the interfaces between. Indexing all 65
+modules while idle takes 3.4 to 4.4 s. Phase C is not needed at this
+size.
+
 ## Open questions
 
 - Should the project's indexes be kept on disk, so that a pocls started
   again need not check a big project's modules again? Now they are made
   while idle (since 2026-12-11) or when first needed, and kept while
-  pocls runs.
+  pocls runs. On Peaseblossom's source, indexing every module again
+  after a restart took 3.4 s while idle (`docs/performance-results.md`),
+  so not yet.
 - Should the index (phase B) replace `-show-module` for hover, or keep
   both?
 - Which editors matter beyond Emacs (eglot)? Emacs has no Oberon-2 mode

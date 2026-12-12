@@ -428,8 +428,11 @@ Open, in pocls's use of the index:
   its current text (built 2026-12-11; with a poc that has `-index`):
   an open module's after its check, another's after background
   indexing. Local variables and parameters are left out on purpose.
-  The directories' listings are kept (below, completion). Open: every
-  query reads the modules' texts again, to see whether they changed;
+  The directories' listings are kept (below, completion), and a module
+  that is not open is read again only when its file's modification
+  time, size or inode changes (built 2026-12-12; `poc.file_stamp`: a
+  file changed within the last 2 s has no stamp and is read each time,
+  since a write in the same tick would not show in its time);
 - completion (built 2026-12-11): after `M.` the names in `M`'s
   interface (`poc -show-module`, cached), else the names in scope by
   the scanner (the enclosing procedures' parameters and declarations,

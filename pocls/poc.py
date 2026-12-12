@@ -167,6 +167,19 @@ _listings: dict[str, tuple[int, list[str]]] = {}
 _RECENT = 2_000_000_000
 
 
+def file_stamp(path: str) -> tuple[int, int, int] | None:
+    """What says whether the file at path has changed: its modification
+    time, size and inode; None if it cannot be read or changed too
+    recently for its time to tell (_RECENT)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if time.time_ns() - st.st_mtime_ns < _RECENT:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _listdir(d: str) -> list[str]:
     """d's names, sorted; none if it cannot be read."""
     try:

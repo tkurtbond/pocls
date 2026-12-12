@@ -113,3 +113,23 @@ class Listings(unittest.TestCase):
                 self.assertEqual(poc._listdir(d), ["A.Mod", "B.Mod"])
                 self.assertEqual(listed.call_count, 4)
         self.assertEqual(poc._listdir(d), [])
+
+
+class Stamps(unittest.TestCase):
+    def test_file_stamp(self):
+        """A file's stamp changes with it; none for one changed just now,
+        or one that is not there."""
+        with temporary_directory() as d:
+            path = os.path.join(d, "A.Mod")
+            with open(path, "w") as f:
+                f.write("MODULE A; END A.")
+            self.assertIsNone(poc.file_stamp(path))
+            old = 1_000_000_000_000_000_000
+            os.utime(path, ns=(old, old))
+            first = poc.file_stamp(path)
+            self.assertEqual(first[:2], (old, len("MODULE A; END A.")))
+            with open(path, "a") as f:
+                f.write("\n")
+            os.utime(path, ns=(old, old))
+            self.assertNotEqual(poc.file_stamp(path), first)
+            self.assertIsNone(poc.file_stamp(os.path.join(d, "B.Mod")))

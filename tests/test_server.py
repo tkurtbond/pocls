@@ -772,6 +772,50 @@ class EndToEnd(unittest.TestCase):
             t = next(c for c in symbols[0]["children"] if c["name"] == "T*")
             self.assertEqual(t["range"]["end"], {"line": 2, "character": len("TYPE T* = RECORD a*: INTEGER END")})
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_workspace_symbols_kept(self):
+        """A module that is not open is read again only when its file has
+        changed: one made unreadable, its time and size the same, still
+        has its symbols; one rewritten has its new ones."""
+        half = os.path.join(self.dir, "Half.Mod")
+        old = time.time_ns() - 10 ** 10
+
+        def write(text):
+            with open(half, "w") as f:
+                f.write(text)
+            os.utime(half, ns=(old, old))
+
+        def names():
+            return {s["name"] for s in self.request("workspace/symbol", {"query": ""})
+                    if s["location"]["uri"].endswith("/Half.Mod")}
+
+        write("MODULE Half;\nVAR halfway*: INTEGER;\nEND Half.\n")
+        self.assertEqual(names(), {"Half", "halfway"})
+        os.chmod(half, 0)
+        try:
+            self.assertEqual(names(), {"Half", "halfway"})
+            os.chmod(half, 0o644)
+            write("MODULE Half;\nVAR halves*: INTEGER;\nEND Half.\n")
+            self.assertEqual(names(), {"Half", "halves"})
+            # written just now: its time cannot tell, so it is read
+            with open(half, "w") as f:
+                f.write("MODULE Half;\nVAR halvez*: INTEGER;\nEND Half.\n")
+            self.assertEqual(names(), {"Half", "halvez"})
+            # its time can tell now: kept, though its text is the same
+            os.utime(half, ns=(old, old))
+            self.assertEqual(names(), {"Half", "halvez"})
+            os.chmod(half, 0)
+            self.assertEqual(names(), {"Half", "halvez"})
+            os.chmod(half, 0o644)
+            # open, its editor text; closed unsaved, the file's again
+            uri = Path(half).as_uri()
+            self.open(uri, "MODULE Half;\nVAR edited*: INTEGER;\nEND Half.\n")
+            self.assertEqual(names(), {"Half", "edited"})
+            self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            self.assertEqual(names(), {"Half", "halvez"})
+        finally:
+            os.chmod(half, 0o644)
+
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_outline_fields(self):
         """With the index, each record's fields under the type, variable

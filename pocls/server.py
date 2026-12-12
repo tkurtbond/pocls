@@ -236,7 +236,8 @@ class Server:
         self.warned: set[str] = set()
         self.client_capabilities: dict = {}
         self.requests_sent = 0
-        self.outlines: dict[str, tuple[str, list[dict]]] = {}  # by path: (text, symbols)
+        # by path: (text, its index, symbols, the file's stamp if read)
+        self.outlines: dict[str, tuple] = {}
         # indexing the project's modules that are not open while idle, so
         # that references across them do not wait for it
         self.background_index = True
@@ -1516,13 +1517,23 @@ class Server:
         checked this text, its fields too, and the procedures, constants
         and types declared in procedures (not their variables and
         parameters, one i or x to a procedure). Kept while its text, and
-        whether it has an index, are the same."""
-        text = self.project.text_of(path)
+        whether it has an index, are the same; a module that is not open
+        is read again only when its file's stamp has changed."""
+        kept = self.outlines.get(path)
+        stamp = None
+        if path in self.project.open_texts:
+            text = self.project.open_texts[path]
+        else:
+            stamp = poc.file_stamp(path)
+            if stamp is not None and kept is not None and kept[3] == stamp:
+                text = kept[0]
+            else:
+                text = self.project.text_of(path)
         if text is None:
             return []
         index = self.project.index_of(path, text)
-        kept = self.outlines.get(path)
         if kept is not None and kept[0] == text and kept[1] is index:
+            self.outlines[path] = kept[:3] + (stamp,)
             return kept[2]
         symbols: list[dict] = []
         module = oberon.outline(oberon.tokenize(text))
@@ -1549,7 +1560,7 @@ class Server:
                 symbols += [info(d.name, kind, (d.span.line, d.span.start), (d.span.line, d.span.end),
                                  container)
                             for d, kind, container in _inner_declarations(index, module.name)]
-        self.outlines[path] = (text, index, symbols)
+        self.outlines[path] = (text, index, symbols, stamp)
         return symbols
 
     # -- completion

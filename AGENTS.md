@@ -28,8 +28,8 @@ ID there; cite it in commit messages.
 - `pocls/rpc.py`: Content-Length framing.
 - `tests/`: `unittest`. `make check` runs them all. `test_server.py`
   runs the real server against the real poc and is skipped without one;
-  `POCLS_TEST_POC` names another poc to run, e.g. one with `-index`
-  (`test_index` is skipped without it). Give one with its libraries:
+  `POCLS_TEST_POC` names another poc to run, e.g. 0.19.0, which has
+  no `-index` (`test_index` is skipped without it). Give one with its libraries:
   Peaseblossom's `build/bin/poc`, not `build/stage2/bin/poc`.
 - `tools/measure.py`: not a test; drives pocls on a project as an
   editor would and times each step (`docs/performance-results.md`).
@@ -54,11 +54,12 @@ Run one test file with `python3 -m unittest tests.test_oberon`.
   its main. `PLAN.md` lists what D2 needs.
 - Use poc as a user would, through its command line; pocls must keep
   working with an installed poc of the version it was written against or
-  later (0.19.0 now).
+  later (0.20.0 now; with 0.19.0, which has no `-index`, it works
+  without the name index).
 
 ## What poc does, as pocls relies on it
 
-Found by running poc 0.19.0; if a newer poc changes any of these, the
+Found by running poc 0.19.0, and still so in 0.20.0; if a newer poc changes any of these, the
 tests should catch it.
 
 - Messages go to standard error as `file:line:column: error: message`,

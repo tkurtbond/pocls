@@ -79,8 +79,8 @@ installed `poc`; it changes nothing in poc.
   the text, as completion does. In Emacs, eglot shows it in the echo
   area through eldoc.
 
-With a poc that writes a name index (`poc -help` lists `-index`; poc's
-main, not yet released), pocls asks for one with each check of
+With a poc that writes a name index (`poc -help` lists `-index`; poc
+0.20.0 or later), pocls asks for one with each check of
 an open module and uses it while the text is the one checked:
 
 - **Go to definition** and **hover** are exact: a parameter, a local

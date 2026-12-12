@@ -15,8 +15,7 @@ written for it, and the library's interface is part of the key of each
 module that imports it. Modules with no source found are left to poc as
 well.
 
-A poc whose -help lists -index (Peaseblossom's pocls branch, after
-0.19.0) is asked for its name index with each check; Project.indexes
+A poc whose -help lists -index (poc 0.20.0 or later) is asked for its name index with each check; Project.indexes
 keeps the last one for each module (index.py).
 """
 

@@ -10,7 +10,7 @@ ones leave something worth having.
   Nothing in poc changes. (Done: this directory.)
 - **D2.** Small changes to poc's front end, and a `-index` mode, so
   that poc can say what each name refers to; the server from D1
-  reads the index. (Done; in Peaseblossom's main, not yet released.)
+  reads the index. (Done; released in poc 0.20.0.)
 - **D3.** Possibly: a server written in Oberon-2 that links poc's front
   end and keeps it in memory.
 - **D4.** Possibly: poclso, D1's server rewritten in Oberon-2, still

@@ -52,23 +52,24 @@ SYSTEM_PROCEDURES = frozenset("ADR GET PUT VAL MOVE BIT LSH ROT NEW".split())
 PREDECLARED = (UNIVERSE_TYPES | UNIVERSE_CONSTANTS | UNIVERSE_PROCEDURES
                | SYSTEM_TYPES | SYSTEM_PROCEDURES | {"SYSTEM"})
 # The predeclared procedures' headings, for signature help, the forms of
-# one with optional parameters in order (the Oberon-2 report's 10.3, poc's
-# VAL); the parameters' types are said in words.
+# one with optional parameters in order (the Oberon-2 report's 10.3 as poc
+# 0.19.0 has it: what its messages say each takes, and the types of its
+# results); the parameters' types are said in words.
 PREDECLARED_HEADINGS = {
     "ABS": ["PROCEDURE ABS(x: numeric type): type of x"],
-    "ASH": ["PROCEDURE ASH(x, n: integer type): LONGINT"],
+    "ASH": ["PROCEDURE ASH(x, n: integer type): LONGINT or the type of x, if wider or unsigned"],
     "CAP": ["PROCEDURE CAP(x: CHAR): CHAR"],
     "CHR": ["PROCEDURE CHR(x: integer type): CHAR"],
     "ENTIER": ["PROCEDURE ENTIER(x: real type): LONGINT"],
     "LEN": ["PROCEDURE LEN(v: array): LONGINT",
             "PROCEDURE LEN(v: array; n: integer constant): LONGINT"],
-    "LONG": ["PROCEDURE LONG(x: SHORTINT, INTEGER or REAL): the next larger type"],
+    "LONG": ["PROCEDURE LONG(x: SHORTINT, INTEGER, REAL, HUGEINT or SYSTEM.INTn): a larger type"],
     "MAX": ["PROCEDURE MAX(T: basic type or SET): T or INTEGER"],
     "MIN": ["PROCEDURE MIN(T: basic type or SET): T or INTEGER"],
     "ODD": ["PROCEDURE ODD(x: integer type): BOOLEAN"],
-    "ORD": ["PROCEDURE ORD(x: CHAR): INTEGER"],
-    "SHORT": ["PROCEDURE SHORT(x: LONGINT, INTEGER or LONGREAL): the next smaller type"],
-    "SIZE": ["PROCEDURE SIZE(T: any type): integer type"],
+    "ORD": ["PROCEDURE ORD(x: CHAR or set type): INTEGER, HUGEINT for a SET64"],
+    "SHORT": ["PROCEDURE SHORT(x: LONGINT, INTEGER, LONGREAL, HUGEINT or SYSTEM.INTn): a smaller type"],
+    "SIZE": ["PROCEDURE SIZE(T: any type): INTEGER"],
     "VAL": ["PROCEDURE VAL(T: integer type; x: integer type): T"],
     "ASSERT": ["PROCEDURE ASSERT(x: BOOLEAN)",
                "PROCEDURE ASSERT(x: BOOLEAN; n: integer constant)"],
@@ -86,8 +87,8 @@ PREDECLARED_HEADINGS = {
 SYSTEM_HEADINGS = {
     "ADR": ["PROCEDURE ADR(v: any variable): ADDRESS"],
     "BIT": ["PROCEDURE BIT(a: ADDRESS; n: integer type): BOOLEAN"],
-    "GET": ["PROCEDURE GET(a: ADDRESS; VAR v: basic type)"],
-    "PUT": ["PROCEDURE PUT(a: ADDRESS; x: basic type)"],
+    "GET": ["PROCEDURE GET(a: ADDRESS; VAR v: basic, pointer or procedure type)"],
+    "PUT": ["PROCEDURE PUT(a: ADDRESS; x: basic, pointer or procedure type)"],
     "LSH": ["PROCEDURE LSH(x: integer type or SET; n: integer type): type of x"],
     "ROT": ["PROCEDURE ROT(x: integer type or SET; n: integer type): type of x"],
     "MOVE": ["PROCEDURE MOVE(a0, a1: ADDRESS; n: integer type)"],
@@ -1511,34 +1512,46 @@ class Server:
         fields and type-bound procedures of the record it is, or points
         to; else the names in scope at the position, the innermost first,
         then the imports, poc's own names and the keywords. Nothing in a
-        comment or a string."""
+        comment or a string. Only the names that have the letters of the
+        part of the name already written, in order, in any case: a
+        client's filter, by prefix or by those letters, keeps no more of
+        them. The list is incomplete when names were left out, so that
+        the client asks again when that part gets shorter."""
+        prefix, items = self._completions(params)
+        query = prefix.lower()
+        kept = [i for i in items if _matches(query, i["label"].lower())]
+        return {"isIncomplete": len(kept) < len(items), "items": kept}
+
+    def _completions(self, params: dict) -> tuple[str, list[dict]]:
+        """The part of a name written before the position, and every
+        completion there."""
         doc = self.documents.get(params["textDocument"]["uri"])
         if doc is None:
-            return []
+            return "", []
         lines = doc.lines()
         line = params["position"]["line"]
         if not 0 <= line < len(lines):
-            return []
+            return "", []
         char = positions.client_to_char(lines[line], params["position"]["character"], self.encoding)
         before = lines[line][:char]
         if not oberon.in_code("\n".join(lines[:line] + [before])):
-            return []
+            return "", []
         m = _COMPLETED.search(before)
         prefix = m.group(2)
         if prefix[:1].isdigit():
-            return []
+            return "", []
         upto = "\n".join(lines[:line] + [before[:m.start(2)]])
         if m.group(1) is None and oberon.in_import_list(oberon.tokenize(upto)):
-            return self._modules_to_import(doc, prefix)
+            return prefix, self._modules_to_import(doc, prefix)
         if m.group(1) is None:
             if _ends_in_dot(before[:m.start(2)]):
-                return self._members(doc, upto, (line, m.start(2)))  # "a[i].", "\n  ."
-            return self._names_in_scope(doc, (line, m.start(2)))
+                return prefix, self._members(doc, upto, (line, m.start(2)))  # "a[i].", "\n  ."
+            return prefix, self._names_in_scope(doc, (line, m.start(2)))
         qualifier = m.group(1)
         imports = self._imports(doc)
         if not _ends_in_dot(before[:m.start(1)]) and qualifier in imports:
-            return self._names_exported(imports[qualifier].module, doc)
-        return self._members(doc, upto, (line, m.start(2)))
+            return prefix, self._names_exported(imports[qualifier].module, doc)
+        return prefix, self._members(doc, upto, (line, m.start(2)))
 
     def _members(self, doc: Document, text: str, pos: tuple[int, int]) -> list[dict]:
         """The fields and type-bound procedures of what text, the text up

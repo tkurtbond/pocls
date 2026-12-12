@@ -1,6 +1,10 @@
+import os
 import unittest
+from unittest import mock
 
 from pocls import poc
+
+from .helpers import temporary_directory
 
 OUTPUT = """\
 Main.Mod:5:10: error: undeclared identifier: y
@@ -85,3 +89,27 @@ class Output(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Listings(unittest.TestCase):
+    def test_kept_while_unchanged(self):
+        """A directory is listed again only when it has changed, and a
+        listing made just after a change is not kept."""
+        with temporary_directory() as d:
+            open(os.path.join(d, "A.Mod"), "w").close()
+            old = 1_000_000_000_000_000_000
+            os.utime(d, ns=(old, old))
+            real = os.listdir
+            with mock.patch("os.listdir", side_effect=real) as listed:
+                self.assertEqual(poc._listdir(d), ["A.Mod"])
+                self.assertEqual(poc._listdir(d), ["A.Mod"])
+                self.assertEqual(listed.call_count, 1)
+                open(os.path.join(d, "B.Mod"), "w").close()
+                self.assertEqual(poc._listdir(d), ["A.Mod", "B.Mod"])
+                self.assertEqual(poc._listdir(d), ["A.Mod", "B.Mod"])
+                self.assertEqual(listed.call_count, 3)
+                os.utime(d, ns=(old, old))
+                self.assertEqual(poc._listdir(d), ["A.Mod", "B.Mod"])
+                self.assertEqual(poc._listdir(d), ["A.Mod", "B.Mod"])
+                self.assertEqual(listed.call_count, 4)
+        self.assertEqual(poc._listdir(d), [])

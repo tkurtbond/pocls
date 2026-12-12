@@ -63,7 +63,9 @@ installed `poc`; it changes nothing in poc.
   the import path); elsewhere the names in scope at the position, the
   innermost first: the enclosing procedures' parameters and
   declarations, the module's, the imported modules, poc's predeclared
-  names and the keywords. None in a comment or a string. It comes from
+  names and the keywords. None in a comment or a string, and only those
+  with the letters of the part already written, in order, in any case
+  (`cal` gives `countAll` and `CARDINAL`). It comes from
   pocls's scanner, so it works while the text is half typed. In Emacs,
   `completion-at-point` (`C-M-i`).
 - **Signature help**: while the arguments of a call are typed, the

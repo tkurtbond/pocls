@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 
 from pocls.rpc import Connection
-from pocls.server import _inner_declarations, file_watchers
+from pocls.server import (
+    PREDECLARED_HEADINGS, SYSTEM_HEADINGS, SYSTEM_PROCEDURES,
+    UNIVERSE_PROCEDURES, _inner_declarations, file_watchers)
 
 from .helpers import ROOT, temporary_directory
 
@@ -109,6 +111,14 @@ PROCEDURE (b: Box) Draw*(): INTEGER; BEGIN RETURN b.Draw^() + 1 END Draw;
 BEGIN NEW(b); n := b.Draw(); b.x := 2
 END Fill.
 """
+
+
+class Headings(unittest.TestCase):
+    def test_every_predeclared_procedure(self):
+        """Signature help has a heading for each predeclared procedure,
+        and none for anything else."""
+        self.assertEqual(set(PREDECLARED_HEADINGS), UNIVERSE_PROCEDURES)
+        self.assertEqual(set(SYSTEM_HEADINGS), SYSTEM_PROCEDURES)
 
 
 class Watchers(unittest.TestCase):
@@ -819,19 +829,19 @@ class EndToEnd(unittest.TestCase):
             column = text.splitlines()[line].index(word) + len(word) + offset
             return {i["label"]: i for i in self.request("textDocument/completion", {
                 "textDocument": {"uri": self.main_uri},
-                "position": {"line": line, "character": column}})}
+                "position": {"line": line, "character": column}})["items"]}
 
         lib = complete(9, "L.")
         self.assertEqual(set(lib), {"max", "T", "count", "P"})
         self.assertEqual((lib["max"]["kind"], lib["max"]["detail"]), (21, "CONST max* = 10"))
         self.assertEqual((lib["T"]["kind"], lib["P"]["kind"], lib["count"]["kind"]), (22, 3, 6))
         self.assertEqual(lib["P"]["detail"], "PROCEDURE P*(x: INTEGER): INTEGER")
-        self.assertEqual(set(complete(12, "L.m")), set(lib))
+        self.assertEqual(set(complete(12, "L.m")), {"max"})     # the part written
         self.assertEqual(complete(12, "(* L."), {})
         system = complete(12, "SYSTEM.")
         self.assertTrue({"ADR", "INT32", "VAL"} <= set(system), system)
         # in Sum: its parameters and locals first, then the module's names
-        inside = complete(9, "RETURN ", -1)
+        inside = complete(9, "RETURN ")
         for name, kind, rank in (("a", 6, "0"), ("s", 6, "0"), ("inner", 6, "0"),
                                  ("limit", 21, "1"), ("n", 6, "1"), ("Sum", 3, "1"),
                                  ("L", 9, "2"), ("INTEGER", 7, "3"), ("WHILE", 14, "4")):
@@ -964,11 +974,11 @@ class EndToEnd(unittest.TestCase):
                 "position": {"line": line, "character": column}})
 
         def labels(line, word):
-            return {i["label"] for i in at("completion", line, word)}
+            return {i["label"] for i in at("completion", line, word)["items"]}
 
         fields = {"f", "next", "S", "Put"}
         self.assertEqual(labels(7, "."), fields)
-        self.assertEqual(labels(7, ".next.n"), fields)
+        self.assertEqual(labels(7, ".next.n"), {"next"})
         self.assertEqual(labels(8, "."), fields)
         self.assertEqual(labels(10, "a[1]."), fields)
         self.assertEqual(labels(10, "a[1].S."), fields)   # a field, not SYSTEM
@@ -976,7 +986,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((help["signatures"][0]["label"], help["activeParameter"]),
                          ("PROCEDURE (p: R) Put(k, m: INTEGER)", 1))
         # the "n" does not join the "r." above it: names in scope
-        self.assertTrue({"n", "r", "a"} <= labels(12, "  n"))
+        self.assertIn("n", labels(12, "  n"))
+        self.assertNotIn("r", labels(12, "  n"))
 
     def test_completion_import(self):
         """In the IMPORT list, the modules that can be imported, but the
@@ -989,7 +1000,7 @@ class EndToEnd(unittest.TestCase):
             column = text.splitlines()[1].index(word) + len(word)
             return {i["label"]: i for i in self.request("textDocument/completion", {
                 "textDocument": {"uri": self.main_uri},
-                "position": {"line": 1, "character": column}})}
+                "position": {"line": 1, "character": column}})["items"]}
 
         after = complete("Lib, ")
         self.assertIn("SYSTEM", after)
@@ -1001,6 +1012,31 @@ class EndToEnd(unittest.TestCase):
         self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
                                                "contentChanges": [{"text": text}]})
         self.assertEqual(complete("A := Lib")["Lib"]["kind"], 9)
+
+    def test_completion_filtered(self):
+        """Only the names with the letters written, in order, in any case;
+        the list incomplete when some were left out."""
+        text = ("MODULE Main;\n"
+                "VAR countAll, total, Counter: INTEGER;\n"
+                "BEGIN\n"
+                "  cal := \n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+
+        def complete(column):
+            return self.request("textDocument/completion", {
+                "textDocument": {"uri": self.main_uri},
+                "position": {"line": 3, "character": column}})
+
+        written = complete(5)                     # "cal"
+        self.assertTrue(written["isIncomplete"])
+        self.assertEqual({i["label"] for i in written["items"]}, {"countAll", "CARDINAL"})
+        self.assertEqual({i["label"] for i in complete(3)["items"]} & {"countAll", "total", "Counter"},
+                         {"countAll", "Counter"})  # "c"
+        every = complete(9)                       # after ":= "
+        self.assertFalse(every["isIncomplete"])
+        self.assertTrue({"countAll", "total", "Counter", "WHILE"} <= {i["label"] for i in every["items"]})
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_rename_across_project(self):

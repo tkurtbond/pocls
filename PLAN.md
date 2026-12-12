@@ -428,7 +428,8 @@ Open, in pocls's use of the index:
   its current text (built 2026-12-11; with a poc that has `-index`):
   an open module's after its check, another's after background
   indexing. Local variables and parameters are left out on purpose.
-  Open: every query reads and lists the project's directories again;
+  The directories' listings are kept (below, completion). Open: every
+  query reads the modules' texts again, to see whether they changed;
 - completion (built 2026-12-11): after `M.` the names in `M`'s
   interface (`poc -show-module`, cached), else the names in scope by
   the scanner (the enclosing procedures' parameters and declarations,
@@ -445,9 +446,13 @@ Open, in pocls's use of the index:
   `F().f` is not Oberon-2, report 8.1, and poc rejects it.) The
   designator may span lines (`r\n  .next.`, `a[i,\n  j].`), but a
   name never joins a `.` at the end of the line above it, a `.` left
-  while editing. Open: the client filters, so every name in scope is
-  sent each time; the IMPORT list's modules are
-  listed from the directories with each request;
+  while editing. Only the names with the letters of the part already
+  written, in order, in any case, are sent, the list marked incomplete
+  when some were left out (built 2026-12-11), so a client's own
+  filter, by prefix or by those letters, loses none. A directory's
+  listing (for the IMPORT list and the project's modules) is kept
+  while its modification time is the same and was not within 2 s of
+  the listing (built 2026-12-11);
 - signature help (built 2026-12-11): inside a call's arguments, the
   called procedure's heading with the current parameter marked, by
   text: the callee from the scanner's outline, an imported module's
@@ -457,9 +462,13 @@ Open, in pocls's use of the index:
   from a table in `server.py`, one signature for each of its forms.
   The callee may span lines as completion's designator does, but it
   ends on the line of its `(` (a call's result is never called:
-  `F()()` is not Oberon-2). Open: the predeclared
-  procedures' parameter types are said in words, not checked against
-  poc's;
+  `F()()` is not Oberon-2). The predeclared procedures' headings were
+  checked against poc 0.19.0 (2026-12-11), by what its messages say
+  each takes and the types its results have: `ASH`, `LONG`, `SHORT`,
+  `ORD` (of a set too), `SIZE` (an `INTEGER`), `SYSTEM.GET` and
+  `SYSTEM.PUT` were corrected, and a test keeps the table's names the
+  predeclared procedures'. Open: their parameter types are said in
+  words, and a later poc's changes would not be noticed;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the

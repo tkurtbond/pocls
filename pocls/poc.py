@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 
 from . import index as name_index
@@ -155,11 +156,33 @@ def _file_hash(path: str) -> str | None:
         return None
 
 
+# Directory listings, each with the directory's modification time when
+# it was listed: completion in an IMPORT list and every query of the
+# project's modules list the same directories again and again.
+_listings: dict[str, tuple[int, list[str]]] = {}
+
+# A listing made this soon after its directory changed is not kept: a
+# file added within the same tick of a coarse clock would not change the
+# time (ns).
+_RECENT = 2_000_000_000
+
+
 def _listdir(d: str) -> list[str]:
+    """d's names, sorted; none if it cannot be read."""
     try:
-        return sorted(os.listdir(d))
+        mtime = os.stat(d).st_mtime_ns
+        kept = _listings.get(d)
+        if kept is not None and kept[0] == mtime:
+            return kept[1]
+        names = sorted(os.listdir(d))
     except OSError:
+        _listings.pop(d, None)
         return []
+    if time.time_ns() - mtime >= _RECENT:
+        _listings[d] = (mtime, names)
+    else:
+        _listings.pop(d, None)
+    return names
 
 
 def _poc_stamp(poc: str) -> str:
@@ -602,11 +625,7 @@ class Project:
             if d in seen:
                 continue
             seen.add(d)
-            try:
-                names = sorted(os.listdir(d))
-            except OSError:
-                continue
-            for name in names:
+            for name in _listdir(d):
                 path = os.path.join(d, name)
                 if name.endswith(SOURCE_SUFFIXES) and os.path.isfile(path):
                     found.setdefault(path, None)

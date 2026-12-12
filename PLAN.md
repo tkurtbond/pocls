@@ -875,12 +875,15 @@ could also become an end-to-end test).
 
 ##### D4.1c. Write down what the tests read besides LSP
 
-Open. Add a section "What the tests read" to `AGENTS.md`. It lists the
-log lines the tests parse, with their exact form (`HH:MM:SS checked PATH
-in N s (interfaces: ...)`, `unchanged`, `indexing`, `indexed`), and
-the cache layout (`<key>/sym/M.sym`, `<key>/scratch-PID`,
-`modules.json`). A change to any of them is then a change to the
-specification, for both servers.
+Done (2026-12-12). `AGENTS.md` has a section "What the tests read
+besides LSP". It lists how the tests start a server (`--log`, the
+initialization options and settings they give), the log lines they
+parse, with their exact form (`HH:MM:SS checked PATH in N.NN s
+(interfaces: ...)`, `unchanged`, `indexing`, `indexed`), and the cache
+layout (`KEY/sym/M.sym`, `KEY/scratch-PID`, the `.Def` files), and
+what the tests don't read but servers sharing the cache must agree on
+(`KEY`, `modules.json`). A change to any of them is then a change to
+the specification, for both servers.
 
 ##### D4.1d. Port tracking
 

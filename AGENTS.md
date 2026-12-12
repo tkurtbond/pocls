@@ -42,6 +42,48 @@ ID there; cite it in commit messages.
 
 Run one test file with `python3 -m unittest tests.test_oberon`.
 
+## What the tests read besides LSP
+
+`test_server.py` reads a server's log and cache as well as its messages,
+so these are part of what it specifies, for pocls and for poclso (D4),
+which must write them the same way. Change one only together with the
+tests, as a change to the specification.
+
+- **How it is started**: the command, then `--log FILE`. In
+  `initialize`, `initializationOptions` gives `cacheDir`, `poc` and
+  `debounceMs` (and settings such as `indexInBackground`); later
+  settings come in `workspace/didChangeConfiguration` under `pocls`
+  (`strict`, `arguments`).
+- **The log**: one line a message, `HH:MM:SS message`. The tests look
+  for these messages, by the words in them or by splitting the line on
+  spaces (the path is the third field):
+  - `checked PATH in N.NN s (interfaces: A.Mod, B.Mod)`, or
+    `(interfaces: none)`; `unchanged PATH in ...` instead of `checked`
+    for a check skipped because nothing it reads changed. The
+    interfaces are the file names of the modules written for that
+    check.
+  - `indexing N module(s) while idle`
+  - `indexed PATH while idle in N.NN s`, then ` (no index)` when poc
+    wrote none
+  - `indexing PATH for a request`
+- **The cache**, under `cacheDir`:
+  - `KEY/`, one directory for each project and set of poc arguments;
+    `KEY` is 16 hexadecimal digits (the tests use any name).
+  - `KEY/sym/M.sym`: the interfaces written, read by poc; the tests
+    write and change files there as another server sharing the cache
+    would.
+  - `KEY/scratch-PID`: the running server's scratch directory, gone
+    when it exits (also on SIGTERM); one whose process is gone, under
+    any `KEY`, is removed by the next server to start.
+  - `M.Def`, somewhere under `cacheDir`: a library module's interface,
+    read-only, which definition goes to.
+
+Not read by the tests, but shared by every server using the cache
+(D4.0e), so also kept the same: how `KEY` is made, `KEY/modules.json`
+(version 1: the poc's stamp, and for each module the key of what its
+interface was written from and the hash of its `.sym`), and
+`KEY/interfaces/` for the `.Def` files.
+
 ## Rules
 
 - **Python standard library only**, Python 3.9 or later: no pygls, no

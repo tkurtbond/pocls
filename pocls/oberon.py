@@ -700,3 +700,228 @@ def word_at(line: str, column: int) -> Word | None:
     if after and not line[end:].lstrip().startswith(".."):
         return Word(name, after.group(1), start, end, on_qualifier=True)
     return Word(None, name, start, end)
+
+
+# ---------------------------------------------------------------------------
+# Types, for completion after "x.": records, their fields and type-bound
+# procedures, by text
+
+
+def declared(tokens: list[Token]) -> dict[str, tuple[str, int]]:
+    """The types and variables tokens declares, each as (TYPE or VAR, the
+    index where its type starts): the first declaration of each name, so a
+    module's own before those inside its procedures."""
+    out: dict[str, tuple[str, int]] = {}
+    n = len(tokens)
+    section = None
+    depth = records = 0
+    prev = None
+    k = 0
+    while k < n:
+        t = tokens[k]
+        text = t.text
+        if text in ("(", "[", "{"):
+            depth += 1
+        elif text in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif is_keyword(t, "RECORD"):
+            records += 1
+        elif is_keyword(t, "END") and records:
+            records -= 1
+        elif depth == 0 and records == 0 and is_keyword(t) and text in (
+                "CONST", "TYPE", "VAR", "PROCEDURE", "BEGIN", "END", "IMPORT"):
+            section = text if text in ("CONST", "TYPE", "VAR") else None
+        elif (section in ("TYPE", "VAR") and depth == 0 and records == 0 and is_name(t)
+              and prev in (";", section, ",")):
+            j = k + 1
+            if j < n and tokens[j].text in ("*", "-"):
+                j += 1
+            if section == "TYPE" and j < n and tokens[j].text == "=":
+                out.setdefault(text, ("TYPE", j + 1))
+            elif section == "VAR":
+                names = [text]
+                while j + 1 < n and tokens[j].text == "," and is_name(tokens[j + 1]):
+                    names.append(tokens[j + 1].text)
+                    j += 2
+                    if j < n and tokens[j].text in ("*", "-"):
+                        j += 1
+                if j < n and tokens[j].text == ":":
+                    for name in names:
+                        out.setdefault(name, ("VAR", j + 1))
+                    k = j
+                    prev = ":"
+                    k += 1
+                    continue
+        prev = text
+        k += 1
+    return out
+
+
+def type_start(tokens: list[Token], k: int) -> int | None:
+    """tokens[k] names a variable, a field or a parameter: the index where
+    its type starts, after the ":" that ends its list of names."""
+    n = len(tokens)
+    j = k + 1
+    while j < n and (tokens[j].text in (",", "*", "-") or is_name(tokens[j])):
+        j += 1
+    return j + 1 if j < n and tokens[j].text == ":" else None
+
+
+def qualident(tokens: list[Token], j: int) -> tuple[str | None, str, int] | None:
+    """The (qualifier, name, index after it) of the name at j: "M.T" or
+    "T"."""
+    n = len(tokens)
+    if not (j < n and is_name(tokens[j])):
+        return None
+    if j + 2 < n and tokens[j + 1].text == "." and is_name(tokens[j + 2]):
+        return tokens[j].text, tokens[j + 2].text, j + 3
+    return None, tokens[j].text, j + 1
+
+
+@dataclass
+class Field:
+    name: str
+    exported: bool
+    type_start: int     # index of its type's first token
+    text: str           # "f*: T"
+
+
+def record_fields(tokens: list[Token], j: int) -> tuple[int | None, list[Field]]:
+    """tokens[j] is RECORD: the index of its base type's name, if it has
+    one, and its fields."""
+    n = len(tokens)
+    k = j + 1
+    base = None
+    if k < n and tokens[k].text == "(":
+        base = k + 1
+        k = _skip_group(tokens, k)
+    fields: list[Field] = []
+    while k < n and not is_keyword(tokens[k], "END"):
+        if tokens[k].text == ";":
+            k += 1
+            continue
+        names = []
+        while k < n and (is_name(tokens[k]) or tokens[k].text in (",", "*", "-")):
+            if is_name(tokens[k]):
+                mark = tokens[k + 1].text if k + 1 < n and tokens[k + 1].text in ("*", "-") else ""
+                names.append((tokens[k].text, mark))
+            k += 1
+        if not (k < n and tokens[k].text == ":"):
+            break   # being written
+        start = k + 1
+        end = _type_end(tokens, start)
+        typ = _type_text(tokens, start)
+        for name, mark in names:
+            fields.append(Field(name, bool(mark), start, "%s%s: %s" % (name, mark, typ)))
+        k = end
+    return base, fields
+
+
+@dataclass
+class Bound:
+    name: str
+    exported: bool
+    heading: str
+
+
+def type_bound(tokens: list[Token], receivers: set[str]) -> list[Bound]:
+    """The type-bound procedures whose receiver's type is one of
+    receivers: their bodies' headings, or else their forward ones."""
+    out: dict[str, Bound] = {}
+    n = len(tokens)
+    for k in range(n):
+        if not is_keyword(tokens[k], "PROCEDURE"):
+            continue
+        j = k + 1
+        if j < n and tokens[j].text == "^":
+            j += 1
+        if not (j < n and tokens[j].text == "("):
+            continue
+        end = _skip_group(tokens, j)
+        receiver = [t.text for t in tokens[j + 1:end - 1] if is_name(t)]
+        if not (len(receiver) >= 2 and receiver[-1] in receivers and end < n and is_name(tokens[end])):
+            continue
+        name = tokens[end]
+        exported = end + 1 < n and tokens[end + 1].text in ("*", "-")
+        depth = 0
+        h = end + 1
+        while h < n:
+            if tokens[h].text == "(":
+                depth += 1
+            elif tokens[h].text == ")":
+                depth -= 1
+            elif depth == 0 and (tokens[h].text == ";" or is_keyword(tokens[h])):
+                break
+            h += 1
+        out.setdefault(name.text, Bound(name.text, exported, _text_of(tokens, k, h)))
+    return list(out.values())
+
+
+def designator(tokens: list[Token]) -> list[tuple] | None:
+    """tokens end with the "." of "x.f[i]^.": the designator before it as
+    ("name", x), then selectors ("field", f), ("index", how many
+    indexes), ("deref",), ("guard", qualifier or None, name). None when
+    what is before the "." is not a designator."""
+    if not tokens or tokens[-1].text != ".":
+        return None
+    out: list[tuple] = []
+    i = len(tokens) - 2
+    while i >= 0:
+        t = tokens[i]
+        if is_name(t):
+            if i >= 1 and tokens[i - 1].text == ".":
+                out.append(("field", t.text))
+                i -= 2
+                continue
+            out.append(("name", t.text))
+            return out[::-1]
+        if t.text == "^":
+            out.append(("deref",))
+            i -= 1
+            continue
+        if t.text in ("]", ")"):
+            opener = "[" if t.text == "]" else "("
+            depth = 0
+            commas = 0
+            j = i
+            while j >= 0:
+                if tokens[j].text == t.text:
+                    depth += 1
+                elif tokens[j].text == opener:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif tokens[j].text == "," and depth == 1:
+                    commas += 1
+                j -= 1
+            if j < 1:
+                return None
+            if opener == "[":
+                out.append(("index", commas + 1))
+            else:
+                q = qualident(tokens, j + 1)
+                if q is None or q[2] != i:
+                    return None
+                out.append(("guard", q[0], q[1]))
+            i = j - 1
+            continue
+        return None
+    return None
+
+
+def array_dimensions(tokens: list[Token], j: int) -> tuple[int, int] | None:
+    """tokens[j] is ARRAY: how many indexes it takes, and the index of its
+    element type, after OF."""
+    n = len(tokens)
+    k = j + 1
+    dims = 1
+    depth = 0
+    while k < n and not (depth == 0 and is_keyword(tokens[k], "OF")):
+        if tokens[k].text in ("(", "["):
+            depth += 1
+        elif tokens[k].text in (")", "]"):
+            depth -= 1
+        elif tokens[k].text == "," and depth == 0:
+            dims += 1
+        k += 1
+    return (dims, k + 1) if k < n else None

@@ -406,11 +406,16 @@ Open, in pocls's use of the index:
   interface (`poc -show-module`, cached), else the names in scope by
   the scanner (the enclosing procedures' parameters and declarations,
   the module's, the imports, poc's predeclared names, the keywords),
-  never waiting on a check. Open: nothing after `x.` for a record's
-  fields or type-bound procedures (the scanner does not know `x`'s
-  type, and the index is only for checked text); module names in the
-  IMPORT list are not offered; the client filters, so every name in
-  scope is sent each time;
+  never waiting on a check. After `x.` (with selectors: fields, `^`,
+  indexes, type guards) the fields and type-bound procedures of `x`'s
+  record and its base types, by text (`members.py`): the type of `x`
+  from its declaration, type names followed through the module and the
+  interfaces of those it imports. Open: a `WITH` guard's type is not
+  used (`x.` in `WITH x: T DO` gives `x`'s declared type's members); a
+  procedure's result (`F().`) gives nothing; the designator is read
+  from its line alone; module names in the IMPORT list are not
+  offered; the client filters, so every name in scope is sent each
+  time;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the

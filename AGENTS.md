@@ -14,6 +14,9 @@ phase C, a server in Oberon-2 linking poc's front end.
   cache (`Project`).
 - `pocls/oberon.py`: a scanner, not a parser: module header, outline,
   word at a position. It must never fail on half-typed text.
+- `pocls/members.py`: for completion after `x.`, the type of `x` and
+  its record's fields and type-bound procedures, by text, through the
+  interfaces of imported modules.
 - `pocls/positions.py`: columns: poc's (1-based bytes), pocls's (0-based
   characters), the client's (utf-8 or utf-16, agreed at initialize).
 - `pocls/index.py`: reads poc's name index (`poc -check -index`, in

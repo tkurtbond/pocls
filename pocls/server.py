@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from . import __version__, oberon, poc, positions
+from . import __version__, members, oberon, poc, positions
 from . import index as name_index
 from .rpc import Connection
 
@@ -1228,11 +1228,11 @@ class Server:
     # -- completion
 
     def on_textDocument_completion(self, params: dict):
-        """After "M." the names M exports; else the names in scope at the
-        position, the innermost first, then the imports, poc's own names
-        and the keywords. Nothing in a comment or a string, nor after
-        "x." for anything but an imported module (a record's fields are
-        not known to the scanner)."""
+        """After "M." the names M exports; after "x." (or "x.f[i]^.") the
+        fields and type-bound procedures of the record it is, or points
+        to; else the names in scope at the position, the innermost first,
+        then the imports, poc's own names and the keywords. Nothing in a
+        comment or a string."""
         doc = self.documents.get(params["textDocument"]["uri"])
         if doc is None:
             return []
@@ -1255,9 +1255,50 @@ class Server:
         qualifier = m.group(1)
         dot = before[:m.start(1)].rstrip()
         imports = self._imports(doc)
-        if (dot.endswith(".") and not dot.endswith("..")) or qualifier not in imports:
-            return []   # a field
-        return self._names_exported(imports[qualifier].module, doc)
+        if not (dot.endswith(".") and not dot.endswith("..")) and qualifier in imports:
+            return self._names_exported(imports[qualifier].module, doc)
+        return self._members(doc, before[:m.start(2)], (line, m.start(2)))
+
+    def _members(self, doc: Document, text: str, pos: tuple[int, int]) -> list[dict]:
+        """The fields and type-bound procedures of what text, the line up
+        to the position, ends with, before its ".": a variable or a
+        parameter, with selectors. Only the line: a "." left on a line
+        above while editing would join it."""
+        found = oberon.designator(oberon.tokenize(text))
+        if found is None:
+            return []
+        here = members.Context.of("", doc.text, own=True)
+        loaded: dict[str, members.Context | None] = {}
+
+        def load(module: str) -> members.Context | None:
+            if module not in loaded:
+                shown = self.project.show_module(module, doc.path)
+                if shown is None:
+                    source = self._module_source(module, doc)
+                    shown = self.project.text_of(source) if source else None
+                loaded[module] = members.Context.of(module, shown, own=False) if shown else None
+            return loaded[module]
+
+        resolver = members.Resolver(load)
+        record = resolver.record(resolver.designator_type(found, here, pos))
+        if record is None:
+            return []
+        return [_item(m.name, 5 if m.is_field else 2, m.detail) for m in resolver.members(record)]
+        at = {(t.line, t.column): k for k, t in enumerate(here.tokens)}
+        for scope in reversed(oberon.scopes_at(module, pos)):
+            sym = next((c for c in scope.children if c.name == name), None)
+            if sym is not None:
+                if sym.kind != oberon.VARIABLE_KIND or sym.name_start not in at:
+                    return None
+                j = oberon.type_start(here.tokens, at[sym.name_start])
+                return members.Type(here.tokens, j, here) if j is not None else None
+            if scope.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND):
+                for pname, decl in oberon.parameters(scope.detail):
+                    if pname == name:
+                        tokens = oberon.tokenize(decl)
+                        colon = next((k for k, t in enumerate(tokens) if t.text == ":"), None)
+                        return members.Type(tokens, colon + 1, here) if colon is not None else None
+        return None
 
     def _names_exported(self, module: str, doc: Document) -> list[dict]:
         if module == "SYSTEM":

@@ -498,7 +498,8 @@ class EndToEnd(unittest.TestCase):
         text = ("MODULE Main;\n"
                 "IMPORT L := Lib, SYSTEM;\n"
                 "CONST limit = 3;\n"
-                "VAR n: INTEGER;\n"
+                "TYPE Rec = RECORD f: INTEGER; t: L.T END;\n"
+                "VAR n: INTEGER; r: Rec;\n"
                 "PROCEDURE (VAR r: Rec) Hidden; END Hidden;\n"
                 "PROCEDURE Sum(VAR a, b: INTEGER; s: ARRAY OF CHAR): INTEGER;\n"
                 "  VAR inner: INTEGER;\n"
@@ -507,6 +508,7 @@ class EndToEnd(unittest.TestCase):
                 "END Sum;\n"
                 "BEGIN\n"
                 "  n := L.m (* L. *) + SYSTEM.\n"
+                "  r.t.a := r.f\n"
                 "END Main.\n")
         self.open(self.main_uri, text)
         self.diagnostics(self.main_uri)
@@ -517,17 +519,17 @@ class EndToEnd(unittest.TestCase):
                 "textDocument": {"uri": self.main_uri},
                 "position": {"line": line, "character": column}})}
 
-        lib = complete(8, "L.")
+        lib = complete(9, "L.")
         self.assertEqual(set(lib), {"max", "T", "count", "P"})
         self.assertEqual((lib["max"]["kind"], lib["max"]["detail"]), (21, "CONST max* = 10"))
         self.assertEqual((lib["T"]["kind"], lib["P"]["kind"], lib["count"]["kind"]), (22, 3, 6))
         self.assertEqual(lib["P"]["detail"], "PROCEDURE P*(x: INTEGER): INTEGER")
-        self.assertEqual(set(complete(11, "L.m")), set(lib))
-        self.assertEqual(complete(11, "(* L."), {})
-        system = complete(11, "SYSTEM.")
+        self.assertEqual(set(complete(12, "L.m")), set(lib))
+        self.assertEqual(complete(12, "(* L."), {})
+        system = complete(12, "SYSTEM.")
         self.assertTrue({"ADR", "INT32", "VAL"} <= set(system), system)
         # in Sum: its parameters and locals first, then the module's names
-        inside = complete(8, "RETURN ", -1)
+        inside = complete(9, "RETURN ", -1)
         for name, kind, rank in (("a", 6, "0"), ("s", 6, "0"), ("inner", 6, "0"),
                                  ("limit", 21, "1"), ("n", 6, "1"), ("Sum", 3, "1"),
                                  ("L", 9, "2"), ("INTEGER", 7, "3"), ("WHILE", 14, "4")):
@@ -535,10 +537,16 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(inside["b"]["detail"], "VAR b: INTEGER\n(* a parameter of Sum *)")
         self.assertNotIn("Hidden", inside)  # bound to a type
         # in the module's body, Sum's names are not in scope
-        body = complete(11, "n := ", -1)
+        body = complete(12, "n := ", -1)
         self.assertNotIn("inner", body)
         self.assertNotIn("a", body)
         self.assertIn("limit", body)
+        # a record's fields, and those of Lib's T, from Lib's interface
+        self.assertEqual({k: v["kind"] for k, v in complete(13, "r.").items()},
+                         {"f": 5, "t": 5, "Hidden": 2})
+        self.assertEqual(complete(13, "r.t.")["a"]["detail"], "a*: INTEGER")
+        self.assertEqual(set(complete(13, "r.t.")), {"a"})
+        self.assertEqual(set(complete(13, "r.t.a")), {"a"})  # part of the name written
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_rename_across_project(self):

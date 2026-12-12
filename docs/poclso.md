@@ -133,16 +133,82 @@ podoc and pogemini too):
 - **An accessor API that makes handlers readable**, which is the hard
   part of the design. pocls's handlers are full of
   `params["textDocument"]["uri"]` and `params.get("x") or {}`. In
-  Oberon each of those is a type test. Something like
-  `Json.Str(params, "textDocument.uri", default)`,
-  `Json.Int(p, "position.line", -1)`, `Json.Obj(...)`, each returning
-  a default for a missing key or a value of the wrong type, keeps the
-  handlers near their present length. Without it they would grow
-  three-fold.
+  Oberon each of those is a type test; without accessors the handlers
+  would grow three-fold. polibfyaml's `Fyaml` (below) has an accessor
+  API that has been tried, and poJson should follow it:
+  - A required and an optional form for each type, with the value and
+    an error in `VAR` parameters and a `BOOLEAN` result:
+    `o.StringField(key, VAR s, VAR err)` and
+    `o.StringFieldOr(key, default, VAR s, VAR err)`. Since `OR` stops
+    at the first failure, one condition checks all of a handler's
+    parameters, and `err` is the first failure:
+    ```oberon
+    IF ~td.StringField("uri", uri, err) OR ~pos.IntegerField("line", line, err) THEN
+      ReplyError(id, InvalidParams, err.msg^); RETURN
+    END;
+    ```
+  - A default stands in only for a missing key, and in poJson for
+    `null` too: clients send `"rootUri": null` and
+    `"initializationOptions": null`, which pocls's `.get("x") or {}`
+    treats as missing. A value of the wrong type is an error, not the
+    default; otherwise a client's mistake passes unseen.
+  - Paths are JSON Pointers (RFC 6901), as `Fyaml`'s `ByPath("/a/0/b")`
+    is: `p.ByPath("/textDocument/position")`. They take array indices
+    and keys with dots, which a dotted path such as
+    `"textDocument.uri"` cannot.
+  - An error carries the path of the value concerned, so a -32602 reply
+    reads `/textDocument/position/line: not an integer`.
+  - Names say the Oberon type returned (`IntegerField`,
+    `LongIntField`), as `Fyaml`'s do. Under `-O2` and `-OC` the same
+    name is a different size, so poJson is either built for one size
+    model or names sizes that do not depend on it.
+  - **No accessor halts on data.** `Fyaml` halts with an `ASSERT` when
+    a node is of the wrong kind (`IntegerValue` on a mapping), counting
+    that as the programmer's mistake. Everything in an LSP message
+    comes from the client, and a trap ends the server (see "No
+    exceptions" under Risks), so in poJson every accessor returns an
+    error instead.
 - Builders for replies: `Json.NewObject()`, `Put(o, "key", v)`,
   `PutStr`, `PutInt`, `PutBool`, `Append(a, v)`.
 
 Size: about 800 to 1,200 lines with tests.
+
+#### What polibfyaml teaches
+
+`~/Repos/Oberon/polibfyaml` binds libfyaml, a YAML 1.2 parser and
+emitter in C, for poc. Its API, in `src/Fyaml.Mod`, gives poJson more
+than the accessors above:
+
+- Iteration without closures: `n.Items(it); WHILE it.Next(item) DO ...
+  END` and `n.Pairs(it)` with `it.Next(key, value)`, over a record
+  the caller owns, with nothing allocated. A `done` flag keeps a
+  `Next` after the end from starting again at the first item.
+- Strings that may hold 0X: a JSON string can contain `\u0000`, as a
+  YAML scalar can contain `"\0"`. `Fyaml` gives a length
+  (`ScalarLen`) beside its 0X-terminated `String`. poJson needs the
+  same unless its strings are ropes. `ScalarInto(VAR ARRAY)` copies
+  into the caller's buffer without allocating.
+- Numbers converted in a fixed 64-character buffer (`Text`), not on
+  the heap.
+- An `Error` record with a kind, file, line, column, path and a
+  `file:line:column: error: text` message.
+
+Two things not to take:
+
+- Quoted text read as a number (`'8080'` as 8080) is right for YAML,
+  but JSON's values have types, and poJson should keep to them.
+- `Document`/`Close`, generation counts and orphan nodes exist because
+  libfyaml's tree is in C's memory. poJson's values are on Oberon's
+  heap and need none of them.
+
+polibfyaml could parse and write JSON itself, since libfyaml reads
+JSON (YAML 1.2 includes it) and writes it (`emitModeJson`). It is not
+the right base for poclso: it adds a C library to install beside poc,
+ties poclso to `-OC`, parses each message into a C document that must
+be closed, rejects duplicate keys, which JSON allows, and makes
+replies awkward to build (`CreateScalar` and a style per value). It is
+more use as the model for poJson's API and as a second parser to check
+poJson's tests against.
 
 ### The LSP layer: to write, small
 
@@ -390,7 +456,7 @@ libraries and in Oberon's verbosity, not in finding out what to do.
   or failed `ASSERT` ends the server, and the editor loses diagnostics
   until it restarts it. Mitigations:
   - Write handlers in a defensive style: every JSON access goes
-    through the accessors with defaults, and nothing indexes an array
+    through the accessors, which never halt, and nothing indexes an array
     without a test. Keep `ASSERT` for what poclso itself guarantees.
   - Make the editor restart a dead server. eglot doesn't do that by
     itself, so a line in `oberon-pocls.el` would.
@@ -437,7 +503,7 @@ libraries and in Oberon's verbosity, not in finding out what to do.
 | Maps keyed by strings | `dict` | RopeTables | exists |
 | Sets of names | `frozenset` | RopeTables (or a sorted array) | exists |
 | Sorted search | `bisect` | ~30 lines | to write |
-| JSON | `json` | poJson (from `PdJson`'s writer, AWFY's parser) | to write |
+| JSON | `json` | poJson (from `PdJson`'s writer, AWFY's parser, `Fyaml`'s accessors) | to write |
 | Framing, dispatch | `rpc.py` | poclso | to write |
 | `file://` URIs | `urllib.parse` | small module (from `GeminiUrls`' coding) | to write |
 | Child processes | `subprocess.run` | `UnixProcesses` + cwd, time limit, `RunCapture` | exists, to extend |

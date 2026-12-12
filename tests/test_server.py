@@ -997,6 +997,15 @@ class EndToEnd(unittest.TestCase):
         error = self.request_error("workspace/executeCommand",
                                    across(self.lib_uri, at(LIB, 1, "max"), "top", preview=True))
         self.assertIn("errors in Main.Mod", error["message"])
+        # names Main does not have: its error does not matter
+        for line, word, new in ((3, "count", "total"), (3, "count", "n"), (2, "a", "b")):
+            answer = self.request("workspace/executeCommand",
+                                  across(self.lib_uri, at(LIB, line, word), new, preview=True))
+            self.assertEqual([m["uri"] for m in answer["modules"]], [self.lib_uri])
+        # a field's new name that Main has (n): Main may declare it in an extension
+        error = self.request_error("workspace/executeCommand",
+                                   across(self.lib_uri, at(LIB, 2, "a"), "n", preview=True))
+        self.assertIn("errors in Main.Mod", error["message"])
         fixed = MAIN.replace("n := undeclared", "n := 0")
         self.open(self.main_uri, fixed)
         self.settle(self.main_uri)

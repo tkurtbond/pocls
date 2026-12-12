@@ -122,7 +122,9 @@ an open module and uses it while the text is the one checked:
   `workspace/applyEdit`, to be confirmed when the editor can ask
   (`changeAnnotations`, `needsConfirmation`), and refuses it if
   `expect`, the `places` of a preview, no longer holds. It is refused
-  when a module that may name it has errors or does not parse, for a
+  when a module that may name it has errors or does not parse (one
+  whose text has neither the name nor, for a field or type-bound
+  procedure, the new name, cannot, and is passed over), for a
   name declared in a library or a module whose source pocls does not
   find, for a type-bound procedure that overrides one of those, and for
   a new name the modules that declare it already have, or a member's

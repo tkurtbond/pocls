@@ -1245,7 +1245,15 @@ class Server:
             if decl.kind in ("field", "method") and decl.record and "." not in decl.record:
                 records.add((oberon.parse_header(idx.tokens()).name, decl.record))
         places: dict = {}
+        # A module whose text has neither name can neither name the target
+        # nor declare a member that would clash: it needs no index, and its
+        # errors, if any, do not matter here. (A comment is not a token,
+        # and a string's text has its quotes.)
+        names = {first.name, new} if members else {first.name}
         for path in users:
+            text = self.project.text_of(path)
+            if text is not None and names.isdisjoint(t.text for t in oberon.tokenize(text)):
+                continue
             idx = self._project_index(path)
             if idx is None:
                 raise RequestFailed("poc has no index of %s (does it parse?)" % os.path.basename(path))

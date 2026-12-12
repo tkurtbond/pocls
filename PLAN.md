@@ -396,8 +396,13 @@ Open, in pocls's use of the index:
   lists the modules and the places in each, asks, then has pocls apply
   it with eglot's own confirmation off. The modules that can name the
   target are checked while idle beforehand (above), or, those not
-  reached yet, when it is asked for. Open: a module with errors that imports the declaring module
-  stops it, even when it does not name the target; a new name is
+  reached yet, when it is asked for. A module whose text has neither the
+  target's name nor, for a member, the new name (an identifier token,
+  by the scanner) is passed over before its index is needed (built
+  2026-12-11): it can neither name the target nor declare a member that
+  clashes, so its errors no longer stop the rename; before, any module
+  with errors that imported the declaring module did. Open: one with
+  errors that has either name still stops it; a new name is
   checked against the declaring modules' text, the members their
   records' base types have (below), the members declared by the
   modules that name the target, and (built 2026-12-11) the members of

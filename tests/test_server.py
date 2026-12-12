@@ -113,6 +113,10 @@ END Fill.
 @unittest.skipUnless(shutil.which(POC), "no poc")
 class EndToEnd(unittest.TestCase):
     def setUp(self):
+        self.begin()
+
+    def begin(self, **options):
+        """A project of Lib and Main, and pocls started on it with options."""
         self.tmp = temporary_directory()
         self.dir = os.path.join(self.tmp.name, "project")
         os.mkdir(self.dir)
@@ -121,9 +125,9 @@ class EndToEnd(unittest.TestCase):
                 f.write(text)
         self.main_uri = Path(self.dir, "Main.Mod").as_uri()
         self.lib_uri = Path(self.dir, "Lib.Mod").as_uri()
-        self.start()
+        self.start(**options)
 
-    def start(self):
+    def start(self, **options):
         env = dict(os.environ, POC_IMPORT_PATH="")
         self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "pocls"),
                                       "--log", os.path.join(self.tmp.name, "log")],
@@ -137,7 +141,7 @@ class EndToEnd(unittest.TestCase):
                              "workspace": {"applyEdit": True, "workspaceEdit": {
                                  "documentChanges": True, "changeAnnotationSupport": {}}}},
             "initializationOptions": {"cacheDir": os.path.join(self.tmp.name, "cache"),
-                                      "debounceMs": 50, "poc": shutil.which(POC)}})
+                                      "debounceMs": 50, "poc": shutil.which(POC), **options}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
         self.notify("initialized", {})
 
@@ -491,6 +495,52 @@ class EndToEnd(unittest.TestCase):
         if "poc-index 1\n" not in said.stdout:
             self.assertIn("Plain.Mod", across(2, "Draw", "Area"))
             self.assertIsInstance(across(2, "Draw", "Paint"), dict)
+
+    def log_lines(self, word):
+        with open(os.path.join(self.tmp.name, "log"), encoding="utf-8") as f:
+            return [line for line in f if word in line]
+
+    @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
+    def test_background_index(self):
+        """While idle, the project's modules that are not open are indexed,
+        so that references across them need no check; not when the
+        setting says no."""
+        main = os.path.join(self.dir, "Main.Mod")
+        deadline = time.monotonic() + 60
+        while not self.log_lines("indexed %s while idle" % main):
+            self.assertLess(time.monotonic(), deadline, "Main.Mod not indexed")
+            time.sleep(0.1)
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+        found = self.request("textDocument/references", {
+            "textDocument": {"uri": self.lib_uri}, "position": {"line": 1, "character": 6},
+            "context": {"includeDeclaration": False}})
+        self.assertEqual([loc["uri"] for loc in found], [self.main_uri])
+        self.assertEqual(self.log_lines("for a request"), [])
+        # turned off: nothing indexed while idle, the request does it
+        self.stop()
+        self.tmp.cleanup()
+        self.begin(indexInBackground=False)
+        time.sleep(1)
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+        found = self.request("textDocument/references", {
+            "textDocument": {"uri": self.lib_uri}, "position": {"line": 1, "character": 6},
+            "context": {"includeDeclaration": False}})
+        self.assertEqual([loc["uri"] for loc in found], [self.main_uri])
+        self.assertEqual(self.log_lines("while idle"), [])
+        main = os.path.join(self.dir, "Main.Mod")
+        self.assertEqual(len(self.log_lines("indexing %s for a request" % main)), 1)
+
+    @unittest.skipIf(HAS_INDEX, "poc writes a name index")
+    def test_no_background_index(self):
+        """With a poc that writes no name index, nothing is done while idle."""
+        self.open(self.lib_uri, LIB)
+        self.settle(self.lib_uri)
+        for _ in range(3):
+            self.request("textDocument/hover", {"textDocument": {"uri": self.lib_uri},
+                                                "position": {"line": 1, "character": 6}})
+        self.assertEqual(self.log_lines("while idle"), [])
 
     @unittest.skipUnless(HAS_INDEX, "poc writes no name index")
     def test_project(self):

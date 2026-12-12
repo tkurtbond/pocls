@@ -153,6 +153,11 @@ class Server:
         self.client_capabilities: dict = {}
         self.requests_sent = 0
         self.outlines: dict[str, tuple[str, list[dict]]] = {}  # by path: (text, symbols)
+        # indexing the project's modules that are not open while idle, so
+        # that references across them do not wait for it
+        self.background_index = True
+        self.warm_needed = False         # the project's modules to be listed again
+        self.warm_queue: list[str] = []  # those still to index
 
     # -- output
 
@@ -187,6 +192,8 @@ class Server:
             timeout = None
             if self.deadline is not None:
                 timeout = max(0.0, self.deadline - time.monotonic())
+            elif self._warming():
+                timeout = 0.0   # a message first, if one is waiting
             try:
                 message = self.conn.read_message(timeout)
             except EOFError:
@@ -203,6 +210,8 @@ class Server:
                     continue
             if self.deadline is not None and time.monotonic() >= self.deadline:
                 self.run_checks()
+            elif self.deadline is None and self._warming():
+                self.warm_step()
 
     def dispatch(self, message: dict) -> None:
         method = message.get("method")
@@ -276,6 +285,8 @@ class Server:
         s.arguments = [a for a in s.arguments if a != "-strict"]
         s.timeout = float(merged.get("timeout") or 60)
         self.debounce = float(merged.get("debounceMs", 300)) / 1000.0
+        self.background_index = bool(merged.get("indexInBackground", True))
+        self.warm_needed = True
         cache = merged.get("cacheDir")
         if cache:
             cache_root = absolute(cache)
@@ -364,6 +375,7 @@ class Server:
         self.documents[doc.uri] = doc
         self.project.open_texts[path] = doc.text
         self.project.forget_check(path)  # its messages were taken away at its close
+        self.warm_needed = True          # its directory's modules, maybe new
         # The other open modules saw the file; if the editor's text is the
         # same, opening it changes nothing for them. (Unless another source
         # of the module comes before it on their search path: Project.locate
@@ -397,6 +409,7 @@ class Server:
         if uri in self.pending:
             self.pending.remove(uri)
         self.publish(uri, [])
+        self.warm_needed = True   # its file, now the project's text
         if not self._same_as_file(doc.path, doc.text):
             self.schedule(None)  # the others see the file again, not the editor's text
 
@@ -419,6 +432,41 @@ class Server:
             order += [u for u in self.documents if u not in order]
         self.pending = order
         self.deadline = time.monotonic() + (0.0 if at_once else self.debounce)
+
+    def _warming(self) -> bool:
+        """Whether there is indexing to do while idle."""
+        return (self.background_index and self.initialized and not self.shutdown_requested
+                and self.project is not None and self.project.has_index
+                and (self.warm_needed or bool(self.warm_queue)))
+
+    def warm_step(self) -> None:
+        """One step of indexing while idle: listing the project's modules
+        not open whose index is not of their text, or indexing one of
+        them, one check; a message is read between steps."""
+        if self.warm_needed:
+            self.warm_needed = False
+            queue = []
+            for path in self.project.sources():
+                if path in self.project.open_texts:
+                    continue
+                text = self.project.text_of(path)
+                if text is not None and self.project.index_of(path, text) is None:
+                    queue.append(path)
+            self.warm_queue = queue
+            if queue:
+                self.log("indexing %d module(s) while idle" % len(queue))
+            return
+        path = self.warm_queue.pop(0)
+        if path in self.project.open_texts:
+            return   # opened since: checked as the documents are
+        started = time.monotonic()
+        try:
+            found = self.project.index_for(path)
+        except Exception:
+            self.log(traceback.format_exc())
+            return
+        self.log("indexed %s while idle in %.2f s%s" % (
+            path, time.monotonic() - started, "" if found is not None else " (no index)"))
 
     def run_checks(self) -> None:
         self.deadline = None
@@ -794,6 +842,9 @@ class Server:
         doc = self.documents.get(self.uri_of(path))
         if doc is not None and doc.path == path:
             return self._index(doc)
+        text = self.project.text_of(path)
+        if text is not None and self.project.index_of(path, text) is None:
+            self.log("indexing %s for a request" % path)
         return self.project.index_for(path)
 
     def _declaration_location(self, target, doc: Document):

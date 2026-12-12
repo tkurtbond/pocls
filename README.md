@@ -87,8 +87,11 @@ an open module and uses it while the text is the one checked:
   procedures, across the project's modules that can name them: those
   that import the module, directly or through others, in the root
   directory, the directories of the open modules and on the import path.
-  pocls checks those that are not open the first time it needs them
-  (one `poc -check -index` each), and again only when they change.
+  pocls checks those that are not open (one `poc -check -index` each)
+  while the editor is idle, after it starts and when a module is opened
+  or closed, and again only when they change; one it has not reached
+  yet is checked when a request needs it. A request that comes while
+  one is being checked waits for that run only.
 - **Outline**: a procedure, the module and a record end where poc says
   they do.
 - **Document highlights**: each place in the module naming the same
@@ -156,6 +159,7 @@ Settings can be given in three places, each overriding the one before:
 | `strict`     | `false`            | check the open modules with `-strict`            |
 | `debounceMs` | `300`              | how long typing must pause before a check        |
 | `timeout`    | `60`               | seconds a poc run may take                       |
+| `indexInBackground` | `true`      | check the project's modules that are not open while idle, for references and rename (with a poc that has `-index`) |
 | `cacheDir`   | `~/.cache/pocls`   | where interfaces are written (`$XDG_CACHE_HOME/pocls` when set) |
 
 `strict` reports each of poc's extensions to the report (variable

@@ -356,10 +356,18 @@ Open:
   works without it as before.
 
 Open, in pocls's use of the index:
-- references across the project check each of its modules that can
-  name the target and is not open, the first time, one poc run each,
-  while the editor waits; a big project may want them checked in the
-  background;
+- references across the project (built 2026-12-11) no longer wait for
+  each module that is not open to be checked the first time: while
+  idle, pocls lists the project's modules (`Project.sources`) whose
+  index is not of their text and checks them one at a time
+  (`Server.warm_step`, between messages), after the settings are read
+  and each time a module is opened or closed; the setting
+  `indexInBackground` (default true) turns it off. A request that comes
+  during a run waits for that one run. Open: a module changed on disk
+  by something other than the editor is checked again only at the next
+  open or close, or when a request needs it; the indexes are not kept
+  on disk, so a pocls started again checks the project again (below,
+  "Open questions");
 - hover describes a declaration from its text (`oberon.declaration_text`,
   a guess by the scanner from where the index puts the name);
 - rename is refused for an exported name, an import, and a parameter of
@@ -381,9 +389,9 @@ Open, in pocls's use of the index:
   `workspace/applyEdit`, annotated `needsConfirmation`. In Emacs,
   `oberon-pocls.el`'s `oberon-pocls-rename-across-project` (`C-c C-r`)
   lists the modules and the places in each, asks, then has pocls apply
-  it with eglot's own confirmation off. Open: it checks every module
-  that can name the target, one poc run each the first time, while the
-  editor waits; a module with errors that imports the declaring module
+  it with eglot's own confirmation off. The modules that can name the
+  target are checked while idle beforehand (above), or, those not
+  reached yet, when it is asked for. Open: a module with errors that imports the declaring module
   stops it, even when it does not name the target; a new name is
   checked against the declaring modules' text, the members their
   records' base types have (below), the members declared by the
@@ -625,10 +633,10 @@ Peaseblossom's own source will say.
 
 ## Open questions
 
-- Should the project's indexes be made in the background and kept on
-  disk, so that the first references across a big project do not wait
-  for poc to check each module? Now they are made when first needed and
-  kept while pocls runs.
+- Should the project's indexes be kept on disk, so that a pocls started
+  again need not check a big project's modules again? Now they are made
+  while idle (since 2026-12-11) or when first needed, and kept while
+  pocls runs.
 - Should the index (phase B) replace `-show-module` for hover, or keep
   both?
 - Which editors matter beyond Emacs (eglot)? Emacs has no Oberon-2 mode

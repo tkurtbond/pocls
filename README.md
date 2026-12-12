@@ -53,8 +53,9 @@ installed `poc`; it changes nothing in poc.
   from its interface (`SYSTEM.`'s too); after `x.`, where `x` is a
   variable or a parameter of a record type or a pointer to one, its
   fields and type-bound procedures, its base types' included, also after
-  selectors (`x.next^.box.`, `a[i, j].`, `s(Box).`), and inside `WITH
-  x: T DO` those of `T`; in the IMPORT list, the modules that can be
+  selectors (`x.next^.box.`, `a[i, j].`, `s(Box).`), on one line or
+  several (but a name does not join a `.` left at the end of the line
+  above it), and inside `WITH x: T DO` those of `T`; in the IMPORT list, the modules that can be
   imported (the libraries', and those in the module's directory and on
   the import path); elsewhere the names in scope at the position, the
   innermost first: the enclosing procedures' parameters and

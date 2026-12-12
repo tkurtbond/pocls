@@ -1293,25 +1293,24 @@ class Server:
         prefix = m.group(2)
         if prefix[:1].isdigit():
             return []
-        if m.group(1) is None and oberon.in_import_list(
-                oberon.tokenize("\n".join(lines[:line] + [before[:m.start(2)]]))):
+        upto = "\n".join(lines[:line] + [before[:m.start(2)]])
+        if m.group(1) is None and oberon.in_import_list(oberon.tokenize(upto)):
             return self._modules_to_import(doc, prefix)
         if m.group(1) is None:
-            if before[:m.start(2)].rstrip().endswith(".") and not before[:m.start(2)].rstrip().endswith(".."):
-                return []   # a field, after something not a name
+            if _ends_in_dot(before[:m.start(2)]):
+                return self._members(doc, upto, (line, m.start(2)))  # "a[i].", "\n  ."
             return self._names_in_scope(doc, (line, m.start(2)))
         qualifier = m.group(1)
-        dot = before[:m.start(1)].rstrip()
         imports = self._imports(doc)
-        if not (dot.endswith(".") and not dot.endswith("..")) and qualifier in imports:
+        if not _ends_in_dot(before[:m.start(1)]) and qualifier in imports:
             return self._names_exported(imports[qualifier].module, doc)
-        return self._members(doc, before[:m.start(2)], (line, m.start(2)))
+        return self._members(doc, upto, (line, m.start(2)))
 
     def _members(self, doc: Document, text: str, pos: tuple[int, int]) -> list[dict]:
-        """The fields and type-bound procedures of what text, the line up
+        """The fields and type-bound procedures of what text, the text up
         to the position, ends with, before its ".": a variable or a
-        parameter, with selectors. Only the line: a "." left on a line
-        above while editing would join it."""
+        parameter, with selectors, over lines as oberon.designator reads
+        it."""
         found = oberon.designator(oberon.tokenize(text))
         if found is None:
             return []
@@ -1519,6 +1518,12 @@ _COMPLETION_KIND = {oberon.MODULE_KIND: 9, oberon.CLASS_KIND: 7, oberon.METHOD_K
 
 # The text before the position: a qualifier and its "." if any, then the
 # start of the name being written.
+def _ends_in_dot(text: str) -> bool:
+    """text ends with a "." (spaces after it), not with "..": a selector's."""
+    text = text.rstrip()
+    return text.endswith(".") and not text.endswith("..")
+
+
 _COMPLETED = re.compile(r"(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z0-9_]*)$")
 
 

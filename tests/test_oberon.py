@@ -177,6 +177,13 @@ END M."""
         self.assertIsNone(call("P(a); x := 1"))
         self.assertIsNone(call("P(a) THEN y"))
         self.assertIsNone(call("x := (a + "))
+        # the callee over lines, but ending on the line of its "("
+        self.assertEqual(call("x := r\n  .Put(a,\n  b"), ([("name", "r"), ("field", "Put")], 1))
+        self.assertEqual(call("M.\n  P(a"), ([("name", "P")], 0))
+        self.assertEqual(call("b.Draw^(x"), ([("name", "b"), ("field", "Draw")], 0))
+        self.assertIsNone(call("x := P\n  (a"))
+        self.assertIsNone(call("x := b.Draw^\n  (a"))
+        self.assertIsNone(call("x :=\n  (a + "))
 
     def test_with_guard(self):
         text = ("PROCEDURE P(x: T);\n"

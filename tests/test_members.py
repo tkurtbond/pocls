@@ -56,6 +56,12 @@ class Members(unittest.TestCase):
         self.assertEqual(d("x."), [("name", "x")])
         self.assertIsNone(d("(a + b)."))
         self.assertIsNone(d("x"))
+        # over lines, but a name does not join a "." at the end of the line above
+        self.assertEqual(d("SYSTEM.\n  r."), [("name", "r")])
+        self.assertEqual(d("a.\nb.c."), [("name", "b"), ("field", "c")])
+        self.assertEqual(d("x\n  .f\n  .g."), [("name", "x"), ("field", "f"), ("field", "g")])
+        self.assertEqual(d("a[i,\n  j]\n  ^."), [("name", "a"), ("index", 2), ("deref",)])
+        self.assertEqual(d("s(\n  M.T)."), [("name", "s"), ("guard", "M", "T")])
 
     def test_members(self):
         # its own fields, the base's exported ones, the procedures bound to

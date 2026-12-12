@@ -634,6 +634,48 @@ class EndToEnd(unittest.TestCase):
                          "PROCEDURE (q: Q) Put(k: INTEGER)")
         self.assertEqual(help_at(10, "HALT(")["signatures"][0]["label"], "PROCEDURE HALT")
 
+    def test_across_lines(self):
+        """Completion and signature help read a designator over lines,
+        but a "." left at the end of the line above is not joined; after
+        an index, the element's members."""
+        text = ("MODULE Main;\n"
+                "IMPORT S := SYSTEM;\n"
+                "TYPE R = POINTER TO RECORD f: INTEGER; next, S: R END;\n"
+                "VAR r: R; a: ARRAY 3 OF R; n: INTEGER;\n"
+                "PROCEDURE (p: R) Put(k, m: INTEGER); END Put;\n"
+                "BEGIN\n"
+                "  r\n"
+                "    .next.next\n"
+                "    .Put(1,\n"
+                "         n);\n"
+                "  n := a[1].S.f;\n"
+                "  r.\n"
+                "  n := 1\n"
+                "END Main.\n")
+        self.open(self.main_uri, text)
+        self.settle(self.main_uri)
+
+        def at(method, line, word):
+            column = text.splitlines()[line].index(word) + len(word)
+            return self.request("textDocument/" + method, {
+                "textDocument": {"uri": self.main_uri},
+                "position": {"line": line, "character": column}})
+
+        def labels(line, word):
+            return {i["label"] for i in at("completion", line, word)}
+
+        fields = {"f", "next", "S", "Put"}
+        self.assertEqual(labels(7, "."), fields)
+        self.assertEqual(labels(7, ".next.n"), fields)
+        self.assertEqual(labels(8, "."), fields)
+        self.assertEqual(labels(10, "a[1]."), fields)
+        self.assertEqual(labels(10, "a[1].S."), fields)   # a field, not SYSTEM
+        help = at("signatureHelp", 9, "n")
+        self.assertEqual((help["signatures"][0]["label"], help["activeParameter"]),
+                         ("PROCEDURE (p: R) Put(k, m: INTEGER)", 1))
+        # the "n" does not join the "r." above it: names in scope
+        self.assertTrue({"n", "r", "a"} <= labels(12, "  n"))
+
     def test_completion_import(self):
         """In the IMPORT list, the modules that can be imported, but the
         module itself and those it imports already."""

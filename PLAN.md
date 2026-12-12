@@ -415,9 +415,11 @@ Open, in pocls's use of the index:
   would find (libraries' `.owner`s, sources in the module's directory
   and on the import path, `.sym`s on the import path, `SYSTEM`), but
   the module and those it imports. (A call's result has no selectors:
-  `F().f` is not Oberon-2, report 8.1, and poc rejects it.) Open: the
-  designator is read from its line alone; the client filters, so
-  every name in scope is sent each time; the IMPORT list's modules are
+  `F().f` is not Oberon-2, report 8.1, and poc rejects it.) The
+  designator may span lines (`r\n  .next.`, `a[i,\n  j].`), but a
+  name never joins a `.` at the end of the line above it, a `.` left
+  while editing. Open: the client filters, so every name in scope is
+  sent each time; the IMPORT list's modules are
   listed from the directories with each request;
 - signature help (built 2026-12-11): inside a call's arguments, the
   called procedure's heading with the current parameter marked, by
@@ -426,8 +428,9 @@ Open, in pocls's use of the index:
   `members.py` (a `WITH` guard's type used), a variable or field of a
   procedure type, or a predeclared procedure (`INC`, `SYSTEM.MOVE`),
   from a table in `server.py`, one signature for each of its forms.
-  Open: the callee is read from the line of its `(` alone (a call's
-  result is never called: `F()()` is not Oberon-2); the predeclared
+  The callee may span lines as completion's designator does, but it
+  ends on the line of its `(` (a call's result is never called:
+  `F()()` is not Oberon-2). Open: the predeclared
   procedures' parameter types are said in words, not checked against
   poc's;
 - definition of a member of a module that is not open finds it by text

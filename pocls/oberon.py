@@ -688,7 +688,8 @@ def open_call(tokens: list[Token]) -> tuple[list[tuple], int] | None:
     """tokens end inside the arguments of a call, "P(a, b": the called
     designator (as designator gives it, a super call's "^" left out) and
     how many arguments are before the position's (here 1). The callee
-    is read from the line of its "(" alone."""
+    may span lines, as designator reads it, but it ends on the line of
+    its "("."""
     depth = 0
     commas = 0
     k = len(tokens) - 1
@@ -714,12 +715,11 @@ def open_call(tokens: list[Token]) -> tuple[list[tuple], int] | None:
     if k < 1:
         return None
     line = tokens[k].line
-    a = k
-    while a > 0 and tokens[a - 1].line == line:
-        a -= 1
-    callee = tokens[a:k]
-    if callee and callee[-1].text == "^":
+    callee = tokens[:k]
+    if callee[-1].text == "^":
         callee = callee[:-1]
+    if not callee or callee[-1].end_line != line:
+        return None
     dot = Token("symbol", ".", line, 0, line, 0)
     found = designator(callee + [dot])
     return (found, commas) if found is not None else None
@@ -994,7 +994,11 @@ def designator(tokens: list[Token]) -> list[tuple] | None:
     """tokens end with the "." of "x.f[i]^.": the designator before it as
     ("name", x), then selectors ("field", f), ("index", how many
     indexes), ("deref",), ("guard", qualifier or None, name). None when
-    what is before the "." is not a designator."""
+    what is before the "." is not a designator.
+
+    The designator may span lines, but a name never joins a "." at the
+    end of the line above it: that is a "." left while editing, and the
+    name begins the designator ("SYSTEM.\n  r." is r's)."""
     if not tokens or tokens[-1].text != ".":
         return None
     out: list[tuple] = []
@@ -1002,7 +1006,7 @@ def designator(tokens: list[Token]) -> list[tuple] | None:
     while i >= 0:
         t = tokens[i]
         if is_name(t):
-            if i >= 1 and tokens[i - 1].text == ".":
+            if i >= 1 and tokens[i - 1].text == "." and tokens[i - 1].end_line == t.line:
                 out.append(("field", t.text))
                 i -= 2
                 continue

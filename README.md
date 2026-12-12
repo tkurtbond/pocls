@@ -7,7 +7,7 @@ Peaseblossom Oberon-2 compiler, to check the modules being edited, so an
 editor shows poc's own errors as you type, and it reads the interfaces of
 imported modules from poc.
 
-This is the first of the three phases in `PLAN.md`: a wrapper that runs
+This is D1, the first stage in `PLAN.md`: a wrapper that runs
 poc. It needs only Python 3.9 or later (no other packages) and an
 installed `poc`; it changes nothing in poc.
 

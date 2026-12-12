@@ -1,6 +1,6 @@
 # pocls performance results
 
-PLAN.md says phase C (a native server) is worth it only if phase B's
+PLAN.md says D3 (a native server) is worth it only if D2's
 per-edit cost (a poc run per check, plus the index) is too slow on real
 projects. These are the numbers that decide that.
 
@@ -74,7 +74,7 @@ checks.
 - **Requests that use the indexes are fast** (0.03 s or less), once the
   indexes exist. The first workspace-symbol request takes 0.38 s,
   because it reads every module's text.
-- **Phase C is not needed at this size.** A native server would save
+- **D3 is not needed at this size.** A native server would save
   poc's start-up and re-reading of interfaces, but the per-edit cost is
   already well under the pause before a check.
 - **Keeping the indexes on disk** (an open question in PLAN.md) would
@@ -160,4 +160,4 @@ script 10.35 s and 7.11 s.
   25 s while idle is still not something anyone waits for.
 - **Memory stays modest**: 253 MB at the peak with 436 modules indexed,
   against 192 MB for 65.
-- **Phase C is not needed at this size either.**
+- **D3 is not needed at this size either.**

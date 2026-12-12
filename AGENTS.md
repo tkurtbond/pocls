@@ -2,9 +2,12 @@
 
 pocls is a language server (LSP) for Oberon-2 built on `poc`, the
 Peaseblossom Oberon-2 compiler (`~/Repos/Oberon/Peaseblossom`). `PLAN.md`
-is the plan: phase A, a wrapper that runs poc (this code), then phase B,
-changes to poc that let it say what each name refers to, then possibly
-phase C, a server in Oberon-2 linking poc's front end.
+is the plan, numbered as Ropes's is (D for development, E for
+enhancements, B for bug fixes): D1, a wrapper that runs poc (this code),
+then D2, changes to poc that let it say what each name refers to, then
+possibly D3, a server in Oberon-2 linking poc's front end, or D4,
+poclso, this server rewritten in Oberon-2. Each open item has its own
+ID there; cite it in commit messages.
 
 ## Layout and tests
 
@@ -44,11 +47,11 @@ Run one test file with `python3 -m unittest tests.test_oberon`.
   removed when it exits, also on SIGTERM or SIGHUP; one left by a pocls
   that was killed outright is removed by the next pocls that starts.
 - **Do not change Peaseblossom from here without asking.** Changes to poc
-  (phase B) are made in that repository under its own rules: its
+  (D2) are made in that repository under its own rules: its
   `AGENTS.md`, checked on its build hosts before a commit and measured on
   the VAX/VMS guest, because poc must stay as fast and as small there as
   it is now. They are made on a `pocls` branch in Peaseblossom, never on
-  its main. `PLAN.md` lists what phase B needs.
+  its main. `PLAN.md` lists what D2 needs.
 - Use poc as a user would, through its command line; pocls must keep
   working with an installed poc of the version it was written against or
   later (0.19.0 now).
@@ -97,4 +100,4 @@ tests should catch it.
 - One parse error can give many messages (a missing `;` gave nine), and a
   parse error stops the semantic check. Semantic errors do not stop it.
 - poc does not record what a name refers to, nor where a procedure ends;
-  hence the scanner, and phase B.
+  hence the scanner, and D2.

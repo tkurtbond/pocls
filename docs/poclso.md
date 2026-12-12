@@ -3,7 +3,7 @@
 An analysis, written 2026-12-12, of rewriting pocls in Oberon-2, built
 with poc, as **poclso**. The rewrite does the same job pocls does: it
 runs poc through its command line and reads poc's messages, interfaces
-and name index. It is **not** phase C of `PLAN.md`, which links poc's
+and name index. It is **not** D3 of `PLAN.md`, which links poc's
 front end into the server. This report covers what the rewrite takes,
 what it would gain, what could go wrong, and which libraries exist or
 would have to be written.
@@ -28,7 +28,7 @@ would have to be written.
   (pocls peaked at 253 MB on pofltk); a server that can keep reading
   the editor while poc runs and cancel a check an edit has made stale;
   a large real program to test poc and the libraries; and the JSON,
-  LSP and process layers that phase C would need anyway.
+  LSP and process layers that D3 would need anyway.
 - **What it won't gain:** speed where it matters. A check is poc's time
   (about 0.08 s per check on Peaseblossom's source,
   `docs/performance-results.md`), not Python's.
@@ -159,8 +159,8 @@ Size: about 800 to 1,200 lines with tests.
   but it is tied to Gemini's rules. Lift that code into a small,
   general `FileUris` module (about 100 lines).
 
-This layer, with the JSON library, is shared with phase C, should phase
-C come. It is the part of poclso that is not thrown away either way.
+This layer, with the JSON library, is shared with D3, should D3
+come. It is the part of poclso that is not thrown away either way.
 
 ### Processes and files: pounix (exists; needs additions)
 
@@ -308,7 +308,7 @@ fail. Start with pocls's single loop and add tasks afterwards.
 | Paths | pounix or small library | 150-200 |
 | SHA-256 | new small library (with `PdSha1`) | 200 |
 | bisect on integer arrays | Ropes or poclso | 30 |
-| Framing, dispatch, URIs | poclso (shareable with phase C) | 350 |
+| Framing, dispatch, URIs | poclso (shareable with D3) | 350 |
 | positions | poclso | 100 |
 | scanner (`oberon.py`) | poclso | 2,500-3,500 |
 | poc runner, cache, messages (`poc.py`) | poclso | 1,800-2,500 |
@@ -367,8 +367,8 @@ libraries and in Oberon's verbosity, not in finding out what to do.
   and library bugs by being real programs. A long-running server
   stresses what they don't: the collector over hours, `Tasks` with
   child processes, and ropes edited thousands of times.
-- **A path to phase C.** The JSON library, the LSP layer, positions,
-  URIs and the scanner carry over unchanged. Phase C would replace only
+- **A path to D3.** The JSON library, the LSP layer, positions,
+  URIs and the scanner carry over unchanged. D3 would replace only
   the poc runner with the linked front end, which turns a rewrite in a
   new language and an architecture change into two separate steps.
 - **Dogfooding.** An Oberon-2 language server written in Oberon-2 can

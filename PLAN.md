@@ -402,6 +402,15 @@ Open, in pocls's use of the index:
   inside procedures are left out (the index has them, but only for a
   module poc has checked); every query reads and lists the project's
   directories again;
+- completion (built 2026-12-11): after `M.` the names in `M`'s
+  interface (`poc -show-module`, cached), else the names in scope by
+  the scanner (the enclosing procedures' parameters and declarations,
+  the module's, the imports, poc's predeclared names, the keywords),
+  never waiting on a check. Open: nothing after `x.` for a record's
+  fields or type-bound procedures (the scanner does not know `x`'s
+  type, and the index is only for checked text); module names in the
+  IMPORT list are not offered; the client filters, so every name in
+  scope is sent each time;
 - definition of a member of a module that is not open finds it by text
   (`oberon.find_member`), a guess;
 - the outline (document symbols) takes only procedures' ends from the
@@ -485,7 +494,8 @@ field is ever added after all.
   the open modules and the project's indexed ones;
 - renaming (every reference is known);
 - hover with the declaration and the type;
-- completion after `M.` (from the interface) and of the names in scope;
+- completion after `M.` (from the interface) and of the names in scope
+  (built from the interface and the scanner instead, 2026-12-11: above);
 - workspace symbols, from the indexes of the project's modules (built
   from the scanner instead, 2026-12-11: above).
 

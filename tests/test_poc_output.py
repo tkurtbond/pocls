@@ -75,6 +75,13 @@ class Output(unittest.TestCase):
             self.assertEqual(lines[line][column:column + len(name)], name, name)
         self.assertIsNone(d(INTERFACE, "nothing"))
 
+    def test_interface_names(self):
+        # the type-bound M is left out
+        self.assertEqual(poc.interface_names(INTERFACE), [
+            ("max", "CONST", "max* = 10"), ("T", "TYPE", "T* = RECORD a*: INTEGER END"),
+            ("count", "VAR", "count-: INTEGER"), ("a", "VAR", "a*: CHAR"),
+            ("b", "VAR", "b*: CHAR"), ("P", "PROCEDURE", "PROCEDURE P*(x: INTEGER): INTEGER")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,15 +32,25 @@ class RequestFailed(Exception):
     shows it)."""
 
 
-# Names poc declares itself (SymbolTable), SYSTEM's among them: a rename
-# never makes one of them.
-PREDECLARED = frozenset("""
-    ABS ADDRESS ADR ASH ASSERT BIT BOOLEAN BYTE CAP CARD CARD16 CARD32 CARD64
-    CARD8 CARDINAL CHAR CHR COPY DEC ENTIER EXCL FALSE GET HALT HUGECARD
-    HUGEINT INC INCL INT16 INT32 INT64 INT8 INTEGER LEN LONG LONGCARD LONGINT
-    LONGREAL LSH MAX MIN MOVE NEW ODD ORD PTR PUT REAL ROT SET SET32 SET64
-    SHORT SHORTCARD SHORTINT SIZE SYSTEM TRUE VAL
+# Names poc declares itself (SymbolTable): the universe's, by what they
+# are, and SYSTEM's.
+UNIVERSE_TYPES = frozenset("""
+    BOOLEAN CHAR SHORTINT INTEGER LONGINT HUGEINT SHORTCARD CARDINAL LONGCARD
+    HUGECARD REAL LONGREAL SET
 """.split())
+UNIVERSE_CONSTANTS = frozenset(("TRUE", "FALSE"))
+UNIVERSE_PROCEDURES = frozenset("""
+    ABS ASH CAP CHR ENTIER LEN LONG MAX MIN ODD ORD SHORT SIZE COPY DEC EXCL
+    HALT INC INCL NEW ASSERT VAL
+""".split())
+SYSTEM_TYPES = frozenset("""
+    ADDRESS BYTE PTR INT8 INT16 INT32 INT64 CARD8 CARD16 CARD32 CARD64 CARD
+    SET32 SET64
+""".split())
+SYSTEM_PROCEDURES = frozenset("ADR GET PUT VAL MOVE BIT LSH ROT NEW".split())
+# A rename never makes one of them.
+PREDECLARED = (UNIVERSE_TYPES | UNIVERSE_CONSTANTS | UNIVERSE_PROCEDURES
+               | SYSTEM_TYPES | SYSTEM_PROCEDURES | {"SYSTEM"})
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _QUALIFIED_REST = re.compile(r"\s*\.\s*[A-Za-z_][A-Za-z0-9_]*")
@@ -272,6 +282,7 @@ class Server:
                 "definitionProvider": True,
                 "documentSymbolProvider": True,
                 "workspaceSymbolProvider": True,
+                "completionProvider": {"triggerCharacters": ["."]},
                 "referencesProvider": True,
                 "documentHighlightProvider": True,
                 "renameProvider": {"prepareProvider": True},
@@ -1212,6 +1223,108 @@ class Server:
                 symbols.append(info(s, container))
         self.outlines[path] = (text, symbols)
         return symbols
+
+
+    # -- completion
+
+    def on_textDocument_completion(self, params: dict):
+        """After "M." the names M exports; else the names in scope at the
+        position, the innermost first, then the imports, poc's own names
+        and the keywords. Nothing in a comment or a string, nor after
+        "x." for anything but an imported module (a record's fields are
+        not known to the scanner)."""
+        doc = self.documents.get(params["textDocument"]["uri"])
+        if doc is None:
+            return []
+        lines = doc.lines()
+        line = params["position"]["line"]
+        if not 0 <= line < len(lines):
+            return []
+        char = positions.client_to_char(lines[line], params["position"]["character"], self.encoding)
+        before = lines[line][:char]
+        if not oberon.in_code("\n".join(lines[:line] + [before])):
+            return []
+        m = _COMPLETED.search(before)
+        prefix = m.group(2)
+        if prefix[:1].isdigit():
+            return []
+        if m.group(1) is None:
+            if before[:m.start(2)].rstrip().endswith(".") and not before[:m.start(2)].rstrip().endswith(".."):
+                return []   # a field, after something not a name
+            return self._names_in_scope(doc, (line, m.start(2)))
+        qualifier = m.group(1)
+        dot = before[:m.start(1)].rstrip()
+        imports = self._imports(doc)
+        if (dot.endswith(".") and not dot.endswith("..")) or qualifier not in imports:
+            return []   # a field
+        return self._names_exported(imports[qualifier].module, doc)
+
+    def _names_exported(self, module: str, doc: Document) -> list[dict]:
+        if module == "SYSTEM":
+            return ([_item(n, 7, "TYPE SYSTEM.%s" % n) for n in sorted(SYSTEM_TYPES)]
+                    + [_item(n, 3, "PROCEDURE SYSTEM.%s" % n) for n in sorted(SYSTEM_PROCEDURES)])
+        shown = self.project.show_module(module, doc.path)
+        if shown:
+            items = []
+            for name, section, decl in poc.interface_names(shown):
+                if section == "TYPE":
+                    kind = 22 if re.search(r"=\s*RECORD\b", decl) else 7
+                else:
+                    kind = {"CONST": 21, "VAR": 6, "PROCEDURE": 3}[section]
+                detail = decl if section == "PROCEDURE" else "%s %s" % (section, decl)
+                items.append(_item(name, kind, detail))
+            return items
+        source = self._module_source(module, doc)
+        outline = self._outline_of(source) if source else None
+        if outline is None:
+            return []
+        return [_item(c.name, _COMPLETION_KIND[c.kind], self._describe(c))
+                for c in outline.children if c.exported and c.kind != oberon.METHOD_KIND]
+
+    def _names_in_scope(self, doc: Document, pos: tuple[int, int]) -> list[dict]:
+        items: dict[str, dict] = {}
+
+        def add(item: dict) -> None:
+            items.setdefault(item["label"], item)
+
+        module = oberon.outline(oberon.tokenize(doc.text))
+        chain = oberon.scopes_at(module, pos) if module is not None else []
+        for depth, scope in enumerate(reversed(chain)):
+            rank = "0" if depth < len(chain) - 1 else "1"
+            for c in scope.children:
+                if c.kind != oberon.METHOD_KIND:
+                    add(_item(c.name, _COMPLETION_KIND[c.kind], self._describe(c), rank))
+            if scope.kind in (oberon.FUNCTION_KIND, oberon.METHOD_KIND):
+                for name, decl in oberon.parameters(scope.detail):
+                    add(_item(name, 6, decl + "\n(* a parameter of %s *)" % scope.name, "0"))
+        for alias, imp in self._imports(doc).items():
+            add(_item(alias, 9, "MODULE %s" % imp.module, "2"))
+        for names, kind, word in ((UNIVERSE_TYPES, 7, "TYPE"), (UNIVERSE_CONSTANTS, 21, "CONST"),
+                                  (UNIVERSE_PROCEDURES, 3, "PROCEDURE")):
+            for n in sorted(names):
+                add(_item(n, kind, "%s %s (* predeclared *)" % (word, n), "3"))
+        for n in sorted(oberon.KEYWORDS):
+            add(_item(n, 14, None, "4"))
+        return list(items.values())
+
+
+def _item(label: str, kind: int, detail: str | None, rank: str | None = None) -> dict:
+    item = {"label": label, "kind": kind}
+    if detail:
+        item["detail"] = detail
+    if rank is not None:
+        item["sortText"] = rank + label
+    return item
+
+
+# CompletionItemKind for the scanner's SymbolKind.
+_COMPLETION_KIND = {oberon.MODULE_KIND: 9, oberon.CLASS_KIND: 7, oberon.METHOD_KIND: 2,
+                    oberon.FUNCTION_KIND: 3, oberon.VARIABLE_KIND: 6,
+                    oberon.CONSTANT_KIND: 21, oberon.STRUCT_KIND: 22}
+
+# The text before the position: a qualifier and its "." if any, then the
+# start of the name being written.
+_COMPLETED = re.compile(r"(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z0-9_]*)$")
 
 
 def _matches(query: str, name: str) -> bool:

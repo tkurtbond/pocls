@@ -579,10 +579,8 @@ def declaration_text(tokens: list[Token], k: int, kind: str) -> str | None:
     return None
 
 
-def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | None:
-    """name as declared in the innermost procedure around pos that declares
-    it, else at the module's level: a guess by text, not by poc's rules
-    (parameters and record fields are not in the outline)."""
+def scopes_at(module: Symbol, pos: tuple[int, int]) -> list[Symbol]:
+    """The module and the procedures around pos, outermost first."""
     chain = [module]
     node = module
     while True:
@@ -592,11 +590,81 @@ def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | N
             break
         chain.append(inner)
         node = inner
-    for scope in reversed(chain):
+    return chain
+
+
+def find_in_scope(module: Symbol, name: str, pos: tuple[int, int]) -> Symbol | None:
+    """name as declared in the innermost procedure around pos that declares
+    it, else at the module's level: a guess by text, not by poc's rules
+    (parameters and record fields are not in the outline)."""
+    for scope in reversed(scopes_at(module, pos)):
         for c in scope.children:
             if c.name == name:
                 return c
     return None
+
+
+def parameters(heading: str) -> list[tuple[str, str]]:
+    """The receiver and the formal parameters of a procedure heading
+    ("PROCEDURE (b: Box) Draw*(VAR x, y: INTEGER): INTEGER"), each as
+    (name, its declaration: "VAR x: INTEGER"), in order."""
+    tokens = tokenize(heading)
+    n = len(tokens)
+    out: list[tuple[str, str]] = []
+    k = 1 if n and is_keyword(tokens[0], "PROCEDURE") else 0
+    if k < n and tokens[k].text == "^":
+        k += 1
+    groups = []
+    if k < n and tokens[k].text == "(":
+        end = _skip_group(tokens, k)
+        groups.append((k, end))
+        k = end
+    if k < n and is_name(tokens[k]):
+        k += 1
+        if k < n and tokens[k].text in ("*", "-"):
+            k += 1
+        if k < n and tokens[k].text == "(":
+            groups.append((k, _skip_group(tokens, k)))
+    for a, b in groups:
+        # sections separated by ";" at the group's own depth
+        depth = 0
+        section = a + 1
+        for j in range(a, b):
+            t = tokens[j].text
+            if t in ("(", "["):
+                depth += 1
+            elif t in (")", "]"):
+                depth -= 1
+            if depth == 0 or (depth == 1 and t == ";"):
+                out.extend(_parameter_section(tokens, section, j))
+                section = j + 1
+    return out
+
+
+def _parameter_section(tokens: list[Token], a: int, b: int) -> list[tuple[str, str]]:
+    """tokens[a:b]: "[VAR] x, y: T"."""
+    mode = ""
+    if a < b and tokens[a].kind == "ident" and tokens[a].text in ("VAR", "IN"):
+        mode = tokens[a].text + " "
+        a += 1
+    names = []
+    j = a
+    while j < b and tokens[j].text != ":":
+        if is_name(tokens[j]):
+            names.append(tokens[j].text)
+        j += 1
+    type_text = _text_of(tokens, j + 1, b) if j < b else ""
+    return [(name, "%s%s: %s" % (mode, name, type_text) if type_text else mode + name)
+            for name in names]
+
+
+_SENTINEL = "Zq9Sentinel"
+
+
+def in_code(text: str) -> bool:
+    """Whether the end of text is in code, not in a comment or a string."""
+    tokens = tokenize(text + " " + _SENTINEL)
+    return bool(tokens) and tokens[-1].kind == "ident" and tokens[-1].text == _SENTINEL
 
 
 # ---------------------------------------------------------------------------

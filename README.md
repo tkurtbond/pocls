@@ -49,6 +49,13 @@ installed `poc`; it changes nothing in poc.
   case. They come from pocls's scanner, so a query never waits on poc
   and a module that does not parse is in them too. In Emacs, `M-x
   xref-find-apropos` (`C-M-.`).
+- **Completion**: after `M.`, the names the imported module `M` exports,
+  from its interface (`SYSTEM.`'s too); elsewhere the names in scope at
+  the position, the innermost first: the enclosing procedures'
+  parameters and declarations, the module's, the imported modules,
+  poc's predeclared names and the keywords. None in a comment or a
+  string. It comes from pocls's scanner, so it works while the text is
+  half typed. In Emacs, `completion-at-point` (`C-M-i`).
 
 With a poc that writes a name index (`poc -help` lists `-index`; poc's
 main, not yet released), pocls asks for one with each check of

@@ -147,6 +147,24 @@ END M."""
         self.assertIsNone(describe("TRUE", "var"))
         self.assertIsNone(describe("k", "var"))
 
+    def test_parameters(self):
+        p = oberon.parameters
+        self.assertEqual(p("PROCEDURE (VAR b: Box) Draw*(VAR x, y: INTEGER; s: ARRAY OF CHAR; "
+                           "f: PROCEDURE (a: INTEGER)): INTEGER"),
+                         [("b", "VAR b: Box"), ("x", "VAR x: INTEGER"), ("y", "VAR y: INTEGER"),
+                          ("s", "s: ARRAY OF CHAR"), ("f", "f: PROCEDURE (a: INTEGER)")])
+        self.assertEqual(p("PROCEDURE P"), [])
+        self.assertEqual(p("PROCEDURE P()"), [])
+        self.assertEqual(p("PROCEDURE P(a: INT"), [])  # being written
+
+    def test_in_code(self):
+        self.assertTrue(oberon.in_code("x := y"))
+        self.assertTrue(oberon.in_code("x (* c *) "))
+        self.assertTrue(oberon.in_code('s := "a"; x'))
+        self.assertFalse(oberon.in_code("x := (* c"))
+        self.assertFalse(oberon.in_code("x := (* (* c *) d"))
+        self.assertFalse(oberon.in_code('x := "ab'))
+
 
 if __name__ == "__main__":
     unittest.main()

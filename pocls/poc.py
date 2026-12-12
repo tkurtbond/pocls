@@ -705,6 +705,36 @@ def _interface_declarations(interface: str, name: str):
             yield i, line, section, m.start(2)
 
 
+_PROCEDURE = re.compile(r"^\s+PROCEDURE\s*(\w+)[*-]?")
+
+
+def interface_names(interface: str) -> list[tuple[str, str, str]]:
+    """The names poc -show-module's text declares, as (name, CONST, TYPE,
+    VAR or PROCEDURE, the declaration as written there, without its ";").
+    Type-bound procedures, named through their receiver's type, are left
+    out."""
+    out = []
+    section = None
+    for line in interface.splitlines():
+        stripped = line.strip()
+        if stripped in _COUNTED:
+            section = stripped
+            continue
+        m = _PROCEDURE.match(line)
+        if m:
+            section = None
+            out.append((m.group(1), "PROCEDURE", stripped.rstrip(";")))
+            continue
+        if not line.startswith("    "):
+            section = None
+            continue
+        if section is not None and _DECLARED.match(line):
+            names = re.split(r"[:=]", stripped, maxsplit=1)[0]
+            for name in re.findall(r"\w+", names):
+                out.append((name, section, stripped.rstrip(";")))
+    return out
+
+
 SUMMARY_LINES = 24   # an interface this long or shorter is shown whole
 SUMMARY_NAMES = 8    # names listed for each CONST, TYPE or VAR section
 SUMMARY_PROCEDURES = 20

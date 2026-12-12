@@ -450,7 +450,9 @@ The order of the work is now:
    gate passed, and on the VAX/VMS guest `POC.EXE` is 5 blocks larger
    and no slower. The fuzz test over the conformance suite (81,888
    runs) found two crashes, both in the checker on main too, reached by
-   source that parses: Peaseblossom's bugs 48 and 49, open.
+   source that parses: Peaseblossom's bugs 48 and 49, fixed on its main
+   (087ea064, b0bf21d6) and merged into the branch (5b943b09); the fuzz
+   test, rerun then, gave 82,008 runs, none failed.
    What was built, and where it differs from the design, is in
    Peaseblossom's `PLAN.md`, item 25, step 3, on the `pocls` branch. In
    short:

@@ -10,7 +10,10 @@ MODULE PlsRun; (* Running a program and taking what it writes *)
    With poc.py in the same commit (E6): _run_cancellable's watch on the
    client's input, here watch and Cancel: whenever watch can be read,
    Cancel is asked whether to stop, and if it says so the program is
-   killed. *)
+   killed.
+   D4.9, not in pocls: Cancel is asked also while a program runs that
+   may not be stopped (stoppable FALSE), so that the server can answer
+   the requests it can while it waits; what it says is then ignored. *)
 
 IMPORT Ropes, UnixFiles, UnixErrors, UnixProcesses, PlsStop, Clocks;
 
@@ -43,6 +46,7 @@ VAR
      watch can be read (E6) *)
   watch*: LONGINT;
   Cancel*: CancelProc;
+  stoppable*: BOOLEAN;   (* whether Cancel may stop the program (D4.9) *)
 
 PROCEDURE Drain(fd: LONGINT; VAR b: Ropes.Chars; VAR len: LONGINT; VAR open: BOOLEAN);
 (* Reads what fd has now into b[len ..]; open FALSE at its end.  Unlike
@@ -114,7 +118,7 @@ BEGIN
         IF errOpen THEN
           IF ready[i] THEN Drain(p.err, errBuf, errLen, errOpen) END; INC(i)
         END;
-        IF (i < n) & ready[i] & Cancel() THEN r.outcome := cancelled END
+        IF (i < n) & ready[i] & Cancel() & stoppable THEN r.outcome := cancelled END
       END
     END
   END;
@@ -142,5 +146,5 @@ BEGIN
 END Run;
 
 BEGIN
-  watch := -1; Cancel := NIL
+  watch := -1; Cancel := NIL; stoppable := FALSE
 END PlsRun.

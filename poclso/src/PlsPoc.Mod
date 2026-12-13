@@ -34,6 +34,10 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    With poc.py in the same commit (B9): _drop_stale, which removes the
    cache's interface of a module whose recorded source is gone.
 
+   D4.9, not in pocls: Project.readOnly and wanted, for the requests the
+   server answers while poc runs; and cancel asked while any run of poc
+   waits, stopping only a check's.
+
    Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
@@ -132,7 +136,12 @@ TYPE
        made the check useless (E6). An interface being written is not
        stopped. *)
     cancel*: PlsRun.CancelProc;
-    cancelFd*: LONGINT
+    cancelFd*: LONGINT;
+    (* D4.9, not in pocls: while readOnly is set, nothing runs poc or
+       changes the cache: what would sets wanted instead and fails, and
+       the server answers the request later. cancel is asked while any
+       run of poc waits, not only a check's. *)
+    readOnly*, wanted*: BOOLEAN
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
@@ -902,7 +911,7 @@ PROCEDURE NewProject*(root, cacheRoot: Rope; VAR settings: Settings): Project;
 VAR p: Project;
 BEGIN
   NEW(p); p.root := root; p.cacheRoot := cacheRoot; p.settings := settings;
-  p.cancel := NIL; p.cancelFd := -1;
+  p.cancel := NIL; p.cancelFd := -1; p.readOnly := FALSE; p.wanted := FALSE;
   p.openTexts := RopeTables.New(NIL);
   p.files := RopeTables.New(NIL); p.absDirs := RopeTables.New(NIL);
   p.textHashes := RopeTables.New(NIL); p.headers := RopeTables.New(NIL);
@@ -1151,6 +1160,7 @@ VAR command, env: Ropes.PieceList; i: LONGINT;
 BEGIN
   Ropes.ClearList(command);
   Ropes.AppendPiece(command, p.settings.poc);
+  IF p.readOnly THEN p.wanted := TRUE; r.failure := Ropes.FromString("deferred"); RETURN FALSE END;
   FOR i := 0 TO p.settings.arguments.n - 1 DO Ropes.AppendPiece(command, p.settings.arguments.items[i]) END;
   FOR i := 0 TO p.libraryArgs.n - 1 DO Ropes.AppendPiece(command, p.libraryArgs.items[i]) END;
   Ropes.AppendPiece(command, Ropes.FromString("-clear-import-path"));
@@ -1166,9 +1176,11 @@ BEGIN
     Ropes.AppendPiece(command, p.settings.importPath.items[i])
   END;
   FOR i := 0 TO args.n - 1 DO Ropes.AppendPiece(command, args.items[i]) END;
-  IF cancellable & (p.cancel # NIL) THEN PlsRun.watch := p.cancelFd; PlsRun.Cancel := p.cancel END;
+  IF p.cancel # NIL THEN
+    PlsRun.watch := p.cancelFd; PlsRun.Cancel := p.cancel; PlsRun.stoppable := cancellable
+  END;
   PlsRun.Run(command.items, command.n, cwd, p.settings.timeoutMs, run);
-  PlsRun.watch := -1; PlsRun.Cancel := NIL;
+  PlsRun.watch := -1; PlsRun.Cancel := NIL; PlsRun.stoppable := FALSE;
   CASE run.outcome OF
   | PlsRun.ended: RETURN TRUE
   | PlsRun.cancelled: r.cancelled := TRUE
@@ -1237,6 +1249,7 @@ BEGIN
   key := PlsSha256.Hex(s.s);
   e := RopeTables.Find(p.interfaceCache, key);
   IF e = NIL THEN
+    IF p.readOnly THEN p.wanted := TRUE; RETURN FALSE END;
     IF RopeTables.Find(p.openTexts, path) # NIL THEN given := ScratchCopy(p, path, text, "show")
     ELSE given := path
     END;
@@ -1477,6 +1490,7 @@ VAR text, copy, cwd, key, hash, message: Rope; read: RopeTables.Table;
     found: PlsIndex.Index; ie: IndexEntry;
 BEGIN
   InitResult(r);
+  IF p.readOnly THEN p.wanted := TRUE; r.failure := Ropes.FromString("deferred"); RETURN END;
   text := TextOf(p, path);
   IF text = NIL THEN r.failure := Ropes.Cat(Ropes.FromString("cannot read "), path); RETURN END;
   read := RopeTables.New(NIL);
@@ -1694,7 +1708,8 @@ BEGIN
   text := TextOf(p, path);
   IF (text = NIL) OR ~p.hasIndex THEN RETURN NIL END;
   found := IndexOf(p, path, text);
-  IF found = NIL THEN
+  IF (found = NIL) & p.readOnly THEN p.wanted := TRUE
+  ELSIF found = NIL THEN
     ForgetCheck(p, path);
     Check(p, path, r);
     found := IndexOf(p, path, text)
@@ -1712,6 +1727,7 @@ PROCEDURE ShowModule*(p: Project; module, fromPath: Rope): Rope;
 VAR text, fromDir, library, sym, hash, key: Rope; r: Result; chain, done, args: Ropes.PieceList;
     e: RopeTables.Entry; t: TextEntry; run: PlsRun.Result; b: Ropes.Builder;
 BEGIN
+  IF p.readOnly THEN p.wanted := TRUE; RETURN NIL END;   (* it may write interfaces *)
   IF fromPath # NIL THEN
     text := TextOf(p, fromPath);
     IF text # NIL THEN

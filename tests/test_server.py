@@ -157,6 +157,7 @@ class EndToEnd(unittest.TestCase):
                                       "debounceMs": 50, "poc": shutil.which(POC), **options}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
         self.capabilities = result["capabilities"]
+        self.server_name = result.get("serverInfo", {}).get("name")
         self.notify("initialized", {})
 
     def tearDown(self):
@@ -1714,6 +1715,57 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(self.diagnostics(self.main_uri)), 2)
         self.assertLess(time.monotonic() - begun, 8)
         self.assertEqual(cancelled(), [main_path, main_path])
+
+    def test_answer_while_checking(self):
+        # poclso's alone (D4.9): while a check runs, a request that needs
+        # no poc is answered at once, and one that does waits for the
+        # check. poc is a wrapper whose -check, while the file slow is
+        # there, takes it away and sleeps 10 s first, as in test_cancel
+        if self.server_name != "poclso":
+            self.skipTest("only poclso answers while poc runs")
+        self.stop()
+        slow, started = os.path.join(self.tmp.name, "slow"), os.path.join(self.tmp.name, "started")
+        wrapper = os.path.join(self.tmp.name, "poc")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\n'
+                    'for a in "$@"; do\n'
+                    '  if [ "$a" = -check ] && [ -e %s ]; then\n'
+                    '    rm -f %s; touch %s; sleep 10 </dev/null >/dev/null 2>&1\n'
+                    '  fi\n'
+                    'done\n'
+                    'exec %s "$@"\n' % (shlex.quote(slow), shlex.quote(slow), shlex.quote(started),
+                                        shlex.quote(shutil.which(POC))))
+        os.chmod(wrapper, 0o755)
+        self.start(poc=wrapper, indexInBackground=False)
+        self.open(self.main_uri, MAIN)
+        self.diagnostics(self.main_uri)
+        # Lib's check sleeps
+        open(slow, "w").close()
+        self.open(self.lib_uri, LIB)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(started) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(started))
+        begun = time.monotonic()
+
+        def checked_lib():
+            with open(os.path.join(self.tmp.name, "log")) as f:
+                return any(line.split()[1:2] == ["checked"] and line.split()[2].endswith("Lib.Mod")
+                           for line in f)
+
+        # n in Main, by Main's index, and Main's outline: answered at once
+        hover = self.request("textDocument/hover", {"textDocument": {"uri": self.main_uri},
+                                                    "position": {"line": 4, "character": 2}})
+        self.assertIn("INTEGER", hover["contents"]["value"])
+        symbols = self.request("textDocument/documentSymbol", {"textDocument": {"uri": self.main_uri}})
+        self.assertIn("n", [s["name"] for s in symbols[0].get("children", symbols)])
+        self.assertLess(time.monotonic() - begun, 8)
+        self.assertFalse(checked_lib())
+        # L.P needs Lib's index, which its check is making: answered after it
+        hover = self.request("textDocument/hover", {"textDocument": {"uri": self.main_uri},
+                                                    "position": {"line": 4, "character": 9}})
+        self.assertTrue(checked_lib())
+        self.assertIn("PROCEDURE P", hover["contents"]["value"])
 
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,

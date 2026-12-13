@@ -14,6 +14,9 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    settings, and the log line "libraries from source".
    With server.py in the same commit (E6): a check stopped by a message
    that makes it useless, _makes_useless, and the log line "cancelled".
+   D4.9, not in pocls: while poc runs, requests that need no poc
+   (documentSymbol, and hover, definition and completion when what is
+   kept answers them) are answered (AnswerEarly); the rest wait.
    Columns inside are bytes, as in PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, PlsStop,
@@ -130,6 +133,11 @@ VAR
   checking: Document;
   reads: Ropes.PieceList;
   readsKnown: BOOLEAN;
+  (* D4.9: a request answered while poc runs is being handled (early),
+     and the request at the head of the queue that could not be, for it
+     needed poc (deferred): it waits for the end of the run *)
+  early: BOOLEAN;
+  deferred: Json.Value;
   published, warned: RopeTables.Table;
   (* bad params of the message being handled *)
   bad: BOOLEAN;
@@ -384,6 +392,8 @@ PROCEDURE Absolute(base, p: Rope): Rope;
 BEGIN RETURN PlsPaths.Normpath(PlsPaths.Join(base, PlsPaths.Expanduser(p)))
 END Absolute;
 
+PROCEDURE ^ Probe(): BOOLEAN;
+
 PROCEDURE ApplySettings(): BOOLEAN;
 (* reads the settings again; TRUE if they changed *)
 VAR merged: Json.Object; config, text, base, a, cache, newCache, xdg: Rope; v: Json.Value;
@@ -469,7 +479,8 @@ BEGIN
   IF (project = NIL) OR ~Ropes.Equal(newCache, cacheRoot) OR ~SameRope(project.root, root) THEN
     IF project # NIL THEN PlsPoc.Close(project) END;
     cacheRoot := newCache;
-    project := PlsPoc.NewProject(root, cacheRoot, settings)
+    project := PlsPoc.NewProject(root, cacheRoot, settings);
+    project.cancel := Probe; project.cancelFd := 0
   ELSE
     PlsPoc.Reconfigure(project, settings)
   END;
@@ -709,18 +720,6 @@ BEGIN
   RETURN FALSE
 END MakesUseless;
 
-PROCEDURE Useless(): BOOLEAN;
-(* the project's cancel while checking: whether a message waiting makes
-   the check useless *)
-VAR i: LONGINT;
-BEGIN
-  PlsRpc.Poll;
-  FOR i := 0 TO PlsRpc.queued - 1 DO
-    IF MakesUseless(PlsRpc.queue[i]) THEN RETURN TRUE END
-  END;
-  RETURN FALSE
-END Useless;
-
 PROCEDURE CheckDocument(doc: Document): BOOLEAN;
 (* checks doc and publishes its messages; FALSE if a message that came
    in meanwhile made the check useless, and it was stopped (E6) *)
@@ -730,9 +729,8 @@ BEGIN
   IF Ropes.HasPrefix(doc.text, PlsPoc.Mark) THEN RETURN TRUE END;   (* an interface pocls wrote *)
   started := Clocks.Monotonic();
   checking := doc; readsKnown := FALSE;
-  project.cancel := Useless; project.cancelFd := 0;
   PlsPoc.Check(project, doc.path, r);
-  project.cancel := NIL; project.cancelFd := -1; checking := NIL; Ropes.ClearList(reads);
+  checking := NIL; Ropes.ClearList(reads);
   IF PlsStop.Requested() THEN RETURN TRUE END;
   IF r.cancelled THEN
     Ropes.StartBuilder(b);
@@ -1284,7 +1282,12 @@ VAR found: PlsIndex.Index; rest: Ropes.PieceList; i: LONGINT; waiting: BOOLEAN;
 BEGIN
   IF (project = NIL) OR ~project.hasIndex THEN RETURN NIL END;
   found := PlsPoc.IndexOf(project, doc.path, doc.text);
-  IF found = NIL THEN
+  IF (found = NIL) & early THEN   (* being checked, or to be: its index comes later (D4.9) *)
+    IF (checking # NIL) & Ropes.Equal(checking.uri, doc.uri) THEN project.wanted := TRUE END;
+    FOR i := 0 TO pending.n - 1 DO
+      IF Ropes.Equal(pending.items[i], doc.uri) THEN project.wanted := TRUE END
+    END
+  ELSIF found = NIL THEN
     waiting := FALSE; Ropes.ClearList(rest);
     FOR i := 0 TO pending.n - 1 DO
       IF Ropes.Equal(pending.items[i], doc.uri) THEN waiting := TRUE
@@ -1327,6 +1330,7 @@ BEGIN
   IF (doc # NIL) & Ropes.Equal(doc.path, path) THEN RETURN DocIndex(doc) END;
   text := PlsPoc.TextOf(project, path);
   IF (text # NIL) & (PlsPoc.IndexOf(project, path, text) = NIL) THEN
+    IF early THEN project.wanted := TRUE; RETURN NIL END;   (* D4.9 *)
     PlsLog.Log(Cat3("indexing ", path, " for a request"))
   END;
   RETURN PlsPoc.IndexFor(project, path)
@@ -3359,6 +3363,7 @@ BEGIN
   END;
   bad := FALSE; badMessage := NIL; failed := FALSE; failMessage := NIL;
   result := e(HandlerEntry).handler(params);
+  IF early & project.wanted THEN RETURN END;   (* answered later (D4.9) *)
   IF bad THEN
     IF isRequest THEN SendError(id, InvalidParams, badMessage)
     ELSE PlsLog.Log(Ropes.Cat(Ropes.AppendString(method, ": "), badMessage))
@@ -3372,6 +3377,61 @@ BEGIN
     Send(answer)
   END
 END Dispatch;
+
+(* -- answering while poc runs (D4.9) *)
+
+PROCEDURE Answerable(v: Json.Value): BOOLEAN;
+(* whether v is a request that may be answered while poc runs: one that
+   reads what is kept, and runs poc only when nothing is kept to answer
+   it from, and then waits *)
+VAR m: Json.Object; method: Rope;
+BEGIN
+  IF ~(v IS Json.Object) OR ~initialized OR shutdownRequested OR (project = NIL) THEN RETURN FALSE END;
+  m := v(Json.Object);
+  method := StringField(m, "method");
+  RETURN m.Has("id") & (method # NIL)
+    & (Ropes.EqualString(method, "textDocument/documentSymbol")
+       OR Ropes.EqualString(method, "textDocument/hover")
+       OR Ropes.EqualString(method, "textDocument/definition")
+       OR Ropes.EqualString(method, "textDocument/completion"))
+END Answerable;
+
+PROCEDURE AnswerEarly;
+(* answers the requests at the head of the queue that can be answered
+   without poc, until one that cannot be, or a message of another kind:
+   an edit before a request changes what it is asked of, so it waits *)
+VAR v: Json.Value; wasBad, wasFailed: BOOLEAN; wasBadMessage, wasFailMessage: Rope;
+BEGIN
+  WHILE (PlsRpc.queued > 0) & (PlsRpc.queue[0] # deferred) & Answerable(PlsRpc.queue[0]) DO
+    (* the message being handled, if any, keeps its own *)
+    wasBad := bad; wasBadMessage := badMessage; wasFailed := failed; wasFailMessage := failMessage;
+    early := TRUE; project.readOnly := TRUE; project.wanted := FALSE;
+    Dispatch(PlsRpc.queue[0](Json.Object));
+    early := FALSE; project.readOnly := FALSE;
+    bad := wasBad; badMessage := wasBadMessage; failed := wasFailed; failMessage := wasFailMessage;
+    IF project.wanted THEN
+      project.wanted := FALSE; deferred := PlsRpc.queue[0]; RETURN
+    END;
+    IF PlsRpc.Read(0, v) = PlsRpc.message THEN END   (* answered: taken off the queue *)
+  END
+END AnswerEarly;
+
+PROCEDURE Probe(): BOOLEAN;
+(* the project's cancel, asked while poc runs whenever a message comes
+   in: answers what can be answered, and says whether a message waiting
+   makes the check running useless (E6) *)
+VAR i: LONGINT;
+BEGIN
+  IF early THEN RETURN FALSE END;
+  PlsRpc.Poll;
+  AnswerEarly;
+  IF checking # NIL THEN
+    FOR i := 0 TO PlsRpc.queued - 1 DO
+      IF MakesUseless(PlsRpc.queue[i]) THEN RETURN TRUE END
+    END
+  END;
+  RETURN FALSE
+END Probe;
 
 PROCEDURE Run*(): INTEGER;
 (* serves until the input ends, exit or a stop request; the exit status *)
@@ -3449,5 +3509,6 @@ BEGIN
   bad := FALSE;
   failed := FALSE; failMessage := NIL; clientCaps := NIL; requestsSent := 0;
   outlines := RopeTables.New(NIL);
-  backgroundIndex := TRUE; warmNeeded := FALSE; Ropes.ClearList(warmQueue); watching := NIL
+  backgroundIndex := TRUE; warmNeeded := FALSE; Ropes.ClearList(warmQueue); watching := NIL;
+  early := FALSE; deferred := NIL
 END PlsServer.

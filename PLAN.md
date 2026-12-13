@@ -1417,14 +1417,69 @@ the tests' transcripts. Or poclso is dropped. Keeping both developed is
 not an option (`docs/poclso.md`, Risks). Install and packaging (E7)
 then follow the chosen server.
 
-#### Phase D4.9: tasks
+#### Phase D4.9: answering while poc runs
 
-Open. After the switch, not before. Read the editor in one `Tasks`
-task while poc's pipes are read in others. Kill a check that a newer
-edit has made stale (E6 does this without tasks). Answer scanner-only requests (hover,
-outline, completion) while indexing runs. This is the gain pocls can't
-offer without threads, and it is new design. It gets its own phases
-when it starts.
+Done (2026-12-13). Planned for after the switch (D4.8g), and moved
+ahead of it at the user's asking. While poc runs (a check, an index
+while idle or for a request, an interface written, `-show-module`),
+poclso answers the requests that need no poc, and the rest wait for the
+run to end, as before. E6's cancelling of a check made useless is kept
+as it was. This is the gain pocls can't offer without threads.
+
+##### D4.9.1. Tasks, or the watch E6 already keeps
+
+Done: not `Tasks`. The plan was to read the editor in one `Tasks` task
+and run poc in another. But a request may be answered early only if it
+runs no poc and changes nothing a running check depends on. That holds
+whichever way the waiting is written. E6 already wakes the server
+whenever the editor writes while poc runs (`PlsRun.watch`, `Cancel`). So
+D4.9 answers from there: `PlsServer.Probe`, the project's cancel now
+for every run of poc, polls the input, answers what it can
+(`AnswerEarly`), then asks E6's question. A run other than a check's
+asks it too, but is not stopped (`PlsRun.stoppable`). Tasks would have
+added a stack for each task and rewritten `PlsRun`'s waiting for no more
+than this.
+
+##### D4.9.2. Which requests are answered
+
+Done. Only `documentSymbol`, `hover`, `definition` and `completion`
+are answered, and only from the head of the queue: a request behind an
+edit, or behind one that must wait, waits too, so no answer is given
+for text other than the editor's. A request is handled with the
+project read-only (`PlsPoc.Project.readOnly`). Anything that would run
+poc or change the cache sets `wanted` instead and fails. That covers a
+check (`Check`, `IndexFor`), `-show-module`, `-emit-interface` and the
+library-source comparison. So does a document whose index is being
+made, or waits for its check (`DocIndex`, `ProjectIndex`). Its answer
+is then dropped, and the request waits at the head of the queue to be
+handled after the run.
+
+##### D4.9.3. Tests, docs, a soak
+
+Done. `test_answer_while_checking` (`test_server.py`) checks this with
+a poc wrapper whose `-check` sleeps 10 s, as `test_cancel`'s does.
+Hover by Main's index and Main's outline are answered at once. Hover on
+`L.P`, which needs Lib's index, comes after Lib's check. It fails
+without D4.9 and is skipped for pocls (AGENTS.md). The transcripts of
+pocls and poclso differ only in `serverInfo.name`. A soak of 200 edits
+on pofltk holds at 155 MB resident, as after E10 (heap 157 MB, live
+73 MB at exit). Indexing pofltk while idle takes as long as before:
+17.7 and 19.5 s, against 20.8 and 22.6 s for the build before, run
+alternately on a loaded host.
+
+##### Where PlsServer departs from server.py
+
+Each place is marked "D4.9, not in pocls" in its comments:
+
+- `PlsServer`: `Probe` (in place of E6's `Useless`), `Answerable`,
+  `AnswerEarly`, `early` and `deferred`; `Dispatch` sends nothing for a
+  request deferred; `DocIndex` and `ProjectIndex` defer instead of
+  checking; the project's `cancel` is set once, when it is made, not
+  around each check.
+- `PlsPoc`: `Project.readOnly` and `wanted`, and their tests in `Run`,
+  `Check`, `IndexFor`, `ShowModule` and `IsLibrarySource`; `Run`
+  passes the watch to every run of poc.
+- `PlsRun`: `stoppable`.
 
 #### D4 Rules for the port
 

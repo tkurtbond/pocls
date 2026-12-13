@@ -50,7 +50,11 @@ ID there; cite it in commit messages.
   `test/`, then the `test_server.py` tests it should pass so far, listed
   in `SERVER_TESTS`), `make check-all`, `make install`. Each module
   begins with the "Ported from" comment; port a change to pocls in the
-  same commit, or list it in `PLAN.md`.
+  same commit, or list it in `PLAN.md`. Where poclso does more than
+  pocls, its comments say so ("D4.9, not in pocls"), and so does
+  `PLAN.md`: while poc runs, poclso answers the requests that need no
+  poc (D4.9), which pocls cannot, so `test_answer_while_checking` is
+  skipped unless `serverInfo.name` is `poclso`.
 - `tools/measure.py`: not a test; drives a server (`--server`, default
   pocls) on a project as an editor would, times each step and reports
   the server's peak memory (`docs/performance-results.md`). `--soak N`

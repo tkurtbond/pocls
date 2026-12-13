@@ -371,6 +371,12 @@ answered from the scanner while indexing goes on. That is a real
 improvement over pocls, but it also adds design work and new ways to
 fail. Start with pocls's single loop and add tasks afterwards.
 
+Done otherwise (D4.9, 2026-12-13): the single loop stayed, and poc's
+runs watch the editor's input, as E6's cancelling already did. A
+request that needs no poc is answered from that watch while poc runs;
+one that does waits. Tasks would have changed how the waiting is
+written, not what can be answered (`PLAN.md`, D4.9).
+
 ## Size and order of the work
 
 | Piece | Where | Lines (estimate) |

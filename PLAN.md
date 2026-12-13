@@ -1510,8 +1510,21 @@ declaration.
 
 ### Enhancement E4: Workspace folders beyond the first
 
-Open. Workspace folders beyond the first; a project with several import
-path roots.
+Done. Workspace folders beyond the first; a project with several import
+path roots. Every workspace folder (`workspaceFolders` at `initialize`,
+the root's included) is now a root of the import path, after the
+setting's `importPath`, so a module in one folder imports one in
+another, and the folders' modules are the project's for references,
+rename and workspace symbols. The first folder stays the root: the
+cache's key, `.pocls.json`, and relative paths. The server says it
+takes `workspace/didChangeWorkspaceFolders` (capability
+`workspace.workspaceFolders`) and follows it: the folders change the
+settings, so the open modules are checked again and the file watchers
+registered again (a folder is watched by the workspace's own pattern,
+not a relative one); when the root is removed the next folder is the
+root, under another key. One project for all the folders, not one each:
+Oberon's modules share one name space, and poc one import path. In
+poclso too. `test_workspace_folders`, `test_file_watchers`.
 
 ### Enhancement E5: Library projects
 
@@ -1709,6 +1722,17 @@ rather than 1.4 s; definition of `Files.Old`, `Out` and `Err` from
 Poc.Mod reaches `rtl/llvm`'s sources. `test_library_module`.
 `-library-path` and `-import-path` in `arguments` are now made
 absolute against the root, since poc runs in other directories.
+
+### Bug B9: An interface left in the cache after its source has gone
+
+Open. A module's interface stays in the cache's `sym` directory, first on
+poc's import path, after its source is deleted or its folder leaves the
+workspace (E4), so a module importing it is still checked against the
+old interface instead of being told "unknown imported module". Found in
+E4's test. A fix would leave out, or remove, the cache's `.sym` of a
+module whose source pocls no longer finds and that is not a library's
+or on the import path, minding other servers sharing the cache; in
+poclso too.
 
 ## Open questions
 

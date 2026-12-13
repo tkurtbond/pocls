@@ -121,15 +121,15 @@ def path_to_uri(path: str) -> str:
     return Path(path).as_uri()
 
 
-def file_watchers(import_path: list[str], root: str | None, relative: bool) -> list[dict]:
+def file_watchers(import_path: list[str], folders: list[str], relative: bool) -> list[dict]:
     """The watchers of the project's sources: those in the workspace,
     and, if the client takes relative patterns, those in each directory
-    of the import path outside it (that exists)."""
+    of the import path outside its folders (that exists)."""
     pattern = "*.{%s}" % ",".join(s.lstrip(".") for s in poc.SOURCE_SUFFIXES)
     watchers: list[dict] = [{"globPattern": "**/" + pattern}]
     if relative:
         for d in import_path:
-            if os.path.isdir(d) and not (root and _within(d, root)):
+            if os.path.isdir(d) and not any(_within(d, f) for f in folders):
                 watchers.append({"globPattern": {"baseUri": path_to_uri(d), "pattern": pattern}})
     return watchers
 
@@ -234,7 +234,8 @@ class Server:
         self.log_file = log
         self.documents: dict[str, Document] = {}  # by URI
         self.encoding = "utf-16"
-        self.root: str | None = None
+        self.root: str | None = None      # the first workspace folder
+        self.folders: list[str] = []      # the workspace folders (E4)
         self.init_options: dict = {}
         self.client_settings: dict = {}
         self.settings = poc.Settings()
@@ -376,6 +377,9 @@ class Server:
         s = poc.Settings()
         s.poc = merged.get("poc") or "poc"
         s.import_path = [absolute(d) for d in merged.get("importPath") or []]
+        # each workspace folder is a root of the import path, after
+        # importPath, so its modules can import each other's (E4)
+        s.import_path += [f for f in self.folders if f not in s.import_path]
         s.arguments = [str(a) for a in merged.get("arguments") or []]
         for i in range(1, len(s.arguments)):  # poc runs in other directories
             if s.arguments[i - 1] in ("-library-path", "-import-path"):
@@ -395,7 +399,7 @@ class Server:
         if self.project is not None and s == self.settings and cache_root == self.cache_root:
             return False  # as before: keep what is cached
         self.settings = s
-        if self.project is None or cache_root != self.cache_root:
+        if self.project is None or cache_root != self.cache_root or self.project.root != self.root:
             if self.project is not None:
                 self.project.close()
             self.cache_root = cache_root
@@ -415,13 +419,17 @@ class Server:
         offered = (self.client_capabilities.get("general") or {}).get("positionEncodings") or []
         self.encoding = "utf-8" if "utf-8" in offered else "utf-16"
         root_uri = params.get("rootUri")
-        folders = params.get("workspaceFolders") or []
-        if not root_uri and folders:
-            root_uri = folders[0].get("uri")
-        if root_uri:
+        folders = [f.get("uri") for f in params.get("workspaceFolders") or []
+                   if isinstance(f, dict)]
+        self.folders = [p for p in map(uri_to_path, filter(None, folders)) if p]
+        if not root_uri and self.folders:
+            self.root = self.folders[0]
+        elif root_uri:
             self.root = uri_to_path(root_uri)
         elif params.get("rootPath"):
             self.root = os.path.abspath(params["rootPath"])
+        if self.root and self.root not in self.folders:
+            self.folders.insert(0, self.root)
         options = params.get("initializationOptions") or {}
         self.init_options = options.get("pocls", options) if isinstance(options, dict) else {}
         self._apply_settings()
@@ -442,6 +450,8 @@ class Server:
                 "documentHighlightProvider": True,
                 "renameProvider": {"prepareProvider": True},
                 "executeCommandProvider": {"commands": [RENAME_ACROSS]},
+                "workspace": {"workspaceFolders": {"supported": True,
+                                                   "changeNotifications": True}},
             },
             "serverInfo": {"name": "pocls", "version": __version__},
         }
@@ -458,7 +468,7 @@ class Server:
         if not watched.get("dynamicRegistration") or self.project is None:
             return
         watchers = file_watchers(self.project.env_import_path() + self.project.settings.import_path,
-                                 self.root, bool(watched.get("relativePatternSupport")))
+                                 self.folders, bool(watched.get("relativePatternSupport")))
         if watchers == self.watching:
             return
         if self.watching is not None:
@@ -497,6 +507,21 @@ class Server:
             if self._apply_settings():
                 self.schedule(None)
                 self._watch()   # the import path, maybe another
+
+    def on_workspace_didChangeWorkspaceFolders(self, params: dict) -> None:
+        """Folders added and removed: the root is the first left (E4)."""
+        event = params.get("event") or {}
+        removed = {uri_to_path(f.get("uri") or "") for f in event.get("removed") or []}
+        folders = [f for f in self.folders if f not in removed]
+        for f in event.get("added") or []:
+            path = uri_to_path(f.get("uri") or "")
+            if path and path not in folders:
+                folders.append(path)
+        self.folders = folders
+        self.root = folders[0] if folders else None
+        if self._apply_settings():
+            self.schedule(None)
+            self._watch()
 
     # -- documents
 

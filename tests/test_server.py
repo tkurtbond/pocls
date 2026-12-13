@@ -136,15 +136,18 @@ class EndToEnd(unittest.TestCase):
         self.lib_uri = Path(self.dir, "Lib.Mod").as_uri()
         self.start(workspace, **options)
 
-    def start(self, workspace=None, **options):
+    def start(self, workspace=None, folders=None, **options):
+        """folders: the workspace folders, if not just the project's."""
         env = dict(os.environ, POC_IMPORT_PATH="")
         self.proc = subprocess.Popen(SERVER + ["--log", os.path.join(self.tmp.name, "log")],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.conn = Connection(self.proc.stdout.fileno(), self.proc.stdin.fileno())
         self.next_id = 0
         self.notifications = []
+        more = {} if folders is None else {"workspaceFolders": [
+            {"uri": Path(f).as_uri(), "name": os.path.basename(f)} for f in folders]}
         result = self.request("initialize", {
-            "processId": os.getpid(), "rootUri": Path(self.dir).as_uri(),
+            "processId": os.getpid(), "rootUri": Path(self.dir).as_uri(), **more,
             "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]},
                              "workspace": {"applyEdit": True, "workspaceEdit": {
                                  "documentChanges": True, "changeAnnotationSupport": {}},
@@ -152,6 +155,7 @@ class EndToEnd(unittest.TestCase):
             "initializationOptions": {"cacheDir": os.path.join(self.tmp.name, "cache"),
                                       "debounceMs": 50, "poc": shutil.which(POC), **options}})
         self.assertEqual(result["capabilities"]["positionEncoding"], "utf-8")
+        self.capabilities = result["capabilities"]
         self.notify("initialized", {})
 
     def tearDown(self):
@@ -1442,6 +1446,48 @@ class EndToEnd(unittest.TestCase):
         self.open(self.main_uri, MAIN)
         self.diagnostics(self.main_uri)
         self.assertEqual(self.interfaces()[-1], "Lib.Mod")
+
+    def test_workspace_folders(self):
+        # each workspace folder is a root of the import path, and folders
+        # come and go (E4)
+        self.stop()
+        other = os.path.join(self.tmp.name, "other")
+        os.mkdir(other)
+        os.rename(os.path.join(self.dir, "Lib.Mod"), os.path.join(other, "Lib.Mod"))
+        other_lib = Path(other, "Lib.Mod").as_uri()
+        self.start(folders=[self.dir, other])
+        self.assertEqual(self.capabilities["workspace"]["workspaceFolders"],
+                         {"supported": True, "changeNotifications": True})
+        self.open(self.main_uri, MAIN)
+        ds = self.diagnostics(self.main_uri)
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("undeclared", ds[0]["message"])
+        pos = {"line": 4, "character": MAIN.splitlines()[4].index("P(")}
+        where = self.request("textDocument/definition",
+                             {"textDocument": {"uri": self.main_uri}, "position": pos})
+        self.assertEqual(where["uri"], other_lib)
+        names = self.request("workspace/symbol", {"query": "max"})
+        self.assertIn(other_lib, [s["location"]["uri"] for s in names])
+
+        folder = {"uri": Path(other).as_uri(), "name": "other"}
+        self.notify("workspace/didChangeWorkspaceFolders",
+                    {"event": {"added": [], "removed": [folder]}})
+        self.diagnostics(self.main_uri)   # checked again
+        names = self.request("workspace/symbol", {"query": "max"})
+        self.assertNotIn(other_lib, [s["location"]["uri"] for s in names])
+        self.notify("workspace/didChangeWorkspaceFolders",
+                    {"event": {"added": [folder], "removed": []}})
+        ds = self.diagnostics(self.main_uri)
+        self.assertEqual(len(ds), 1, ds)
+        names = self.request("workspace/symbol", {"query": "max"})
+        self.assertIn(other_lib, [s["location"]["uri"] for s in names])
+
+        # the first folder left is the root
+        self.notify("workspace/didChangeWorkspaceFolders", {"event": {
+            "added": [], "removed": [{"uri": Path(self.dir).as_uri(), "name": "project"}]}})
+        ds = self.diagnostics(self.main_uri)
+        self.assertEqual(len(ds), 1, ds)
+        self.assertEqual(len(list(Path(self.tmp.name, "cache").glob("*/sym"))), 2)
 
     def test_library_module(self):
         # a module a library on the library path has is taken from the

@@ -6,9 +6,11 @@
 Each poclso module begins with a comment naming the pocls file and the
 commit it was ported from, "(* Ported from pocls/poc.py at fdb3ce5: ...".
 For each such file and commit, this prints the commits since then that
-changed the file (git log --oneline COMMIT..HEAD -- FILE); a module with
-nothing to port prints "up to date".  With no arguments it reads every
-module in poclso/src."""
+changed the file (git log --oneline COMMIT..HEAD -- FILE), but those
+that changed poclso/src too: a change ported in the same commit, as
+AGENTS.md asks (its comment cannot name the commit it is in). A module
+with nothing to port prints "up to date".  With no arguments it reads
+every module in poclso/src."""
 
 import glob
 import os
@@ -17,6 +19,13 @@ import subprocess
 import sys
 
 PORTED = re.compile(r"Ported from (\S+?) at ([0-9a-f]{7,40})\b")
+
+
+def ported_too(top: str, commit: str) -> bool:
+    """Whether commit changed poclso's sources too."""
+    run = subprocess.run(["git", "show", "--format=", "--name-only", commit, "--", "poclso/src"],
+                         cwd=top, capture_output=True, text=True)
+    return run.returncode == 0 and bool(run.stdout.strip())
 
 
 def main() -> int:
@@ -33,6 +42,9 @@ def main() -> int:
         for path, commit in found:
             run = subprocess.run(["git", "log", "--oneline", "%s..HEAD" % commit, "--", path],
                                  cwd=top, capture_output=True, text=True)
+            if run.returncode == 0:
+                run.stdout = "".join(line + "\n" for line in run.stdout.splitlines()
+                                     if not ported_too(top, line.split()[0]))
             if run.returncode != 0:
                 print("%s: %s at %s: %s" % (name, path, commit, run.stderr.strip()))
                 status = 1

@@ -31,11 +31,12 @@ class Watchers(unittest.TestCase):
                 os.mkdir(d)
             dirs = [os.path.join(root, "sub"), root, outside, os.path.join(tmp, "missing")]
             mine = [{"globPattern": "**/*.{Mod,mod}"}]
-            self.assertEqual(file_watchers(dirs, root, False), mine)
-            self.assertEqual(file_watchers(dirs, root, True), mine + [
+            self.assertEqual(file_watchers(dirs, [root], False), mine)
+            self.assertEqual(file_watchers(dirs, [root], True), mine + [
                 {"globPattern": {"baseUri": Path(outside).as_uri(), "pattern": "*.{Mod,mod}"}}])
-            self.assertEqual(len(file_watchers(dirs, None, True)), 4)
-            self.assertEqual(len(file_watchers([root + "x"], root, True)), 2)   # not under root
+            self.assertEqual(len(file_watchers(dirs, [], True)), 4)
+            self.assertEqual(len(file_watchers([root + "x"], [root], True)), 2)   # not under root
+            self.assertEqual(file_watchers(dirs, [root, outside], True), mine)   # two folders (E4)
 
 
 class InnerDeclarations(unittest.TestCase):

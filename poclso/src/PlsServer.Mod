@@ -9,6 +9,7 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    definition and documentSymbol, references, documentHighlight,
    prepareRename, rename, the command pocls.renameAcrossProject,
    workspace/symbol, indexing while idle and the file watchers.
+   With server.py in the same commit (E4): the workspace folders.
    Columns inside are bytes, as in PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
@@ -109,7 +110,8 @@ VAR
   handlers: RopeTables.Table;
   documents: Document;              (* in the order opened *)
   encoding: INTEGER;
-  root: Rope;                       (* NIL if none *)
+  root: Rope;                       (* the first workspace folder; NIL if none *)
+  folders: Ropes.PieceList;         (* the workspace folders (E4) *)
   initOptions, clientSettings: Json.Object;
   settings: PlsPoc.Settings;
   debounceMs: LONGINT;
@@ -342,6 +344,18 @@ BEGIN
   RETURN TRUE
 END SameList;
 
+PROCEDURE InList(VAR l: Ropes.PieceList; r: Rope): BOOLEAN;
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO l.n - 1 DO IF Ropes.Equal(l.items[i], r) THEN RETURN TRUE END END;
+  RETURN FALSE
+END InList;
+
+PROCEDURE SameRope(a, b: Rope): BOOLEAN;
+(* NIL only for NIL *)
+BEGIN RETURN (a = NIL) & (b = NIL) OR (a # NIL) & (b # NIL) & Ropes.Equal(a, b)
+END SameRope;
+
 PROCEDURE SameSettings(VAR a, b: PlsPoc.Settings): BOOLEAN;
 BEGIN
   RETURN Ropes.Equal(a.poc, b.poc) & SameList(a.importPath, b.importPath)
@@ -394,6 +408,11 @@ BEGIN
       IF a # NIL THEN Ropes.AppendPiece(s.importPath, Absolute(base, a)) END
     END
   END;
+  (* each workspace folder is a root of the import path, after
+     importPath, so its modules can import each other's (E4) *)
+  FOR i := 0 TO folders.n - 1 DO
+    IF ~InList(s.importPath, folders.items[i]) THEN Ropes.AppendPiece(s.importPath, folders.items[i]) END
+  END;
   Ropes.ClearList(args);
   v := Field(merged, "arguments");
   IF (v # NIL) & (v IS Json.Array) THEN
@@ -432,7 +451,7 @@ BEGIN
     RETURN FALSE   (* as before: keep what is cached *)
   END;
   settings := s;
-  IF (project = NIL) OR ~Ropes.Equal(newCache, cacheRoot) THEN
+  IF (project = NIL) OR ~Ropes.Equal(newCache, cacheRoot) OR ~SameRope(project.root, root) THEN
     IF project # NIL THEN PlsPoc.Close(project) END;
     cacheRoot := newCache;
     project := PlsPoc.NewProject(root, cacheRoot, settings)
@@ -691,18 +710,20 @@ BEGIN
   RETURN Ropes.HasPrefixRope(p, Ropes.AppendChar(r, "/"))
 END Within;
 
-PROCEDURE FileWatchers(VAR importPath: Ropes.PieceList; root: Rope; relative: BOOLEAN): Json.Array;
+PROCEDURE FileWatchers(VAR importPath, folders: Ropes.PieceList; relative: BOOLEAN): Json.Array;
 (* file_watchers: the watchers of the project's sources: those in the
    workspace, and, if the client takes relative patterns, those in each
-   directory of the import path outside it (that exists) *)
-VAR watchers: Json.Array; w, g: Json.Object; i: LONGINT; d: Rope;
+   directory of the import path outside its folders (that exists) *)
+VAR watchers: Json.Array; w, g: Json.Object; i, j: LONGINT; d: Rope; inside: BOOLEAN;
 BEGIN
   watchers := Json.NewArray();
   w := Json.NewObject(); w.PutStr("globPattern", "**/*.{Mod,mod}"); watchers.Append(w);
   IF relative THEN
     FOR i := 0 TO importPath.n - 1 DO
       d := importPath.items[i];
-      IF PlsFiles.IsDir(d) & ~((root # NIL) & Within(d, root)) THEN
+      inside := FALSE;
+      FOR j := 0 TO folders.n - 1 DO inside := inside OR Within(d, folders.items[j]) END;
+      IF PlsFiles.IsDir(d) & ~inside THEN
         g := Json.NewObject();
         g.PutRope("baseUri", PlsUris.FromPath(PlsPaths.Abspath(d)));
         g.PutStr("pattern", SourcePattern);
@@ -732,7 +753,7 @@ BEGIN
   IF ~Truthy(Field(watched, "dynamicRegistration")) OR (project = NIL) THEN RETURN END;
   PlsPoc.EnvImportPath(dirs);
   FOR i := 0 TO settings.importPath.n - 1 DO Ropes.AppendPiece(dirs, settings.importPath.items[i]) END;
-  watchers := FileWatchers(dirs, root, Truthy(Field(watched, "relativePatternSupport")));
+  watchers := FileWatchers(dirs, folders, Truthy(Field(watched, "relativePatternSupport")));
   text := Json.ToRope(watchers);
   IF (watching # NIL) & Ropes.Equal(text, watching) THEN RETURN END;
   IF watching # NIL THEN
@@ -752,7 +773,7 @@ END Watch;
 
 PROCEDURE OnInitialize(params: Json.Value): Json.Value;
 VAR p, caps, general, options, result, sync, save, info: Json.Object; v: Json.Value;
-    offered, folders, trigger: Json.Array; i: LONGINT; s, rootUri, path: Rope;
+    offered, given, trigger: Json.Array; i: LONGINT; s, rootUri, path: Rope; rest: Ropes.PieceList;
 BEGIN
   p := AsObject(params);
   caps := ObjectField(p, "capabilities");
@@ -767,20 +788,27 @@ BEGIN
       IF (s # NIL) & Ropes.EqualString(s, "utf-8") THEN encoding := PlsPositions.utf8 END
     END
   END;
-  rootUri := StringField(p, "rootUri");
-  IF (rootUri = NIL) OR (Ropes.Length(rootUri) = 0) THEN
-    rootUri := NIL;
-    v := Field(p, "workspaceFolders");
-    IF (v # NIL) & (v IS Json.Array) & (v(Json.Array).length > 0) THEN
-      folders := v(Json.Array);
-      rootUri := StringField(AsObject(folders.Item(0)), "uri")
+  Ropes.ClearList(folders);
+  v := Field(p, "workspaceFolders");
+  IF (v # NIL) & (v IS Json.Array) THEN
+    given := v(Json.Array);
+    FOR i := 0 TO given.length - 1 DO
+      s := StringField(AsObject(given.Item(i)), "uri");
+      IF (s # NIL) & PlsUris.ToPath(s, path) THEN Ropes.AppendPiece(folders, path) END
     END
   END;
-  IF (rootUri # NIL) & (Ropes.Length(rootUri) > 0) THEN
+  rootUri := StringField(p, "rootUri");
+  IF ((rootUri = NIL) OR (Ropes.Length(rootUri) = 0)) & (folders.n > 0) THEN
+    root := folders.items[0]
+  ELSIF (rootUri # NIL) & (Ropes.Length(rootUri) > 0) THEN
     IF PlsUris.ToPath(rootUri, path) THEN root := path END
   ELSE
     s := StringField(p, "rootPath");
     IF (s # NIL) & (Ropes.Length(s) > 0) THEN root := PlsPaths.Abspath(s) END
+  END;
+  IF (root # NIL) & ~InList(folders, root) THEN   (* the root first *)
+    rest := folders; Ropes.ClearList(folders); Ropes.AppendPiece(folders, root);
+    FOR i := 0 TO rest.n - 1 DO Ropes.AppendPiece(folders, rest.items[i]) END
   END;
   options := ObjectField(p, "initializationOptions");
   IF (options # NIL) & options.Has("pocls") THEN initOptions := ObjectField(options, "pocls")
@@ -818,6 +846,10 @@ BEGIN
   options := Json.NewObject(); trigger := Json.NewArray(); trigger.AppendStr(RenameAcross);
   options.Put("commands", trigger);
   caps.Put("executeCommandProvider", options);
+  options := Json.NewObject(); info := Json.NewObject();
+  info.PutBool("supported", TRUE); info.PutBool("changeNotifications", TRUE);
+  options.Put("workspaceFolders", info);
+  caps.Put("workspace", options);
   result.Put("capabilities", caps);
   info := Json.NewObject(); info.PutStr("name", "poclso"); info.PutStr("version", Version);
   result.Put("serverInfo", info);
@@ -850,6 +882,41 @@ BEGIN
   END;
   RETURN NIL
 END OnDidChangeConfiguration;
+
+PROCEDURE OnDidChangeWorkspaceFolders(params: Json.Value): Json.Value;
+(* folders added and removed: the root is the first left (E4) *)
+VAR event: Json.Object; v: Json.Value; a: Json.Array; i: LONGINT; s, path: Rope;
+    removed, left: Ropes.PieceList;
+BEGIN
+  Ropes.ClearList(removed); Ropes.ClearList(left);
+  event := ObjectField(AsObject(params), "event");
+  v := Field(event, "removed");
+  IF (v # NIL) & (v IS Json.Array) THEN
+    a := v(Json.Array);
+    FOR i := 0 TO a.length - 1 DO
+      s := StringField(AsObject(a.Item(i)), "uri");
+      IF (s # NIL) & PlsUris.ToPath(s, path) THEN Ropes.AppendPiece(removed, path) END
+    END
+  END;
+  FOR i := 0 TO folders.n - 1 DO
+    IF ~InList(removed, folders.items[i]) THEN Ropes.AppendPiece(left, folders.items[i]) END
+  END;
+  v := Field(event, "added");
+  IF (v # NIL) & (v IS Json.Array) THEN
+    a := v(Json.Array);
+    FOR i := 0 TO a.length - 1 DO
+      s := StringField(AsObject(a.Item(i)), "uri");
+      IF (s # NIL) & PlsUris.ToPath(s, path) & ~InList(left, path) THEN Ropes.AppendPiece(left, path) END
+    END
+  END;
+  folders := left;
+  IF folders.n > 0 THEN root := folders.items[0] ELSE root := NIL END;
+  IF ApplySettings() THEN
+    Schedule(NIL, FALSE, FALSE);
+    Watch
+  END;
+  RETURN NIL
+END OnDidChangeWorkspaceFolders;
 
 PROCEDURE TextDocument(params: Json.Value): Json.Object;
 VAR item: Json.Object;
@@ -3252,6 +3319,7 @@ BEGIN
   On("initialized", OnInitialized);
   On("shutdown", OnShutdown);
   On("workspace/didChangeConfiguration", OnDidChangeConfiguration);
+  On("workspace/didChangeWorkspaceFolders", OnDidChangeWorkspaceFolders);
   On("textDocument/didOpen", OnDidOpen);
   On("textDocument/didChange", OnDidChange);
   On("textDocument/didSave", OnDidSave);
@@ -3269,7 +3337,7 @@ BEGIN
   On("workspace/symbol", OnWorkspaceSymbol);
   On("workspace/didChangeWatchedFiles", OnDidChangeWatchedFiles);
   InitHeadings;
-  documents := NIL; encoding := PlsPositions.utf16; root := NIL;
+  documents := NIL; encoding := PlsPositions.utf16; root := NIL; Ropes.ClearList(folders);
   initOptions := NIL; clientSettings := NIL; debounceMs := 300; cacheRoot := NIL;
   project := NIL; initialized := FALSE; shutdownRequested := FALSE;
   Ropes.ClearList(pending); hasDeadline := FALSE;

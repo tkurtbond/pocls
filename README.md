@@ -201,6 +201,13 @@ reconnecting) writes only those whose source, or an interface they
 import, has changed since (a library rebuilt included); a poc
 reinstalled or rebuilt writes them all again.
 
+Each workspace folder is a root of the import path, after `importPath`,
+so a module in one folder can import a module at the top of another
+(and of its own, from a directory below). The first folder is the root:
+its `.pocls.json` is read, and relative paths are taken from it. Folders
+added and removed while pocls runs (`workspace/didChangeWorkspaceFolders`)
+are followed; when the root is removed, the next folder becomes it.
+
 `POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
 (`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides
 which library interfaces poc reads.

@@ -9,8 +9,12 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    and modules.json (_read_modules_file, _load_modules, save_modules),
    written byte for byte as json.dump writes it.
 
-   Not yet (D4.6 and later): -index, show_module, interface_file and
-   the rest. Texts are bytes, never decoded. *)
+   From poc.py at 8b9110c (D4.6): show_module, interface_file,
+   _interface_declarations, interface_names, count_interface,
+   summarize_interface, declaration_in_interface and
+   declaration_position.
+
+   Not yet (D4.7): -index. Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
   PlsSha256, PlsPaths, PlsFiles, PlsRun, PlsScanner, PlsPositions;
@@ -82,12 +86,16 @@ TYPE
     stamp: Rope;                       (* _poc_stamp; NIL if poc is not found *)
     modulesDirty: BOOLEAN;
     interfaceCache: RopeTables.Table;  (* _hash(path, text, sym) -> BoolEntry *)
+    showCache: RopeTables.Table;       (* module, fromDir, the .sym's hash -> TextEntry *)
     libraryDirs*: Ropes.PieceList
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
 
 CONST
+  summaryLines* = 24;       (* an interface this long or shorter is shown whole *)
+  summaryNames* = 8;        (* names listed for each CONST, TYPE or VAR section *)
+  summaryProcedures* = 20;
   Mark* = "(* pocls: ";   (* INTERFACE_MARK: pocls never checks a text that starts with it *)
 
 (* -- poc's messages *)
@@ -624,6 +632,7 @@ BEGIN
   p.stamp := PocStamp(p.settings.poc);
   p.modulesDirty := FALSE;
   p.interfaceCache := RopeTables.New(NIL);
+  p.showCache := RopeTables.New(NIL);
   p.checked := RopeTables.New(NIL);
   LibraryDirs(p);
   LoadModules(p)
@@ -997,6 +1006,7 @@ BEGIN
   state.dependencies := key; state.ok := run.status = 0; state.sym := NIL;
   IF state.ok & (sym # NIL) THEN state.sym := PlsFiles.Hash(sym) END;
   p.modulesDirty := TRUE;
+  RopeTables.Clear(p.showCache);
   RETURN TRUE
 END Emit;
 
@@ -1097,5 +1107,379 @@ BEGIN
     NEW(k); k.value := key; RopeTables.Put(p.checked, path, k)
   END
 END Check;
+
+(* -- interfaces, as poc -show-module prints them *)
+
+PROCEDURE ShowModule*(p: Project; module, fromPath: Rope): Rope;
+(* show_module: poc -show-module's text for module, NIL if poc finds
+   none. Kept by the interface poc reads, which another server sharing
+   the cache may rewrite; a failure is not kept, so the next hover asks
+   poc again. *)
+VAR text, fromDir, library, sym, hash, key: Rope; r: Result; chain, done, args: Ropes.PieceList;
+    e: RopeTables.Entry; t: TextEntry; run: PlsRun.Result; b: Ropes.Builder;
+BEGIN
+  IF fromPath # NIL THEN
+    text := TextOf(p, fromPath);
+    IF text # NIL THEN
+      InitResult(r);
+      Ropes.ClearList(chain); Ropes.AppendPiece(chain, fromPath); Ropes.ClearList(done);
+      IF ~WriteInterfaces(p, fromPath, text, r, chain, done, RopeTables.New(NIL)) THEN
+        SaveModules(p); RETURN NIL
+      END;
+      SaveModules(p)
+    END;
+    fromDir := PlsPaths.Dirname(fromPath)
+  ELSE fromDir := NIL
+  END;
+  library := LibraryOf(p, module);
+  IF library # NIL THEN sym := PlsPaths.Join(library, Ropes.AppendString(module, ".sym"))
+  ELSIF (fromDir = NIL) OR (Ropes.Length(fromDir) = 0) THEN sym := SymOf(p, module, Locate(p, module, NIL))
+  ELSE sym := SymOf(p, module, Locate(p, module, fromDir))
+  END;
+  hash := PlsFiles.Hash(sym);
+  Ropes.StartBuilder(b);
+  Ropes.PutRope(b, module); Ropes.PutChar(b, 0X); Ropes.PutRope(b, fromDir); Ropes.PutChar(b, 0X);
+  Ropes.PutRope(b, hash);
+  key := Ropes.Built(b);
+  e := RopeTables.Find(p.showCache, key);
+  IF e # NIL THEN RETURN e(TextEntry).text END;
+  InitResult(r);
+  Ropes.ClearList(args);
+  Ropes.AppendPiece(args, Ropes.FromString("-show-module"));
+  Ropes.AppendPiece(args, module);
+  IF ~Run(p, args, p.emptyDir, run, r) OR (run.status # 0) THEN RETURN NIL END;
+  NEW(t); t.text := run.out; RopeTables.Put(p.showCache, key, t);
+  RETURN run.out
+END ShowModule;
+
+PROCEDURE InterfaceFile*(p: Project; module, fromPath: Rope; VAR path, text: Rope): BOOLEAN;
+(* interface_file: a read-only file holding module's interface, as poc
+   -show-module prints it, for a module with no source to go to (one
+   from a library): its path and its text; FALSE if poc finds no module *)
+VAR shown, d, old, new, fromDir: Rope;
+BEGIN
+  shown := ShowModule(p, module, fromPath);
+  IF shown = NIL THEN RETURN FALSE END;
+  text := Ropes.Cat(Ropes.FromString(Mark), module);
+  text := Ropes.AppendString(text, "'s interface, from poc -show-module; its source was not found. *)");
+  text := Ropes.Cat(Ropes.AppendChar(text, 0AX), shown);
+  IF fromPath # NIL THEN fromDir := PlsPaths.Dirname(fromPath) ELSE fromDir := NIL END;
+  d := PlsPaths.Join(PlsPaths.JoinString(p.base, "interfaces"), Ropes.Substring(HashOf(fromDir), 0, 16));
+  path := PlsPaths.Join(d, Ropes.AppendString(module, ".Def"));
+  IF PlsFiles.Read(path, old) & Ropes.Equal(old, text) THEN RETURN TRUE END;
+  IF ~PlsFiles.MakeDirs(d) THEN RETURN FALSE END;
+  new := Ropes.Cat(Ropes.AppendString(path, ".new-"), Ropes.FromInt(Platform.PID));
+  IF ~PlsFiles.WriteMode(new, text, 292) (* 444 octal *) OR ~PlsFiles.Rename(new, path) THEN
+    IF PlsFiles.Remove(new) THEN END;
+    RETURN FALSE
+  END;
+  RETURN TRUE
+END InterfaceFile;
+
+PROCEDURE InterfaceLines*(interface: Rope): Ropes.Pieces;
+(* interface.splitlines(), for poc's text: split at newlines, with no
+   empty last line for a final newline *)
+VAR nl: ARRAY 2 OF CHAR; n: LONGINT;
+BEGIN
+  n := Ropes.Length(interface);
+  IF (n > 0) & (Ropes.Fetch(interface, n - 1) = 0AX) THEN interface := Ropes.Substring(interface, 0, n - 1) END;
+  nl[0] := 0AX; nl[1] := 0X;
+  RETURN Ropes.SplitArray(interface, nl)
+END InterfaceLines;
+
+PROCEDURE Spaces(line: Rope; i: LONGINT): LONGINT;
+(* the end of the white space at i *)
+VAR n: LONGINT;
+BEGIN
+  n := Ropes.Length(line);
+  WHILE (i < n) & IsSpace(Ropes.Fetch(line, i)) DO INC(i) END;
+  RETURN i
+END Spaces;
+
+PROCEDURE Word(line: Rope; i: LONGINT): LONGINT;
+(* the end of the \w characters at i *)
+VAR n: LONGINT;
+BEGIN
+  n := Ropes.Length(line);
+  WHILE (i < n) & IsWordChar(Ropes.Fetch(line, i)) DO INC(i) END;
+  RETURN i
+END Word;
+
+PROCEDURE AnyOf(line: Rope; i: LONGINT; set: ARRAY OF CHAR): BOOLEAN;
+(* line[i] is one of set's characters *)
+VAR c: CHAR; j: LONGINT;
+BEGIN
+  IF i >= Ropes.Length(line) THEN RETURN FALSE END;
+  c := Ropes.Fetch(line, i); j := 0;
+  WHILE (j < LEN(set)) & (set[j] # 0X) DO
+    IF set[j] = c THEN RETURN TRUE END;
+    INC(j)
+  END;
+  RETURN FALSE
+END AnyOf;
+
+PROCEDURE Declares(line: Rope; VAR start, end: LONGINT): BOOLEAN;
+(* _DECLARED, ^\s+(\w+)[*-]?\s*[,:=]: the name is line[start .. end-1] *)
+VAR i: LONGINT;
+BEGIN
+  start := Spaces(line, 0);
+  IF start = 0 THEN RETURN FALSE END;
+  end := Word(line, start);
+  IF end = start THEN RETURN FALSE END;
+  i := end;
+  IF AnyOf(line, i, "*-") THEN INC(i) END;
+  RETURN AnyOf(line, Spaces(line, i), ",:=")
+END Declares;
+
+PROCEDURE ProcedureName(line: Rope; VAR start, end: LONGINT): BOOLEAN;
+(* _PROCEDURE, ^\s+PROCEDURE\s*(\w+)[*-]?: not a type-bound one *)
+VAR i: LONGINT;
+BEGIN
+  i := Spaces(line, 0);
+  IF (i = 0) OR ~Ropes.MatchAt(line, i, "PROCEDURE") THEN RETURN FALSE END;
+  start := Spaces(line, i + 9); end := Word(line, start);
+  RETURN end > start
+END ProcedureName;
+
+PROCEDURE NameAt(line: Rope; i: LONGINT; name: Rope; VAR column: LONGINT): BOOLEAN;
+(* NAME[*-]?\s* at i, its column in column; the next character is left to the caller *)
+BEGIN
+  column := i;
+  RETURN Ropes.MatchAtRope(line, i, name)
+END NameAt;
+
+PROCEDURE DeclarationOf(line, name: Rope; VAR column: LONGINT; VAR isProcedure: BOOLEAN): BOOLEAN;
+(* _interface_declarations' patterns:
+   ^\s+PROCEDURE\s*(?:\([^)]*\)\s* )?(NAME)[*-]?\s*[(;:]  (with no space before the ?), or
+   ^(\s+)(NAME)[*-]?\s*[,:=] *)
+VAR i, j, close: LONGINT;
+BEGIN
+  i := Spaces(line, 0);
+  IF i = 0 THEN RETURN FALSE END;
+  IF Ropes.MatchAt(line, i, "PROCEDURE") THEN
+    j := Spaces(line, i + 9);
+    IF AnyOf(line, j, "(") THEN
+      close := Ropes.IndexChar(line, ")", j);
+      IF close >= 0 THEN j := Spaces(line, close + 1) ELSE j := -1 END
+    END;
+    IF (j >= 0) & NameAt(line, j, name, column) THEN
+      j := j + Ropes.Length(name);
+      IF AnyOf(line, j, "*-") THEN INC(j) END;
+      IF AnyOf(line, Spaces(line, j), "(;:") THEN isProcedure := TRUE; RETURN TRUE END
+    END
+  END;
+  IF NameAt(line, i, name, column) THEN
+    j := i + Ropes.Length(name);
+    IF AnyOf(line, j, "*-") THEN INC(j) END;
+    IF AnyOf(line, Spaces(line, j), ",:=") THEN isProcedure := FALSE; RETURN TRUE END
+  END;
+  RETURN FALSE
+END DeclarationOf;
+
+PROCEDURE SectionOf(stripped: Rope): Rope;
+(* stripped if it is CONST, TYPE or VAR; else NIL *)
+BEGIN
+  IF Ropes.EqualString(stripped, "CONST") OR Ropes.EqualString(stripped, "TYPE")
+      OR Ropes.EqualString(stripped, "VAR") THEN
+    RETURN stripped
+  END;
+  RETURN NIL
+END SectionOf;
+
+PROCEDURE FindDeclaration(interface, name: Rope; VAR line, column: LONGINT; VAR text, section: Rope): BOOLEAN;
+(* the first of _interface_declarations: its line index, the line, its
+   section keyword (NIL for a procedure), the name's column *)
+VAR lines: Ropes.Pieces; i: LONGINT; stripped, current: Rope; isProcedure: BOOLEAN;
+BEGIN
+  lines := InterfaceLines(interface); current := NIL;
+  FOR i := 0 TO LEN(lines^) - 1 DO
+    stripped := Ropes.Trim(lines[i]);
+    IF SectionOf(stripped) # NIL THEN current := stripped
+    ELSIF DeclarationOf(lines[i], name, column, isProcedure) THEN
+      line := i; text := lines[i];
+      IF isProcedure THEN section := NIL ELSE section := current END;
+      RETURN TRUE
+    END
+  END;
+  RETURN FALSE
+END FindDeclaration;
+
+PROCEDURE WithoutSemicolon(r: Rope): Rope;
+(* r.rstrip(";") *)
+VAR n: LONGINT;
+BEGIN
+  n := Ropes.Length(r);
+  WHILE (n > 0) & (Ropes.Fetch(r, n - 1) = ";") DO DEC(n) END;
+  RETURN Ropes.Substring(r, 0, n)
+END WithoutSemicolon;
+
+PROCEDURE InterfaceNames*(interface: Rope; VAR names, kinds, decls: Ropes.PieceList);
+(* interface_names: the names poc -show-module's text declares, each
+   with CONST, TYPE, VAR or PROCEDURE and the declaration as written
+   there, without its ";". Type-bound procedures, named through their
+   receiver's type, are left out. *)
+VAR lines: Ropes.Pieces; i, start, end, stop, j: LONGINT; line, stripped, section, decl, kind: Rope;
+BEGIN
+  Ropes.ClearList(names); Ropes.ClearList(kinds); Ropes.ClearList(decls);
+  lines := InterfaceLines(interface); section := NIL;
+  FOR i := 0 TO LEN(lines^) - 1 DO
+    line := lines[i]; stripped := Ropes.Trim(line);
+    IF SectionOf(stripped) # NIL THEN section := stripped
+    ELSIF ProcedureName(line, start, end) THEN
+      section := NIL;
+      Ropes.AppendPiece(names, Ropes.Substring(line, start, end - start));
+      Ropes.AppendPiece(kinds, Ropes.FromString("PROCEDURE"));
+      Ropes.AppendPiece(decls, WithoutSemicolon(stripped))
+    ELSIF ~Ropes.HasPrefix(line, "    ") THEN section := NIL
+    ELSIF (section # NIL) & Declares(line, start, end) THEN
+      (* re.findall(r"\w+", the text before the first ":" or "=") *)
+      decl := WithoutSemicolon(stripped); kind := section;
+      stop := 0;
+      WHILE (stop < Ropes.Length(stripped)) & ~AnyOf(stripped, stop, ":=") DO INC(stop) END;
+      j := 0;
+      WHILE j < stop DO
+        end := Word(stripped, j);
+        IF end > j THEN
+          IF end > stop THEN end := stop END;
+          Ropes.AppendPiece(names, Ropes.Substring(stripped, j, end - j));
+          Ropes.AppendPiece(kinds, kind); Ropes.AppendPiece(decls, decl);
+          j := end
+        ELSE INC(j)
+        END
+      END
+    END
+  END
+END InterfaceNames;
+
+PROCEDURE CountWord(VAR b: Ropes.Builder; VAR first: BOOLEAN; n: LONGINT; one, many: ARRAY OF CHAR);
+BEGIN
+  IF n # 0 THEN
+    IF ~first THEN Ropes.PutString(b, ", ") END;
+    first := FALSE;
+    Ropes.PutInt(b, n); Ropes.PutChar(b, " ");
+    IF n = 1 THEN Ropes.PutString(b, one) ELSE Ropes.PutString(b, many) END
+  END
+END CountWord;
+
+PROCEDURE CountInterface*(interface: Rope): Rope;
+(* count_interface: how many constants, types, variables and procedures
+   poc -show-module's text declares: "67 constants, 4 types, 4 procedures" *)
+VAR lines: Ropes.Pieces; i, consts, types, vars, procs, start, end: LONGINT;
+    line, stripped, section: Rope; b: Ropes.Builder; first: BOOLEAN;
+BEGIN
+  consts := 0; types := 0; vars := 0; procs := 0; section := NIL;
+  lines := InterfaceLines(interface);
+  FOR i := 0 TO LEN(lines^) - 1 DO
+    line := lines[i]; stripped := Ropes.Trim(line);
+    IF SectionOf(stripped) # NIL THEN section := stripped
+    ELSIF Ropes.HasPrefix(stripped, "PROCEDURE") THEN section := NIL; INC(procs)
+    ELSIF (section # NIL) & Ropes.HasPrefix(line, "    ") & Declares(line, start, end) THEN
+      IF Ropes.EqualString(section, "CONST") THEN INC(consts)
+      ELSIF Ropes.EqualString(section, "TYPE") THEN INC(types)
+      ELSE INC(vars)
+      END
+    ELSIF ~Ropes.HasPrefix(line, "    ") THEN section := NIL
+    END
+  END;
+  Ropes.StartBuilder(b); first := TRUE;
+  CountWord(b, first, consts, "constant", "constants");
+  CountWord(b, first, types, "type", "types");
+  CountWord(b, first, vars, "variable", "variables");
+  CountWord(b, first, procs, "procedure", "procedures");
+  IF first THEN RETURN Ropes.FromString("nothing exported") END;
+  RETURN Ropes.Built(b)
+END CountInterface;
+
+PROCEDURE CloseSection(VAR out: Ropes.PieceList; VAR section: Rope; VAR names: Ropes.PieceList);
+(* summarize_interface's close() *)
+VAR b: Ropes.Builder; i: LONGINT;
+BEGIN
+  IF section # NIL THEN
+    Ropes.StartBuilder(b); Ropes.PutString(b, "  "); Ropes.PutRope(b, section); Ropes.PutChar(b, " ");
+    i := 0;
+    WHILE (i < names.n) & (i < summaryNames) DO
+      IF i > 0 THEN Ropes.PutString(b, ", ") END;
+      Ropes.PutRope(b, names.items[i]); INC(i)
+    END;
+    IF names.n > summaryNames THEN
+      (* ", … (* N in all *)" *)
+      Ropes.PutString(b, ", "); Ropes.PutChar(b, 0E2X); Ropes.PutChar(b, 80X); Ropes.PutChar(b, 0A6X);
+      Ropes.PutString(b, " (* "); Ropes.PutInt(b, names.n); Ropes.PutString(b, " in all *)")
+    END;
+    Ropes.AppendPiece(out, Ropes.Built(b));
+    section := NIL
+  END
+END CloseSection;
+
+PROCEDURE SummarizeInterface*(interface: Rope): Rope;
+(* summarize_interface: poc -show-module's text for a hover. Its first
+   line, all that some clients show at once, also says how many of each
+   kind of name the module exports. The rest is the text whole if
+   short; else each CONST, TYPE and VAR section as one line of its names
+   (the first few, and how many), and the procedures' headings (the
+   first summaryProcedures). *)
+VAR lines: Ropes.Pieces; n, i, procedures, start, end: LONGINT; out, names: Ropes.PieceList;
+    line, stripped, section, first: Rope; nl: ARRAY 2 OF CHAR; skip: BOOLEAN;
+BEGIN
+  n := Ropes.Length(interface);
+  WHILE (n > 0) & (Ropes.Fetch(interface, n - 1) = 0AX) DO DEC(n) END;
+  lines := InterfaceLines(Ropes.Substring(interface, 0, n));
+  nl[0] := 0AX; nl[1] := 0X;
+  IF (n > 0) & Ropes.HasPrefix(lines[0], "MODULE ") THEN
+    first := Ropes.AppendString(lines[0], "  (* ");
+    first := Ropes.Cat(first, CountInterface(interface));
+    lines[0] := Ropes.AppendString(first, " *)")
+  END;
+  IF n = 0 THEN RETURN NIL END;
+  Ropes.ClearList(out);
+  IF LEN(lines^) <= summaryLines THEN
+    FOR i := 0 TO LEN(lines^) - 1 DO Ropes.AppendPiece(out, lines[i]) END;
+    RETURN Ropes.JoinList(out, nl)
+  END;
+  section := NIL; procedures := 0;
+  FOR i := 0 TO LEN(lines^) - 1 DO
+    line := lines[i]; stripped := Ropes.Trim(line); skip := FALSE;
+    IF SectionOf(stripped) # NIL THEN
+      CloseSection(out, section, names);
+      section := stripped; Ropes.ClearList(names); skip := TRUE
+    ELSIF section # NIL THEN
+      IF Declares(line, start, end) & Ropes.HasPrefix(line, "    ") THEN
+        Ropes.AppendPiece(names, Ropes.Substring(line, start, end - start)); skip := TRUE
+      ELSE CloseSection(out, section, names)
+      END
+    END;
+    IF ~skip THEN
+      IF Ropes.HasPrefix(stripped, "PROCEDURE") THEN
+        INC(procedures);
+        skip := procedures > summaryProcedures
+      ELSIF Ropes.HasPrefix(stripped, "END ") & (procedures > summaryProcedures) THEN
+        Ropes.AppendPiece(out, Ropes.AppendString(Ropes.Cat(Ropes.FromString("  (* and "),
+          Ropes.FromInt(procedures - summaryProcedures)), " more procedures *)"))
+      END;
+      IF ~skip THEN Ropes.AppendPiece(out, line) END
+    END
+  END;
+  CloseSection(out, section, names);
+  RETURN Ropes.JoinList(out, nl)
+END SummarizeInterface;
+
+PROCEDURE DeclarationInInterface*(interface, name: Rope): Rope;
+(* declaration_in_interface: the declaration of name in poc
+   -show-module's text, under the keyword of its section: "PROCEDURE
+   P*(x: INTEGER): INTEGER;" or "CONST max* = 10;"; NIL if none *)
+VAR line, column: LONGINT; text, section: Rope;
+BEGIN
+  IF ~FindDeclaration(interface, name, line, column, text, section) THEN RETURN NIL END;
+  text := Ropes.Trim(text);
+  IF section = NIL THEN RETURN text END;
+  RETURN Ropes.Cat(Ropes.AppendChar(section, " "), text)
+END DeclarationInInterface;
+
+PROCEDURE DeclarationPosition*(interface, name: Rope; VAR line, column: LONGINT): BOOLEAN;
+(* declaration_position: where name is declared in poc -show-module's
+   text, both 0-based, the column in bytes *)
+VAR text, section: Rope;
+BEGIN RETURN FindDeclaration(interface, name, line, column, text, section)
+END DeclarationPosition;
 
 END PlsPoc.

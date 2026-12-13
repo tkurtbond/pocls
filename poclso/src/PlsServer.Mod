@@ -2,14 +2,16 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
 
 (* Ported from pocls/server.py at fdb3ce5: Server's loop, dispatch,
    settings, lifecycle, the document notifications, the checks and
-   their diagnostics (D4.4). Not yet: the file watchers, indexing while
-   idle, and every request about names (hover, definition, symbols,
-   completion, references, rename, ...), which come in D4.5 and after.
-   A documentSymbol request is answered with null, not advertised,
-   until then. Columns inside are bytes, as in PlsScanner. *)
+   their diagnostics (D4.4).
+   From server.py at 8b9110c (D4.6): hover, definition, documentSymbol,
+   completion and signatureHelp, by the scanner and poc -show-module.
+   Not yet: the file watchers, indexing while idle, poc's name index for
+   those requests and the others about names (references, rename, ...),
+   which come in D4.7 and after. Columns inside are bytes, as in
+   PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
-  PlsLog, PlsRpc, PlsPoc, PlsPaths, PlsUris, PlsFiles, PlsPositions, PlsScanner;
+  PlsLog, PlsRpc, PlsPoc, PlsPaths, PlsUris, PlsFiles, PlsPositions, PlsScanner, PlsMembers;
 
 CONST
   Version* = "0.1.0";
@@ -21,6 +23,14 @@ CONST
 
   MaxDelay = 2000000000;    (* ns: checks wait for a pause in messages no longer than this *)
   Slice = 200;              (* ms: the longest wait, so a stop request is seen *)
+
+  (* UNIVERSE_TYPES, ..., KEYWORDS: sorted *)
+  UniverseTypes = "BOOLEAN CARDINAL CHAR HUGECARD HUGEINT INTEGER LONGCARD LONGINT LONGREAL REAL SET SHORTCARD SHORTINT";
+  UniverseConstants = "FALSE TRUE";
+  UniverseProcedures = "ABS ASH ASSERT CAP CHR COPY DEC ENTIER EXCL HALT INC INCL LEN LONG MAX MIN NEW ODD ORD SHORT SIZE VAL";
+  SystemTypes = "ADDRESS BYTE CARD CARD16 CARD32 CARD64 CARD8 INT16 INT32 INT64 INT8 PTR SET32 SET64";
+  SystemProcedures = "ADR BIT GET LSH MOVE NEW PUT ROT VAL";
+  Keywords = "ARRAY BEGIN BY CASE CONST DIV DO ELSE ELSIF END EXIT FOR IF IMPORT IN IS LOOP MOD MODULE NIL OF OR POINTER PROCEDURE RECORD REPEAT RETURN THEN TO TYPE UNTIL VAR WHILE WITH";
 
 TYPE
   Rope = Ropes.Rope;
@@ -35,6 +45,17 @@ TYPE
   Handler = PROCEDURE (params: Json.Value): Json.Value;
   HandlerEntry = POINTER TO RECORD (RopeTables.EntryDesc) handler: Handler END;
   Mark = POINTER TO RECORD (RopeTables.EntryDesc) END;
+
+  (* a predeclared procedure's headings *)
+  Headings = POINTER TO RECORD (RopeTables.EntryDesc) forms: Ropes.PieceList END;
+  Longs = POINTER TO ARRAY OF LONGINT;
+
+  (* _resolver: reads the modules the module at path imports *)
+  ServerResolver = POINTER TO RECORD (PlsMembers.ResolverDesc)
+    path: Rope;
+    loaded: RopeTables.Table        (* module -> Loaded *)
+  END;
+  Loaded = POINTER TO RECORD (RopeTables.EntryDesc) context: PlsMembers.Context END;
 
 VAR
   handlers: RopeTables.Table;
@@ -54,6 +75,7 @@ VAR
   (* bad params of the message being handled *)
   bad: BOOLEAN;
   badMessage: Rope;
+  predeclaredHeadings, systemHeadings: RopeTables.Table;   (* name -> Headings *)
 
 (* -- reading params *)
 
@@ -581,7 +603,7 @@ END RunChecks;
 
 PROCEDURE OnInitialize(params: Json.Value): Json.Value;
 VAR p, caps, general, options, result, sync, save, info: Json.Object; v: Json.Value;
-    offered, folders: Json.Array; i: LONGINT; s, rootUri, path: Rope;
+    offered, folders, trigger: Json.Array; i: LONGINT; s, rootUri, path: Rope;
 BEGIN
   p := AsObject(params);
   caps := ObjectField(p, "capabilities");
@@ -626,6 +648,18 @@ BEGIN
   sync.PutBool("openClose", TRUE); sync.PutInt("change", 1);
   save := Json.NewObject(); save.PutBool("includeText", FALSE); sync.Put("save", save);
   caps.Put("textDocumentSync", sync);
+  caps.PutBool("hoverProvider", TRUE);
+  caps.PutBool("definitionProvider", TRUE);
+  caps.PutBool("documentSymbolProvider", TRUE);
+  options := Json.NewObject(); trigger := Json.NewArray(); trigger.AppendStr(".");
+  options.Put("triggerCharacters", trigger);
+  caps.Put("completionProvider", options);
+  options := Json.NewObject(); trigger := Json.NewArray();
+  trigger.AppendStr("("); trigger.AppendStr(",");
+  options.Put("triggerCharacters", trigger);
+  trigger := Json.NewArray(); trigger.AppendStr(")");
+  options.Put("retriggerCharacters", trigger);
+  caps.Put("signatureHelpProvider", options);
   result.Put("capabilities", caps);
   info := Json.NewObject(); info.PutStr("name", "poclso"); info.PutStr("version", Version);
   result.Put("serverInfo", info);
@@ -735,10 +769,948 @@ BEGIN
   RETURN NIL
 END OnDidClose;
 
+(* -- what is at a position (D4.6) *)
+
+PROCEDURE S(s: ARRAY OF CHAR): Rope;
+BEGIN RETURN Ropes.FromString(s)
+END S;
+
+PROCEDURE Empty(r: Rope): BOOLEAN;
+BEGIN RETURN Ropes.Length(r) = 0
+END Empty;
+
+PROCEDURE Cat3(a: ARRAY OF CHAR; b: Rope; c: ARRAY OF CHAR): Rope;
+BEGIN RETURN Ropes.AppendString(Ropes.Cat(Ropes.FromString(a), b), c)
+END Cat3;
+
+PROCEDURE Noted(a: ARRAY OF CHAR; b: Rope; c: ARRAY OF CHAR): Rope;
+(* "\n" + a + b + c *)
+VAR r: Rope;
+BEGIN r := Ropes.AppendChar(NIL, 0AX); RETURN Ropes.AppendString(Ropes.Cat(Ropes.AppendString(r, a), b), c)
+END Noted;
+
+PROCEDURE IsDigit(ch: CHAR): BOOLEAN;
+BEGIN RETURN (ch >= "0") & (ch <= "9")
+END IsDigit;
+
+PROCEDURE IsIdentChar(ch: CHAR): BOOLEAN;
+BEGIN
+  RETURN (ch >= "A") & (ch <= "Z") OR (ch >= "a") & (ch <= "z") OR IsDigit(ch) OR (ch = "_")
+END IsIdentChar;
+
+PROCEDURE IsBlank(ch: CHAR): BOOLEAN;
+(* \s, as Python's str.split and rstrip have it for ASCII *)
+BEGIN RETURN (ch = " ") OR (ch >= 09X) & (ch <= 0DX)
+END IsBlank;
+
+PROCEDURE Collapse(r: Rope): Rope;
+(* " ".join(r.split()) *)
+VAR b: Ropes.Builder; i, n: LONGINT; ch: CHAR; blank, any: BOOLEAN;
+BEGIN
+  Ropes.StartBuilder(b); n := Ropes.Length(r); blank := FALSE; any := FALSE;
+  FOR i := 0 TO n - 1 DO
+    ch := Ropes.Fetch(r, i);
+    IF IsBlank(ch) THEN blank := TRUE
+    ELSE
+      IF blank & any THEN Ropes.PutChar(b, " ") END;
+      Ropes.PutChar(b, ch); blank := FALSE; any := TRUE
+    END
+  END;
+  RETURN Ropes.Built(b)
+END Collapse;
+
+PROCEDURE PositionOf(params: Json.Value; VAR line, character: LONGINT);
+VAR pos: Json.Object;
+BEGIN
+  pos := ObjectField(AsObject(params), "position");
+  IF pos = NIL THEN Bad("no position"); line := -1; character := 0; RETURN END;
+  line := ENTIER(NumberOf(Field(pos, "line"), -1));
+  character := ENTIER(NumberOf(Field(pos, "character"), 0))
+END PositionOf;
+
+PROCEDURE DocumentAt(params: Json.Value; VAR doc: Document; VAR lines: Ropes.Pieces;
+                     VAR line, char: LONGINT): BOOLEAN;
+(* the document params name, its lines, and the position in them, its
+   column poclso's; FALSE if the document is not open or the line is
+   not in it *)
+VAR uri: Rope; character: LONGINT;
+BEGIN
+  uri := NeedString(TextDocument(params), "uri");
+  doc := NIL; lines := NIL;
+  IF bad THEN RETURN FALSE END;
+  doc := DocumentOf(uri);
+  IF doc = NIL THEN RETURN FALSE END;
+  lines := PlsPositions.SplitLines(doc.text);
+  PositionOf(params, line, character);
+  IF bad OR (line < 0) OR (line >= LEN(lines^)) THEN RETURN FALSE END;
+  char := PlsPositions.FromClient(lines[line], character, encoding);
+  RETURN TRUE
+END DocumentAt;
+
+PROCEDURE WordOf(params: Json.Value; VAR doc: Document; VAR lines: Ropes.Pieces;
+                 VAR line: LONGINT; VAR w: PlsScanner.Word): BOOLEAN;
+(* _word: the word at the position params give *)
+VAR char: LONGINT;
+BEGIN
+  RETURN DocumentAt(params, doc, lines, line, char) & PlsScanner.WordAt(lines[line], char, w)
+END WordOf;
+
+PROCEDURE UpTo(lines: Ropes.Pieces; line: LONGINT; last: Rope): Rope;
+(* "\n".join(lines[:line] + [last]) *)
+VAR b: Ropes.Builder; i: LONGINT;
+BEGIN
+  Ropes.StartBuilder(b);
+  FOR i := 0 TO line - 1 DO Ropes.PutRope(b, lines[i]); Ropes.PutChar(b, 0AX) END;
+  Ropes.PutRope(b, last);
+  RETURN Ropes.Built(b)
+END UpTo;
+
+PROCEDURE ImportNamed(VAR h: PlsScanner.Header; alias: Rope): LONGINT;
+(* _imports(doc)[alias]: the index of the import of that alias, the last
+   if there are two; -1 if none *)
+VAR i: LONGINT;
+BEGIN
+  IF alias = NIL THEN RETURN -1 END;
+  i := h.count - 1;
+  WHILE (i >= 0) & ~Ropes.Equal(h.imports[i].alias, alias) DO DEC(i) END;
+  RETURN i
+END ImportNamed;
+
+PROCEDURE ImportAt(VAR h: PlsScanner.Header; line: LONGINT; VAR w: PlsScanner.Word): LONGINT;
+(* _import_at: the import whose alias or module name (in "a := M", M
+   too) the word at line is, in the IMPORT list itself; -1 if none *)
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO h.count - 1 DO
+    IF (h.imports[i].aliasToken.line = line) & (h.imports[i].aliasToken.column = w.start)
+       OR (h.imports[i].moduleToken.line = line) & (h.imports[i].moduleToken.column = w.start) THEN
+      RETURN i
+    END
+  END;
+  RETURN -1
+END ImportAt;
+
+PROCEDURE OutlineOf(path: Rope): PlsScanner.Symbol;
+VAR text: Rope;
+BEGIN
+  IF path = NIL THEN RETURN NIL END;
+  text := PlsPoc.TextOf(project, path);
+  IF text = NIL THEN RETURN NIL END;
+  RETURN PlsScanner.Outline(PlsScanner.Tokenize(text))
+END OutlineOf;
+
+PROCEDURE TopLevel(path, name: Rope): PlsScanner.Symbol;
+(* find_top_level(_outline_of(path), name), NIL for no path *)
+VAR outline: PlsScanner.Symbol;
+BEGIN
+  outline := OutlineOf(path);
+  IF outline = NIL THEN RETURN NIL END;
+  RETURN PlsScanner.FindTopLevel(outline, name)
+END TopLevel;
+
+PROCEDURE InScope(text, name: Rope; line, col: LONGINT): PlsScanner.Symbol;
+(* find_in_scope(outline(tokenize(text)), name, (line, col)) *)
+VAR module: PlsScanner.Symbol; pos: PlsScanner.Pos;
+BEGIN
+  module := PlsScanner.Outline(PlsScanner.Tokenize(text));
+  IF module = NIL THEN RETURN NIL END;
+  pos.line := line; pos.col := col;
+  RETURN PlsScanner.FindInScope(module, name, pos)
+END InScope;
+
+PROCEDURE Describe(sym: PlsScanner.Symbol): Rope;
+(* _describe: a declaration of sym, from the outline *)
+VAR b: Ropes.Builder; mark: Rope;
+BEGIN
+  mark := sym.mark;
+  IF (mark = NIL) & sym.exported THEN mark := S("*") END;
+  IF (sym.kind = PlsScanner.functionKind) OR (sym.kind = PlsScanner.methodKind) THEN
+    RETURN sym.detail
+  ELSIF sym.kind = PlsScanner.moduleKind THEN
+    RETURN Ropes.Cat(S("MODULE "), sym.name)
+  END;
+  Ropes.StartBuilder(b);
+  IF sym.kind = PlsScanner.variableKind THEN Ropes.PutString(b, "VAR ")
+  ELSIF sym.kind = PlsScanner.constantKind THEN Ropes.PutString(b, "CONST ")
+  ELSE Ropes.PutString(b, "TYPE ")
+  END;
+  Ropes.PutRope(b, sym.name); Ropes.PutRope(b, mark);
+  IF sym.kind = PlsScanner.variableKind THEN Ropes.PutString(b, ": ")
+  ELSE Ropes.PutString(b, " = ")
+  END;
+  Ropes.PutRope(b, sym.detail);
+  RETURN Ropes.Built(b)
+END Describe;
+
+(* -- hover *)
+
+PROCEDURE Hover(text: Rope; rng: Json.Object): Json.Object;
+VAR result, contents: Json.Object; b: Ropes.Builder;
+BEGIN
+  Ropes.StartBuilder(b);
+  Ropes.PutString(b, "```oberon"); Ropes.PutChar(b, 0AX);
+  Ropes.PutRope(b, text); Ropes.PutChar(b, 0AX); Ropes.PutString(b, "```");
+  contents := Json.NewObject();
+  contents.PutStr("kind", "markdown");
+  contents.PutRope("value", Ropes.Built(b));
+  result := Json.NewObject();
+  result.Put("contents", contents); result.Put("range", rng);
+  RETURN result
+END Hover;
+
+PROCEDURE ModuleHover(module: Rope; doc: Document; rng: Json.Object): Json.Object;
+(* _module_hover: a module's interface, summed up when it is long *)
+VAR shown: Rope;
+BEGIN
+  shown := PlsPoc.ShowModule(project, module, doc.path);
+  IF Empty(shown) THEN RETURN Hover(Ropes.Cat(S("MODULE "), module), rng) END;
+  RETURN Hover(PlsPoc.SummarizeInterface(shown), rng)
+END ModuleHover;
+
+PROCEDURE OnHover(params: Json.Value): Json.Value;
+(* By the scanner; not yet (D4.7) by poc's name index *)
+VAR doc: Document; lines: Ropes.Pieces; line, k: LONGINT; w: PlsScanner.Word;
+    h: PlsScanner.Header; rng: Json.Object; alias, module, shown, decl: Rope;
+    sym: PlsScanner.Symbol;
+BEGIN
+  IF ~WordOf(params, doc, lines, line, w) THEN RETURN NIL END;
+  PlsScanner.ParseHeader(doc.text, h);
+  rng := Range(lines, line, w.start, line, w.end);
+  IF w.qualifier = NIL THEN
+    k := ImportAt(h, line, w);
+    IF k >= 0 THEN RETURN ModuleHover(h.imports[k].module, doc, rng) END
+  END;
+  IF w.onQualifier OR (w.qualifier = NIL) & (ImportNamed(h, w.name) >= 0) THEN
+    IF w.onQualifier THEN alias := w.qualifier ELSE alias := w.name END;
+    k := ImportNamed(h, alias);
+    IF k >= 0 THEN RETURN ModuleHover(h.imports[k].module, doc, rng) END;
+    IF w.onQualifier THEN w.name := w.qualifier; w.qualifier := NIL; w.onQualifier := FALSE END
+  END;
+  IF w.qualifier # NIL THEN
+    k := ImportNamed(h, w.qualifier);
+    IF k >= 0 THEN
+      module := h.imports[k].module;
+      shown := PlsPoc.ShowModule(project, module, doc.path);
+      decl := NIL;
+      IF ~Empty(shown) THEN decl := PlsPoc.DeclarationInInterface(shown, w.name) END;
+      IF decl = NIL THEN
+        sym := TopLevel(PlsPoc.SourceOf(project, module, doc.path), w.name);
+        IF sym # NIL THEN decl := Describe(sym) END
+      END;
+      IF Empty(decl) THEN RETURN NIL END;
+      RETURN Hover(Ropes.Cat(decl, Noted("(* ", module, " *)")), rng)
+    END
+  ELSE
+    sym := InScope(doc.text, w.name, line, w.start);
+    IF sym # NIL THEN RETURN Hover(Describe(sym), rng) END
+  END;
+  RETURN NIL
+END OnHover;
+
+(* -- definition *)
+
+PROCEDURE Location(path: Rope; rng: Json.Object): Json.Object;
+VAR result: Json.Object;
+BEGIN
+  result := Json.NewObject();
+  result.PutRope("uri", UriOf(path)); result.Put("range", rng);
+  RETURN result
+END Location;
+
+PROCEDURE TokenLocation(path: Rope; lines: Ropes.Pieces; VAR t: PlsScanner.Token): Json.Object;
+BEGIN RETURN Location(path, Range(lines, t.line, t.column, t.line, t.endColumn))
+END TokenLocation;
+
+PROCEDURE SymbolLocation(path: Rope; sym: PlsScanner.Symbol): Json.Object;
+BEGIN
+  RETURN Location(path, Range(LinesOf(path), sym.nameStart.line, sym.nameStart.col,
+                              sym.nameEnd.line, sym.nameEnd.col))
+END SymbolLocation;
+
+PROCEDURE SplitMember(name: Rope; VAR record, member: Rope);
+(* name.rpartition("."): record NIL when there is no record *)
+VAR k: LONGINT;
+BEGIN
+  record := NIL; member := name;
+  IF name = NIL THEN RETURN END;
+  k := Ropes.RIndexChar(name, ".", Ropes.Length(name));
+  IF k > 0 THEN
+    record := Ropes.Substring(name, 0, k);
+    member := Ropes.Substring(name, k + 1, Ropes.Length(name) - k - 1)
+  END
+END SplitMember;
+
+PROCEDURE InterfaceLocation(module: Rope; doc: Document; name: Rope): Json.Object;
+(* _interface_location: for a module with no source (one from a
+   library), name's place in a file holding the module's interface as
+   poc -show-module prints it, or the module's own name there when name
+   is NIL *)
+VAR path, text, record, member: Rope; lines: Ropes.Pieces; tl: PlsScanner.TokenList;
+    k, line, column: LONGINT; h: PlsScanner.Header;
+BEGIN
+  IF ~PlsPoc.InterfaceFile(project, module, doc.path, path, text) THEN RETURN NIL END;
+  lines := PlsPositions.SplitLines(text);
+  SplitMember(name, record, member);
+  IF record # NIL THEN
+    tl := PlsScanner.Tokenize(text);
+    k := PlsScanner.FindMember(tl, record, member);
+    IF k < 0 THEN RETURN NIL END;
+    RETURN TokenLocation(path, lines, tl.t[k])
+  ELSIF name = NIL THEN
+    PlsScanner.ParseHeader(text, h);
+    IF h.name = NIL THEN RETURN NIL END;
+    RETURN TokenLocation(path, lines, h.nameToken)
+  END;
+  IF ~PlsPoc.DeclarationPosition(text, name, line, column) THEN RETURN NIL END;
+  RETURN Location(path, Range(lines, line, column, line, column + Ropes.Length(name)))
+END InterfaceLocation;
+
+PROCEDURE ModuleLocation(module: Rope; doc: Document): Json.Object;
+(* _module_location: a module's name in its source, or in its interface *)
+VAR source, text: Rope; h: PlsScanner.Header; lines: Ropes.Pieces;
+BEGIN
+  source := PlsPoc.SourceOf(project, module, doc.path);
+  IF source = NIL THEN RETURN InterfaceLocation(module, doc, NIL) END;
+  text := PlsPoc.TextOf(project, source);
+  PlsScanner.ParseHeader(text, h);
+  lines := PlsPositions.SplitLines(text);
+  IF h.name # NIL THEN RETURN TokenLocation(source, lines, h.nameToken) END;
+  RETURN Location(source, Range(lines, 0, 0, 0, 0))
+END ModuleLocation;
+
+PROCEDURE ExternalLocation(module, name: Rope; doc: Document): Json.Object;
+(* _external_location: where module declares name (record.name for a
+   member of a record): in its source by the scanner, or in its
+   interface. Not yet (D4.7): by its index. *)
+VAR source, text, record, member: Rope; tl: PlsScanner.TokenList; k: LONGINT;
+    sym: PlsScanner.Symbol;
+BEGIN
+  IF Ropes.EqualString(module, "SYSTEM") THEN RETURN NIL END;
+  source := PlsPoc.SourceOf(project, module, doc.path);
+  IF source = NIL THEN RETURN InterfaceLocation(module, doc, name) END;
+  SplitMember(name, record, member);
+  IF record # NIL THEN
+    text := PlsPoc.TextOf(project, source);
+    tl := PlsScanner.Tokenize(text);
+    k := PlsScanner.FindMember(tl, record, member);
+    IF k < 0 THEN RETURN NIL END;
+    RETURN TokenLocation(source, LinesOf(source), tl.t[k])
+  END;
+  sym := TopLevel(source, name);
+  IF sym = NIL THEN RETURN NIL END;
+  RETURN SymbolLocation(source, sym)
+END ExternalLocation;
+
+PROCEDURE OnDefinition(params: Json.Value): Json.Value;
+(* By the scanner; not yet (D4.7) by poc's name index *)
+VAR doc: Document; lines: Ropes.Pieces; line, k: LONGINT; w: PlsScanner.Word;
+    h: PlsScanner.Header; name: Rope; sym: PlsScanner.Symbol;
+BEGIN
+  IF ~WordOf(params, doc, lines, line, w) THEN RETURN NIL END;
+  PlsScanner.ParseHeader(doc.text, h);
+  IF w.qualifier = NIL THEN
+    k := ImportAt(h, line, w);
+    IF k >= 0 THEN RETURN ModuleLocation(h.imports[k].module, doc) END;
+    k := ImportNamed(h, w.name);
+    IF k >= 0 THEN RETURN ModuleLocation(h.imports[k].module, doc) END
+  ELSE
+    k := ImportNamed(h, w.qualifier);
+    IF k >= 0 THEN
+      IF w.onQualifier THEN RETURN ModuleLocation(h.imports[k].module, doc) END;
+      RETURN ExternalLocation(h.imports[k].module, w.name, doc)
+    END
+  END;
+  IF (w.qualifier = NIL) OR w.onQualifier THEN
+    IF w.onQualifier THEN name := w.qualifier ELSE name := w.name END;
+    sym := InScope(doc.text, name, line, w.start);
+    IF sym # NIL THEN RETURN SymbolLocation(doc.path, sym) END
+  END;
+  RETURN NIL
+END OnDefinition;
+
+(* -- document symbols *)
+
+PROCEDURE ConvertSymbol(s: PlsScanner.Symbol; lines: Ropes.Pieces): Json.Object;
+VAR out: Json.Object; children: Json.Array; name: Rope; end: PlsScanner.Pos; c: PlsScanner.Symbol;
+BEGIN
+  name := s.name;
+  IF s.mark # NIL THEN name := Ropes.Cat(name, s.mark)
+  ELSIF s.exported THEN name := Ropes.AppendString(name, "*")
+  END;
+  end := s.end;
+  IF PlsScanner.Before(end, s.nameEnd) THEN end := s.nameEnd END;
+  out := Json.NewObject();
+  out.PutRope("name", name); out.PutInt("kind", s.kind);
+  out.Put("range", Range(lines, s.start.line, s.start.col, end.line, end.col));
+  out.Put("selectionRange", Range(lines, s.nameStart.line, s.nameStart.col,
+                                  s.nameEnd.line, s.nameEnd.col));
+  IF ~Empty(s.detail) THEN out.PutRope("detail", s.detail) END;
+  IF s.children # NIL THEN
+    children := Json.NewArray();
+    c := s.children;
+    WHILE c # NIL DO children.Append(ConvertSymbol(c, lines)); c := c.next END;
+    out.Put("children", children)
+  END;
+  RETURN out
+END ConvertSymbol;
+
 PROCEDURE OnDocumentSymbol(params: Json.Value): Json.Value;
-(* not yet (D4.6): null, for clients that ask anyway *)
-BEGIN RETURN NIL
+(* The scanner's outline: the module's declarations, and those of each
+   procedure under it, the fields of each record under the type,
+   variable or field declared with it, by the scanner. Not yet (D4.7):
+   the fields and the ends by poc's index. *)
+VAR uri: Rope; doc: Document; tl: PlsScanner.TokenList; module: PlsScanner.Symbol;
+    result: Json.Array;
+BEGIN
+  uri := NeedString(TextDocument(params), "uri");
+  IF bad THEN RETURN NIL END;
+  doc := DocumentOf(uri);
+  IF doc = NIL THEN RETURN NIL END;
+  tl := PlsScanner.Tokenize(doc.text);
+  module := PlsScanner.Outline(tl);
+  result := Json.NewArray();
+  IF module # NIL THEN
+    PlsScanner.AddFields(module, tl);
+    result.Append(ConvertSymbol(module, PlsPositions.SplitLines(doc.text)))
+  END;
+  RETURN result
 END OnDocumentSymbol;
+
+(* -- the modules a module imports, for PlsMembers *)
+
+PROCEDURE (r: ServerResolver) Load*(module: Rope): PlsMembers.Context;
+(* _resolver's load: module's interface, or failing that its source *)
+VAR e: RopeTables.Entry; l: Loaded; shown, source: Rope;
+BEGIN
+  e := RopeTables.Find(r.loaded, module);
+  IF e # NIL THEN RETURN e(Loaded).context END;
+  NEW(l); l.context := NIL;
+  shown := PlsPoc.ShowModule(project, module, r.path);
+  IF shown = NIL THEN
+    source := PlsPoc.SourceOf(project, module, r.path);
+    IF source # NIL THEN shown := PlsPoc.TextOf(project, source) END
+  END;
+  IF ~Empty(shown) THEN l.context := PlsMembers.NewContext(module, shown, FALSE) END;
+  RopeTables.Put(r.loaded, module, l);
+  RETURN l.context
+END Load;
+
+PROCEDURE NewResolver(path: Rope): ServerResolver;
+VAR r: ServerResolver;
+BEGIN
+  NEW(r); r.path := path; r.loaded := RopeTables.New(NIL);
+  RETURN r
+END NewResolver;
+
+(* -- completion *)
+
+PROCEDURE Item(label: Rope; kind: LONGINT; detail: Rope; rank: ARRAY OF CHAR): Json.Object;
+(* _item; rank "" for none *)
+VAR item: Json.Object;
+BEGIN
+  item := Json.NewObject();
+  item.PutRope("label", label); item.PutInt("kind", kind);
+  IF ~Empty(detail) THEN item.PutRope("detail", detail) END;
+  IF rank[0] # 0X THEN item.PutRope("sortText", Ropes.Cat(S(rank), label)) END;
+  RETURN item
+END Item;
+
+PROCEDURE CompletionKind(kind: INTEGER): LONGINT;
+(* _COMPLETION_KIND: CompletionItemKind for the scanner's SymbolKind *)
+BEGIN
+  CASE kind OF
+    PlsScanner.moduleKind: RETURN 9
+  | PlsScanner.classKind: RETURN 7
+  | PlsScanner.methodKind: RETURN 2
+  | PlsScanner.functionKind: RETURN 3
+  | PlsScanner.variableKind: RETURN 6
+  | PlsScanner.constantKind: RETURN 21
+  | PlsScanner.structKind: RETURN 22
+  ELSE RETURN 5
+  END
+END CompletionKind;
+
+PROCEDURE AddOnce(seen: RopeTables.Table; items: Json.Array; item: Json.Object);
+(* items.setdefault(item's label, item) *)
+VAR label: Rope; m: Mark;
+BEGIN
+  label := StringField(item, "label");
+  IF RopeTables.Find(seen, label) = NIL THEN
+    NEW(m); RopeTables.Put(seen, label, m); items.Append(item)
+  END
+END AddOnce;
+
+PROCEDURE AddWords(seen: RopeTables.Table; items: Json.Array; words: ARRAY OF CHAR;
+                   kind: LONGINT; section: ARRAY OF CHAR; rank: ARRAY OF CHAR);
+(* each of words, in order, an item whose detail is "SECTION w (* predeclared *)";
+   none if section is "" *)
+VAR p: Ropes.Pieces; i: LONGINT; detail: Rope;
+BEGIN
+  p := Ropes.SplitArray(S(words), " ");
+  FOR i := 0 TO LEN(p^) - 1 DO
+    IF section = "" THEN detail := NIL
+    ELSE detail := Ropes.AppendString(Ropes.Cat(Cat3(section, NIL, " "), p[i]), " (* predeclared *)")
+    END;
+    AddOnce(seen, items, Item(p[i], kind, detail, rank))
+  END
+END AddWords;
+
+PROCEDURE NamesInScope(doc: Document; VAR pos: PlsScanner.Pos; items: Json.Array);
+(* _names_in_scope: the innermost scope's first, then the imports,
+   poc's own names and the keywords *)
+VAR seen: RopeTables.Table; module, scope, c: PlsScanner.Symbol; sc: PlsScanner.Scopes;
+    depth, i, k: LONGINT; ps: PlsScanner.Params; rank: ARRAY 2 OF CHAR; h: PlsScanner.Header;
+    note: Rope;
+BEGIN
+  seen := RopeTables.New(NIL);
+  module := PlsScanner.Outline(PlsScanner.Tokenize(doc.text));
+  sc.n := 0;
+  IF module # NIL THEN PlsScanner.ScopesAt(module, pos, sc) END;
+  FOR depth := 0 TO sc.n - 1 DO
+    scope := sc.s[sc.n - 1 - depth];
+    IF depth < sc.n - 1 THEN rank := "0" ELSE rank := "1" END;
+    c := scope.children;
+    WHILE c # NIL DO
+      IF c.kind # PlsScanner.methodKind THEN
+        AddOnce(seen, items, Item(c.name, CompletionKind(c.kind), Describe(c), rank))
+      END;
+      c := c.next
+    END;
+    IF (scope.kind = PlsScanner.functionKind) OR (scope.kind = PlsScanner.methodKind) THEN
+      PlsScanner.Parameters(scope.detail, ps);
+      note := Noted("(* a parameter of ", scope.name, " *)");
+      FOR i := 0 TO ps.n - 1 DO
+        AddOnce(seen, items, Item(ps.p[i].name, 6, Ropes.Cat(ps.p[i].decl, note), "0"))
+      END
+    END
+  END;
+  PlsScanner.ParseHeader(doc.text, h);
+  FOR i := 0 TO h.count - 1 DO
+    k := ImportNamed(h, h.imports[i].alias);
+    AddOnce(seen, items, Item(h.imports[i].alias, 9, Ropes.Cat(S("MODULE "), h.imports[k].module), "2"))
+  END;
+  AddWords(seen, items, UniverseTypes, 7, "TYPE", "3");
+  AddWords(seen, items, UniverseConstants, 21, "CONST", "3");
+  AddWords(seen, items, UniverseProcedures, 3, "PROCEDURE", "3");
+  AddWords(seen, items, Keywords, 14, "", "4")
+END NamesInScope;
+
+PROCEDURE Less(a, b: Rope): BOOLEAN;
+BEGIN RETURN Ropes.Compare(a, b) < 0
+END Less;
+
+PROCEDURE ModulesToImport(doc: Document; prefix: Rope; items: Json.Array);
+(* _modules_to_import: the modules the module of doc can import, but
+   itself and those it imports already (prefix, the name being typed, is
+   not one) *)
+VAR h: PlsScanner.Header; taken, found: RopeTables.Table; m: Mark; i: LONGINT;
+    names: Ropes.PieceList; e: RopeTables.Entry; name, where: Rope; b: Ropes.Builder;
+BEGIN
+  PlsScanner.ParseHeader(doc.text, h);
+  taken := RopeTables.New(NIL);
+  FOR i := 0 TO h.count - 1 DO
+    IF ~Ropes.Equal(h.imports[i].module, prefix) THEN
+      NEW(m); RopeTables.Put(taken, h.imports[i].module, m)
+    END
+  END;
+  IF h.name # NIL THEN NEW(m); RopeTables.Put(taken, h.name, m) END;
+  found := PlsPoc.GetImportable(project, PlsPaths.Dirname(doc.path));
+  Ropes.ClearList(names);
+  e := RopeTables.First(found);
+  WHILE e # NIL DO Ropes.AppendPiece(names, e.key); e := RopeTables.Next(e) END;
+  IF RopeTables.Find(found, S("SYSTEM")) = NIL THEN Ropes.AppendPiece(names, S("SYSTEM")) END;
+  Ropes.SortList(names, Less);
+  FOR i := 0 TO names.n - 1 DO
+    name := names.items[i];
+    IF RopeTables.Find(taken, name) = NIL THEN
+      e := RopeTables.Find(found, name);
+      IF e # NIL THEN where := e(PlsPoc.Importable).where ELSE where := S("poc") END;
+      Ropes.StartBuilder(b);
+      Ropes.PutString(b, "MODULE "); Ropes.PutRope(b, name);
+      Ropes.PutChar(b, 0AX); Ropes.PutString(b, "(* "); Ropes.PutRope(b, where); Ropes.PutString(b, " *)");
+      items.Append(Item(name, 9, Ropes.Built(b), ""))
+    END
+  END
+END ModulesToImport;
+
+PROCEDURE DeclaresRecord(decl: Rope): BOOLEAN;
+(* re.search(r"=\s*RECORD\b", decl) *)
+VAR i, j, n: LONGINT;
+BEGIN
+  n := Ropes.Length(decl);
+  i := Ropes.IndexChar(decl, "=", 0);
+  WHILE i >= 0 DO
+    j := i + 1;
+    WHILE (j < n) & IsBlank(Ropes.Fetch(decl, j)) DO INC(j) END;
+    IF Ropes.MatchAt(decl, j, "RECORD")
+       & ((j + 6 >= n) OR ~IsIdentChar(Ropes.Fetch(decl, j + 6))) THEN
+      RETURN TRUE
+    END;
+    i := Ropes.IndexChar(decl, "=", i + 1)
+  END;
+  RETURN FALSE
+END DeclaresRecord;
+
+PROCEDURE NamesExported(module: Rope; doc: Document; items: Json.Array);
+(* _names_exported: what module exports, by its interface, else by its source *)
+VAR p: Ropes.Pieces; i: LONGINT; kind: LONGINT; shown, section, detail: Rope;
+    names, kinds, decls: Ropes.PieceList; outline, c: PlsScanner.Symbol;
+BEGIN
+  IF Ropes.EqualString(module, "SYSTEM") THEN
+    p := Ropes.SplitArray(S(SystemTypes), " ");
+    FOR i := 0 TO LEN(p^) - 1 DO
+      items.Append(Item(p[i], 7, Ropes.Cat(S("TYPE SYSTEM."), p[i]), ""))
+    END;
+    p := Ropes.SplitArray(S(SystemProcedures), " ");
+    FOR i := 0 TO LEN(p^) - 1 DO
+      items.Append(Item(p[i], 3, Ropes.Cat(S("PROCEDURE SYSTEM."), p[i]), ""))
+    END;
+    RETURN
+  END;
+  shown := PlsPoc.ShowModule(project, module, doc.path);
+  IF ~Empty(shown) THEN
+    PlsPoc.InterfaceNames(shown, names, kinds, decls);
+    FOR i := 0 TO names.n - 1 DO
+      section := kinds.items[i];
+      IF Ropes.EqualString(section, "TYPE") THEN
+        IF DeclaresRecord(decls.items[i]) THEN kind := 22 ELSE kind := 7 END
+      ELSIF Ropes.EqualString(section, "CONST") THEN kind := 21
+      ELSIF Ropes.EqualString(section, "VAR") THEN kind := 6
+      ELSE kind := 3
+      END;
+      IF Ropes.EqualString(section, "PROCEDURE") THEN detail := decls.items[i]
+      ELSE detail := Ropes.Cat(Ropes.AppendString(section, " "), decls.items[i])
+      END;
+      items.Append(Item(names.items[i], kind, detail, ""))
+    END;
+    RETURN
+  END;
+  outline := OutlineOf(PlsPoc.SourceOf(project, module, doc.path));
+  IF outline = NIL THEN RETURN END;
+  c := outline.children;
+  WHILE c # NIL DO
+    IF c.exported & (c.kind # PlsScanner.methodKind) THEN
+      items.Append(Item(c.name, CompletionKind(c.kind), Describe(c), ""))
+    END;
+    c := c.next
+  END
+END NamesExported;
+
+PROCEDURE MembersOf(doc: Document; text: Rope; VAR pos: PlsScanner.Pos; items: Json.Array);
+(* _members: the fields and type-bound procedures of what text, the text
+   up to the position, ends with, before its "." *)
+VAR d: PlsScanner.Designator; here: PlsMembers.Context; r: ServerResolver;
+    record: PlsMembers.Type; ms: PlsMembers.Members; m: PlsMembers.Member; kind: LONGINT;
+BEGIN
+  IF ~PlsScanner.DesignatorOf(PlsScanner.Tokenize(text), d) THEN RETURN END;
+  here := PlsMembers.NewContext(S(""), doc.text, TRUE);
+  r := NewResolver(doc.path);
+  record := r.Record(r.DesignatorType(d, d.n, here, pos));
+  IF record = NIL THEN RETURN END;
+  r.GetMembers(record, ms);
+  m := ms.first;
+  WHILE m # NIL DO
+    IF m.isField THEN kind := 5 ELSE kind := 2 END;
+    items.Append(Item(m.name, kind, m.detail, ""));
+    m := m.next
+  END
+END MembersOf;
+
+PROCEDURE EndsInDot(text: Rope): BOOLEAN;
+(* _ends_in_dot: text ends with a "." (spaces after it), not with "..":
+   a selector's *)
+VAR n: LONGINT;
+BEGIN
+  n := Ropes.Length(text);
+  WHILE (n > 0) & IsBlank(Ropes.Fetch(text, n - 1)) DO DEC(n) END;
+  RETURN (n > 0) & (Ropes.Fetch(text, n - 1) = ".")
+         & ~((n > 1) & (Ropes.Fetch(text, n - 2) = "."))
+END EndsInDot;
+
+PROCEDURE Matches(query, name: Rope): BOOLEAN;
+(* _matches: query's characters in name, in order; both in lower case *)
+VAR i, k, n, q: LONGINT;
+BEGIN
+  n := Ropes.Length(name); q := Ropes.Length(query); k := 0;
+  FOR i := 0 TO n - 1 DO
+    IF (k < q) & (Ropes.Fetch(name, i) = Ropes.Fetch(query, k)) THEN INC(k) END
+  END;
+  RETURN k = q
+END Matches;
+
+PROCEDURE Completions(params: Json.Value; VAR prefix: Rope; items: Json.Array);
+(* _completions: the part of a name written before the position, and
+   every completion there *)
+VAR doc: Document; lines: Ropes.Pieces; line, char, n, start, j, e, k: LONGINT;
+    before, qualifier, upto: Rope; pos: PlsScanner.Pos; h: PlsScanner.Header;
+BEGIN
+  prefix := S("");
+  IF ~DocumentAt(params, doc, lines, line, char) THEN RETURN END;
+  before := Ropes.Substring(lines[line], 0, char);
+  IF ~PlsScanner.InCode(UpTo(lines, line, before)) THEN RETURN END;
+  (* _COMPLETED, searched: an optional qualifier, then the name being
+     written, at the end of the text; the qualifier is a word, then
+     blanks, a ".", blanks:
+     the name being written is the run of word characters at the end,
+     the qualifier the word before a "." before it, from its first
+     character that is not a digit *)
+  n := Ropes.Length(before); start := n;
+  WHILE (start > 0) & IsIdentChar(Ropes.Fetch(before, start - 1)) DO DEC(start) END;
+  IF (start < n) & IsDigit(Ropes.Fetch(before, start)) THEN RETURN END;
+  qualifier := NIL; j := start;
+  WHILE (j > 0) & IsBlank(Ropes.Fetch(before, j - 1)) DO DEC(j) END;
+  IF (j > 0) & (Ropes.Fetch(before, j - 1) = ".") THEN
+    DEC(j);
+    WHILE (j > 0) & IsBlank(Ropes.Fetch(before, j - 1)) DO DEC(j) END;
+    e := j;
+    WHILE (j > 0) & IsIdentChar(Ropes.Fetch(before, j - 1)) DO DEC(j) END;
+    WHILE (j < e) & IsDigit(Ropes.Fetch(before, j)) DO INC(j) END;
+    IF j < e THEN qualifier := Ropes.Substring(before, j, e - j) END
+  END;
+  prefix := Ropes.Substring(before, start, n - start);
+  upto := UpTo(lines, line, Ropes.Substring(before, 0, start));
+  pos.line := line; pos.col := start;
+  IF qualifier = NIL THEN
+    IF PlsScanner.InImportList(PlsScanner.Tokenize(upto)) THEN
+      ModulesToImport(doc, prefix, items)
+    ELSIF EndsInDot(Ropes.Substring(before, 0, start)) THEN   (* "a[i].", "\n  ." *)
+      MembersOf(doc, upto, pos, items)
+    ELSE
+      NamesInScope(doc, pos, items)
+    END;
+    RETURN
+  END;
+  PlsScanner.ParseHeader(doc.text, h);
+  k := ImportNamed(h, qualifier);
+  IF ~EndsInDot(Ropes.Substring(before, 0, j)) & (k >= 0) THEN
+    NamesExported(h.imports[k].module, doc, items)
+  ELSE
+    MembersOf(doc, upto, pos, items)
+  END
+END Completions;
+
+PROCEDURE OnCompletion(params: Json.Value): Json.Value;
+(* After "M." the names M exports; after "x." (or "x.f[i]^.") the
+   fields and type-bound procedures of the record it is, or points to;
+   else the names in scope at the position, the innermost first, then
+   the imports, poc's own names and the keywords. Nothing in a comment
+   or a string. Only the names that have the letters of the part of the
+   name already written, in order, in any case; the list is incomplete
+   when names were left out. *)
+VAR prefix, query: Rope; items, kept: Json.Array; result, item: Json.Object; i: LONGINT; v: Json.Value;
+BEGIN
+  items := Json.NewArray();
+  Completions(params, prefix, items);
+  IF bad THEN RETURN NIL END;
+  query := Ropes.LowercaseAscii(prefix);
+  kept := Json.NewArray();
+  FOR i := 0 TO items.length - 1 DO
+    v := items.Item(i); item := v(Json.Object);
+    IF Matches(query, Ropes.LowercaseAscii(StringField(item, "label"))) THEN kept.Append(item) END
+  END;
+  result := Json.NewObject();
+  result.PutBool("isIncomplete", kept.length < items.length);
+  result.Put("items", kept);
+  RETURN result
+END OnCompletion;
+
+(* -- signature help *)
+
+PROCEDURE AddHeading(table: RopeTables.Table; name, heading: ARRAY OF CHAR);
+VAR e: RopeTables.Entry; h: Headings;
+BEGIN
+  e := RopeTables.Find(table, S(name));
+  IF e = NIL THEN NEW(h); Ropes.ClearList(h.forms); RopeTables.Put(table, S(name), h)
+  ELSE h := e(Headings)
+  END;
+  Ropes.AppendPiece(h.forms, S(heading))
+END AddHeading;
+
+PROCEDURE InitHeadings;
+(* PREDECLARED_HEADINGS, SYSTEM_HEADINGS: the predeclared procedures'
+   headings, the forms of one with optional parameters in order *)
+VAR t: RopeTables.Table;
+BEGIN
+  t := RopeTables.New(NIL); predeclaredHeadings := t;
+  AddHeading(t, "ABS", "PROCEDURE ABS(x: numeric type): type of x");
+  AddHeading(t, "ASH", "PROCEDURE ASH(x, n: integer type): LONGINT or the type of x, if wider or unsigned");
+  AddHeading(t, "CAP", "PROCEDURE CAP(x: CHAR): CHAR");
+  AddHeading(t, "CHR", "PROCEDURE CHR(x: integer type): CHAR");
+  AddHeading(t, "ENTIER", "PROCEDURE ENTIER(x: real type): LONGINT");
+  AddHeading(t, "LEN", "PROCEDURE LEN(v: array): LONGINT");
+  AddHeading(t, "LEN", "PROCEDURE LEN(v: array; n: integer constant): LONGINT");
+  AddHeading(t, "LONG", "PROCEDURE LONG(x: SHORTINT, INTEGER, REAL, HUGEINT or SYSTEM.INTn): a larger type");
+  AddHeading(t, "MAX", "PROCEDURE MAX(T: basic type or SET): T or INTEGER");
+  AddHeading(t, "MIN", "PROCEDURE MIN(T: basic type or SET): T or INTEGER");
+  AddHeading(t, "ODD", "PROCEDURE ODD(x: integer type): BOOLEAN");
+  AddHeading(t, "ORD", "PROCEDURE ORD(x: CHAR or set type): INTEGER, HUGEINT for a SET64");
+  AddHeading(t, "SHORT", "PROCEDURE SHORT(x: LONGINT, INTEGER, LONGREAL, HUGEINT or SYSTEM.INTn): a smaller type");
+  AddHeading(t, "SIZE", "PROCEDURE SIZE(T: any type): INTEGER");
+  AddHeading(t, "VAL", "PROCEDURE VAL(T: integer type; x: integer type): T");
+  AddHeading(t, "ASSERT", "PROCEDURE ASSERT(x: BOOLEAN)");
+  AddHeading(t, "ASSERT", "PROCEDURE ASSERT(x: BOOLEAN; n: integer constant)");
+  AddHeading(t, "COPY", "PROCEDURE COPY(x: character array or string; VAR v: character array)");
+  AddHeading(t, "DEC", "PROCEDURE DEC(VAR v: integer type)");
+  AddHeading(t, "DEC", "PROCEDURE DEC(VAR v: integer type; n: integer type)");
+  AddHeading(t, "EXCL", "PROCEDURE EXCL(VAR v: SET; x: integer type)");
+  AddHeading(t, "HALT", "PROCEDURE HALT(n: integer constant)");
+  AddHeading(t, "INC", "PROCEDURE INC(VAR v: integer type)");
+  AddHeading(t, "INC", "PROCEDURE INC(VAR v: integer type; n: integer type)");
+  AddHeading(t, "INCL", "PROCEDURE INCL(VAR v: SET; x: integer type)");
+  AddHeading(t, "NEW", "PROCEDURE NEW(VAR v: pointer type)");
+  AddHeading(t, "NEW", "PROCEDURE NEW(VAR v: pointer to open array; n0, n1: integer type)");
+  t := RopeTables.New(NIL); systemHeadings := t;
+  AddHeading(t, "ADR", "PROCEDURE ADR(v: any variable): ADDRESS");
+  AddHeading(t, "BIT", "PROCEDURE BIT(a: ADDRESS; n: integer type): BOOLEAN");
+  AddHeading(t, "GET", "PROCEDURE GET(a: ADDRESS; VAR v: basic, pointer or procedure type)");
+  AddHeading(t, "PUT", "PROCEDURE PUT(a: ADDRESS; x: basic, pointer or procedure type)");
+  AddHeading(t, "LSH", "PROCEDURE LSH(x: integer type or SET; n: integer type): type of x");
+  AddHeading(t, "ROT", "PROCEDURE ROT(x: integer type or SET; n: integer type): type of x");
+  AddHeading(t, "MOVE", "PROCEDURE MOVE(a0, a1: ADDRESS; n: integer type)");
+  AddHeading(t, "NEW", "PROCEDURE NEW(VAR v: pointer type; n: integer type)");
+  AddHeading(t, "VAL", "PROCEDURE VAL(T: any type; x: any expression): T")
+END InitHeadings;
+
+PROCEDURE CopyHeadings(table: RopeTables.Table; name: Rope; VAR labels: Ropes.PieceList);
+VAR e: RopeTables.Entry; i: LONGINT;
+BEGIN
+  e := RopeTables.Find(table, name);
+  IF e # NIL THEN
+    FOR i := 0 TO e(Headings).forms.n - 1 DO Ropes.AppendPiece(labels, e(Headings).forms.items[i]) END
+  END
+END CopyHeadings;
+
+PROCEDURE HeadingOf(doc: Document; VAR callee: PlsScanner.Designator; VAR pos: PlsScanner.Pos): Rope;
+(* _heading_of: the heading of the procedure callee (a designator)
+   names, of one line; for a variable or a field of a procedure type,
+   one made from the type: "PROCEDURE h(x: INTEGER)". NIL if none. *)
+VAR here: PlsMembers.Context; r: ServerResolver; head, name, module, shown, rest: Rope;
+    t, record: PlsMembers.Type; sym: PlsScanner.Symbol; outline: PlsScanner.Symbol;
+    names, kinds, decls: Ropes.PieceList; i: LONGINT; member: PlsMembers.Member;
+BEGIN
+  IF callee.n = 0 THEN RETURN NIL END;
+  here := PlsMembers.NewContext(S(""), doc.text, TRUE);
+  r := NewResolver(doc.path);
+  head := callee.s[0].name;
+  IF (callee.s[callee.n - 1].kind # PlsScanner.selName)
+     & (callee.s[callee.n - 1].kind # PlsScanner.selField) THEN
+    RETURN NIL
+  END;
+  name := callee.s[callee.n - 1].name;
+  IF callee.n = 1 THEN
+    outline := PlsScanner.Outline(here.tl);
+    IF outline # NIL THEN
+      sym := PlsScanner.FindInScope(outline, head, pos);
+      IF (sym # NIL) & (sym.kind = PlsScanner.functionKind) THEN RETURN Collapse(sym.detail) END
+    END;
+    t := PlsMembers.VariableType(here, head, pos)
+  ELSIF (callee.n = 2) & (PlsMembers.ImportOf(here, head) # NIL)
+        & (PlsMembers.VariableType(here, head, pos) = NIL) THEN
+    module := PlsMembers.ImportOf(here, head);
+    shown := PlsPoc.ShowModule(project, module, doc.path);
+    IF ~Empty(shown) THEN
+      PlsPoc.InterfaceNames(shown, names, kinds, decls);
+      FOR i := 0 TO names.n - 1 DO
+        IF Ropes.Equal(names.items[i], name) & Ropes.EqualString(kinds.items[i], "PROCEDURE") THEN
+          RETURN decls.items[i]
+        END
+      END
+    ELSE
+      sym := TopLevel(PlsPoc.SourceOf(project, module, doc.path), name);
+      IF (sym # NIL) & (sym.kind = PlsScanner.functionKind) & sym.exported THEN
+        RETURN Collapse(sym.detail)
+      END
+    END;
+    t := r.Named(here, head, name, FALSE)
+  ELSE
+    record := r.Record(r.DesignatorType(callee, callee.n - 1, here, pos));
+    IF record = NIL THEN RETURN NIL END;
+    member := r.Member(record, name);
+    IF member = NIL THEN RETURN NIL END;
+    IF ~member.isField THEN RETURN Collapse(member.detail) END;
+    t := member.type
+  END;
+  t := r.Resolve(t);
+  IF (t = NIL) OR ~PlsMembers.IsProcedure(t) THEN RETURN NIL END;
+  rest := PlsScanner.TypeText(t.tl, t.start);
+  rest := Ropes.TrimLeft(Ropes.Substring(rest, 9, Ropes.Length(rest) - 9));
+  RETURN Ropes.Cat(Cat3("PROCEDURE ", name, ""), rest)
+END HeadingOf;
+
+PROCEDURE HeadingsOf(doc: Document; VAR callee: PlsScanner.Designator; VAR pos: PlsScanner.Pos;
+                     VAR labels: Ropes.PieceList);
+(* _headings_of: the headings of the procedure callee names: its own,
+   or a predeclared procedure's forms (INC(v), INC(v, n)) *)
+VAR heading, name: Rope; here: PlsMembers.Context; i: LONGINT; module: PlsScanner.Symbol;
+BEGIN
+  Ropes.ClearList(labels);
+  heading := HeadingOf(doc, callee, pos);
+  IF heading # NIL THEN Ropes.AppendPiece(labels, heading); RETURN END;
+  IF callee.n = 0 THEN RETURN END;
+  FOR i := 0 TO callee.n - 1 DO
+    IF (callee.s[i].kind # PlsScanner.selName) & (callee.s[i].kind # PlsScanner.selField) THEN RETURN END
+  END;
+  here := PlsMembers.NewContext(S(""), doc.text, TRUE);
+  name := callee.s[callee.n - 1].name;
+  IF callee.n = 1 THEN
+    module := PlsScanner.Outline(here.tl);
+    IF (module # NIL) & (PlsScanner.FindInScope(module, name, pos) = NIL)
+       & (PlsMembers.VariableType(here, name, pos) = NIL) THEN
+      CopyHeadings(predeclaredHeadings, name, labels)
+    END
+  ELSIF (callee.n = 2) & Ropes.EqualString(PlsMembers.ImportOf(here, callee.s[0].name), "SYSTEM")
+        & (PlsMembers.VariableType(here, callee.s[0].name, pos) = NIL) THEN
+    CopyHeadings(systemHeadings, name, labels)
+  END
+END HeadingsOf;
+
+PROCEDURE OnSignatureHelp(params: Json.Value): Json.Value;
+(* The heading of the procedure whose arguments the position is in, its
+   parameter there marked: a procedure in scope, M.P, a type-bound
+   procedure (x.P, x.P^), or a variable or field of a procedure type *)
+VAR doc: Document; lines: Ropes.Pieces; line, char, active, n, i, count, ap, chosen: LONGINT;
+    text: Rope; callee: PlsScanner.Designator; pos: PlsScanner.Pos; labels: Ropes.PieceList;
+    signatures, parameters, span: Json.Array; sig, parameter, result: Json.Object;
+    ps: PlsScanner.Params; actives: Longs;
+BEGIN
+  IF ~DocumentAt(params, doc, lines, line, char) THEN RETURN NIL END;
+  text := UpTo(lines, line, Ropes.Substring(lines[line], 0, char));
+  IF ~PlsScanner.InCode(text) THEN RETURN NIL END;
+  IF ~PlsScanner.OpenCall(PlsScanner.Tokenize(text), callee, active) THEN RETURN NIL END;
+  pos.line := line; pos.col := char;
+  HeadingsOf(doc, callee, pos, labels);
+  IF labels.n = 0 THEN RETURN NIL END;
+  signatures := Json.NewArray(); chosen := -1;
+  NEW(actives, labels.n);
+  FOR n := 0 TO labels.n - 1 DO
+    PlsScanner.Parameters(labels.items[n], ps);
+    parameters := Json.NewArray(); count := 0;
+    FOR i := 0 TO ps.n - 1 DO
+      IF ~ps.p[i].receiver THEN
+        span := Json.NewArray(); span.AppendInt(ps.p[i].start); span.AppendInt(ps.p[i].end);
+        parameter := Json.NewObject();
+        parameter.Put("label", span); parameter.PutRope("documentation", ps.p[i].decl);
+        parameters.Append(parameter); INC(count)
+      END
+    END;
+    ap := count - 1;
+    IF ap < 0 THEN ap := 0 END;
+    IF active < ap THEN ap := active END;
+    actives[n] := ap;
+    sig := Json.NewObject();
+    sig.PutRope("label", labels.items[n]);
+    sig.Put("parameters", parameters);
+    sig.PutInt("activeParameter", ap);
+    signatures.Append(sig);
+    IF (chosen < 0) & (active < count) THEN chosen := n END
+  END;
+  IF chosen < 0 THEN chosen := labels.n - 1 END;
+  result := Json.NewObject();
+  result.Put("signatures", signatures);
+  result.PutInt("activeSignature", chosen);
+  result.PutInt("activeParameter", actives[chosen]);
+  RETURN result
+END OnSignatureHelp;
 
 PROCEDURE On(method: ARRAY OF CHAR; h: Handler);
 VAR e: HandlerEntry;
@@ -843,6 +1815,11 @@ BEGIN
   On("textDocument/didSave", OnDidSave);
   On("textDocument/didClose", OnDidClose);
   On("textDocument/documentSymbol", OnDocumentSymbol);
+  On("textDocument/hover", OnHover);
+  On("textDocument/definition", OnDefinition);
+  On("textDocument/completion", OnCompletion);
+  On("textDocument/signatureHelp", OnSignatureHelp);
+  InitHeadings;
   documents := NIL; encoding := PlsPositions.utf16; root := NIL;
   initOptions := NIL; clientSettings := NIL; debounceMs := 300; cacheRoot := NIL;
   project := NIL; initialized := FALSE; shutdownRequested := FALSE;

@@ -1194,9 +1194,9 @@ refuses a lone surrogate, so before parsing poclso turns each lone
 `\udc80` to `\udcff` back into its byte. Any other lone surrogate still
 makes the file unreadable, but none comes from a path.
 
-Not ported yet, with the phases that need them: clearing the
-`show_module` cache when an interface is written (D4.6c), and
-`has_index` (D4.7).
+Not ported yet, with the phase that needs it: `has_index` (D4.7).
+(Clearing the `show_module` cache when an interface is written came
+with D4.6c.)
 
 Planned as:
 
@@ -1213,7 +1213,12 @@ port can bring back unnoticed.
 
 ##### D4.5a. The interface cache's tests that need later phases
 
-Open. `test_project`, `test_library_interface`, `test_stray_interface`
+Done (2026-12-12) but for `test_project`, which waits for references
+(D4.7). `test_library_interface`, `test_stray_interface`,
+`test_hover_tries_again` and the whole of `test_library_module` pass
+with D4.6 and are in `SERVER_TESTS`.
+
+Was: `test_project`, `test_library_interface`, `test_stray_interface`
 and `test_hover_tries_again` ask for hover, definition or references,
 and so does the middle block of `test_library_module` (definition goes
 to a library module's source only when it is the library's, through
@@ -1222,11 +1227,20 @@ it asks.
 
 #### Phase D4.6: the scanner and what it serves
 
-Open. About 3,500 lines, the biggest phase.
+Done (2026-12-12), but for the two tests that need poc's name index
+(D4.7a). About 4,800 lines: `PlsScanner` 1,740, `PlsMembers` 410, 380
+more in `PlsPoc` (`ShowModule` and its cache, `InterfaceFile`,
+`SummarizeInterface`, `DeclarationPosition`), 920 more in `PlsServer`
+(hover, definition, documentSymbol, completion, signatureHelp and the
+predeclared headings), and 1,060 of tests (`OutlineTest`, `NoTrapTest`,
+`MembersTest`, `InterfaceTest` and `interface-compare.py`, which runs
+`InterfaceTest` on poc -show-module's text of 14 library modules and
+compares its output with `poc.py`'s). `make check` runs them all, and
+11 more of `test_server.py`'s tests. Was planned as:
 
 ##### D4.6a. `PlsScanner` (`oberon.py`)
 
-Open. Port `test_oberon.py` to an Oberon test module first, then the
+Done. Port `test_oberon.py` to an Oberon test module first, then the
 scanner: header, outline, word at a position, completion context. Each
 hand-written scan keeps the Python pattern it replaces in a comment.
 The scanner works on the document's rope through iterators, not by
@@ -1234,7 +1248,7 @@ copying it to an array.
 
 ##### D4.6b. The scanner never traps
 
-Open. A test feeds the scanner every prefix of every module in
+Done. A test feeds the scanner every prefix of every module in
 Peaseblossom's `src`, and that text with each line in turn deleted. It
 asks for the header, the outline and the word at a sample of positions.
 No input may trap. pocls's rule that "it must never fail on half-typed
@@ -1242,17 +1256,22 @@ text" is a crash in Oberon, so it needs a test of its own here.
 
 ##### D4.6c. Hover, definition, outline, signature help
 
-Open. `-show-module` and its cache, `summarize_interface` (E3), the
+Done. `-show-module` and its cache, `summarize_interface` (E3), the
 predeclared headings (port `Headings` from D4.1b), and the `M.Def`
 files (read-only, `ChangeMode`). Tests: `test_hover_record`,
 `test_outline_fields`, `test_signature_help`,
 `test_signature_help_predeclared`, `test_across_lines`.
+`test_hover_record` asks for hover by the index, as its docstring says,
+and so waits for D4.7a; the others pass.
 
 ##### D4.6d. Completion and `PlsMembers` (`members.py`)
 
-Open. Fields and type-bound procedures after `x.`, imports, filtering.
-`test_members.py` is ported. Tests: `test_completion`,
+Done. Fields and type-bound procedures after `x.`, imports, filtering.
+`test_members.py` is ported (`MembersTest`). Tests: `test_completion`,
 `test_completion_import`, `test_completion_filtered`, `test_members`.
+`test_members` waits for D4.7a: its definition of `t.a` needs the index
+(pocls without one gives null too), and it asks for documentHighlight
+and rename.
 
 #### Phase D4.7: the name index and what it serves
 
@@ -1268,6 +1287,16 @@ watched files (port `Watchers`). Tests: `test_index`,
 `test_rename_*`, `test_workspace_symbols*`, `test_watched_files`,
 `test_no_watched_files`, `test_no_background_index`. Then the whole
 file passes with poc 0.19.0 (no `-index`) as well.
+
+##### D4.7a. The tests D4.5 and D4.6 leave for the index
+
+Open. Add each to `SERVER_TESTS` once it passes: `test_project` asks for
+references; `test_hover_record` for hover by the index; `test_members`
+for definition of a field by the index (`t.a`), documentHighlight and
+rename. The parts of hover and definition that go through the index
+(`_entry`, `_project_index` and what uses them) are ported with them;
+until then poclso answers by the scanner alone, as pocls does with poc
+0.19.0.
 
 #### Phase D4.8: parity, and the switch
 

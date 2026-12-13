@@ -63,13 +63,31 @@ TYPE
   END;
   Loaded = POINTER TO RECORD (RopeTables.EntryDesc) context: PlsMembers.Context END;
 
+  (* a SymbolInformation kept, written as JSON only into a reply: as
+     JSON objects each took about 1.3 KB, 17 MB for pofltk's. Unlike
+     pocls, which keeps the JSON (E10). *)
+  WsSymbol = RECORD
+    name, container: Rope;          (* container NIL for none *)
+    kind: LONGINT;
+    line1, char1, line2, char2: LONGINT   (* the client's *)
+  END;
+  WsSymbols = POINTER TO ARRAY OF WsSymbol;
+
   (* outlines[path]: what workspace/symbol made of a module *)
   Outlined = POINTER TO RECORD (RopeTables.EntryDesc)
     text: Rope;
     index: PlsIndex.Index;
-    symbols: Json.Array;
+    uri: Rope;
+    symbols: WsSymbols; n: LONGINT; (* symbols[0 .. n-1] *)
     hasStamp: BOOLEAN;
     stamp: PlsFiles.Stamp           (* the file's, if it was read *)
+  END;
+
+  (* a workspace/symbol reply: outlined[k].symbols[index[k]] for k
+     below n, written straight from the records (E10) *)
+  WsMatches = POINTER TO ARRAY OF Outlined;
+  WsReply = POINTER TO RECORD (Json.WriterDesc)
+    outlined: WsMatches; index: Longs; n: LONGINT
   END;
 
   (* the places a rename changes in one module: (line, start, end), sorted *)
@@ -2861,21 +2879,71 @@ BEGIN
   RETURN NIL
 END ReceiverType;
 
-PROCEDURE Info(lines: Ropes.Pieces; uri, name: Rope; kind: LONGINT; l1, c1, l2, c2: LONGINT;
-               container: Rope): Json.Object;
-VAR out, location: Json.Object;
+PROCEDURE Info(o: Outlined; lines: Ropes.Pieces; name: Rope; kind: LONGINT; l1, c1, l2, c2: LONGINT;
+               container: Rope);
+(* adds to o a SymbolInformation, its columns poclso's *)
+VAR more: WsSymbols; i: LONGINT;
 BEGIN
-  out := Json.NewObject();
-  out.PutRope("name", name); out.PutInt("kind", kind);
-  location := Json.NewObject();
-  location.PutRope("uri", uri); location.Put("range", Range(lines, l1, c1, l2, c2));
-  out.Put("location", location);
-  IF ~Empty(container) THEN out.PutRope("containerName", container) END;
-  RETURN out
+  IF o.symbols = NIL THEN NEW(o.symbols, 16)
+  ELSIF o.n = LEN(o.symbols^) THEN
+    NEW(more, 2 * o.n);
+    FOR i := 0 TO o.n - 1 DO more[i] := o.symbols[i] END;
+    o.symbols := more
+  END;
+  o.symbols[o.n].name := name; o.symbols[o.n].kind := kind;
+  IF Empty(container) THEN o.symbols[o.n].container := NIL ELSE o.symbols[o.n].container := container END;
+  o.symbols[o.n].line1 := l1;
+  o.symbols[o.n].char1 := PlsPositions.ToClient(LineOf(lines, l1), c1, encoding);
+  o.symbols[o.n].line2 := l2;
+  o.symbols[o.n].char2 := PlsPositions.ToClient(LineOf(lines, l2), c2, encoding);
+  INC(o.n)
 END Info;
 
-PROCEDURE InnerSymbols(symbol: PlsScanner.Symbol; container: Rope; lines: Ropes.Pieces; uri: Rope;
-                       symbols: Json.Array);
+PROCEDURE (r: WsReply) WriteTo*(VAR b: Ropes.Builder);
+(* the SymbolInformation array, as Info's JSON objects were written:
+   name, kind, location (uri, range), containerName *)
+VAR k: LONGINT; o: Outlined;
+
+  PROCEDURE Position(line, char: LONGINT);
+  BEGIN
+    Ropes.PutString(b, '{"line":'); Ropes.PutInt(b, line);
+    Ropes.PutString(b, ',"character":'); Ropes.PutInt(b, char); Ropes.PutChar(b, "}")
+  END Position;
+
+BEGIN
+  Ropes.PutChar(b, "[");
+  FOR k := 0 TO r.n - 1 DO
+    IF k > 0 THEN Ropes.PutChar(b, ",") END;
+    o := r.outlined[k];
+    Ropes.PutString(b, '{"name":'); Json.WriteString(o.symbols[r.index[k]].name, b);
+    Ropes.PutString(b, ',"kind":'); Ropes.PutInt(b, o.symbols[r.index[k]].kind);
+    Ropes.PutString(b, ',"location":{"uri":'); Json.WriteString(o.uri, b);
+    Ropes.PutString(b, ',"range":{"start":');
+    Position(o.symbols[r.index[k]].line1, o.symbols[r.index[k]].char1);
+    Ropes.PutString(b, ',"end":');
+    Position(o.symbols[r.index[k]].line2, o.symbols[r.index[k]].char2);
+    Ropes.PutString(b, "}}");
+    IF o.symbols[r.index[k]].container # NIL THEN
+      Ropes.PutString(b, ',"containerName":'); Json.WriteString(o.symbols[r.index[k]].container, b)
+    END;
+    Ropes.PutChar(b, "}")
+  END;
+  Ropes.PutChar(b, "]")
+END WriteTo;
+
+PROCEDURE AddMatch(r: WsReply; o: Outlined; j: LONGINT);
+VAR more: WsMatches; moreIndex: Longs; i: LONGINT;
+BEGIN
+  IF r.outlined = NIL THEN NEW(r.outlined, 256); NEW(r.index, 256)
+  ELSIF r.n = LEN(r.outlined^) THEN
+    NEW(more, 2 * r.n); NEW(moreIndex, 2 * r.n);
+    FOR i := 0 TO r.n - 1 DO more[i] := r.outlined[i]; moreIndex[i] := r.index[i] END;
+    r.outlined := more; r.index := moreIndex
+  END;
+  r.outlined[r.n] := o; r.index[r.n] := j; INC(r.n)
+END AddMatch;
+
+PROCEDURE InnerSymbols(symbol: PlsScanner.Symbol; container: Rope; lines: Ropes.Pieces; o: Outlined);
 (* _inner_symbols: each field under symbol in the scanner's outline, and
    each procedure, constant and type declared in a procedure there: what
    InnerDeclarations gives from an index, for a text that has none *)
@@ -2885,24 +2953,24 @@ BEGIN
   c := symbol.children;
   WHILE c # NIL DO
     IF (c.kind = PlsScanner.fieldKind) OR (c.kind # PlsScanner.variableKind) & inProcedure THEN
-      symbols.Append(Info(lines, uri, c.name, c.kind, c.nameStart.line, c.nameStart.col,
-                          c.nameEnd.line, c.nameEnd.col, container))
+      Info(o, lines, c.name, c.kind, c.nameStart.line, c.nameStart.col,
+           c.nameEnd.line, c.nameEnd.col, container)
     END;
-    InnerSymbols(c, Ropes.Cat(Ropes.AppendChar(container, "."), c.name), lines, uri, symbols);
+    InnerSymbols(c, Ropes.Cat(Ropes.AppendChar(container, "."), c.name), lines, o);
     c := c.next
   END
 END InnerSymbols;
 
-PROCEDURE OutlineSymbols(path: Rope): Json.Array;
+PROCEDURE OutlineSymbols(path: Rope): Outlined;
 (* _outline_symbols: SymbolInformation for the module at path and what it
    declares at its top level, by the scanner; its fields too, and the
    procedures, constants and types declared in procedures, from its
    index when poc has checked this text, else by the scanner. Kept
    while its text, and whether it has an index, are the same; a module
    that is not open is read again only when its file's stamp has
-   changed. *)
-VAR e: RopeTables.Entry; kept: Outlined; hasStamp: BOOLEAN; stamp: PlsFiles.Stamp; text, uri, container,
-    receiver: Rope; ix: PlsIndex.Index; symbols: Json.Array; tl: PlsScanner.TokenList;
+   changed. NIL for a module that cannot be read. *)
+VAR e: RopeTables.Entry; kept: Outlined; hasStamp: BOOLEAN; stamp: PlsFiles.Stamp; text, container,
+    receiver: Rope; ix: PlsIndex.Index; tl: PlsScanner.TokenList;
     module, s: PlsScanner.Symbol; lines: Ropes.Pieces; inners: PlsSymbols.Inners; k: LONGINT;
     d: PlsIndex.Decl;
 BEGIN
@@ -2917,22 +2985,25 @@ BEGIN
     ELSE text := PlsPoc.TextOf(project, path)
     END
   END;
-  IF text = NIL THEN RETURN Json.NewArray() END;
+  IF text = NIL THEN RETURN NIL END;
   ix := PlsPoc.IndexOf(project, path, text);
   IF (kept # NIL) & Ropes.Equal(kept.text, text) & (kept.index = ix) THEN
     kept.hasStamp := hasStamp; kept.stamp := stamp;
-    RETURN kept.symbols
+    RETURN kept
   END;
-  symbols := Json.NewArray();
+  (* a new record, not the kept one refilled: a reply being built may
+     still hold the kept one *)
+  NEW(kept); RopeTables.Put(outlines, path, kept);
+  kept.symbols := NIL; kept.n := 0;
   (* Unlike pocls, the index's tokens when there is an index: the same
      text's, made already (E9) *)
   IF ix # NIL THEN tl := PlsIndex.Tokens(ix) ELSE tl := PlsScanner.Tokenize(text) END;
   module := PlsScanner.Outline(tl);
   IF module # NIL THEN
     lines := PlsPositions.SplitLines(text);
-    uri := UriOf(path);
-    symbols.Append(Info(lines, uri, module.name, module.kind, module.nameStart.line, module.nameStart.col,
-                        module.nameEnd.line, module.nameEnd.col, NIL));
+    kept.uri := UriOf(path);
+    Info(kept, lines, module.name, module.kind, module.nameStart.line, module.nameStart.col,
+         module.nameEnd.line, module.nameEnd.col, NIL);
     s := module.children;
     WHILE s # NIL DO
       container := module.name;
@@ -2940,30 +3011,29 @@ BEGIN
         receiver := ReceiverType(s.detail);
         IF receiver # NIL THEN container := Ropes.Cat(Ropes.AppendChar(container, "."), receiver) END
       END;
-      symbols.Append(Info(lines, uri, s.name, s.kind, s.nameStart.line, s.nameStart.col,
-                          s.nameEnd.line, s.nameEnd.col, container));
+      Info(kept, lines, s.name, s.kind, s.nameStart.line, s.nameStart.col,
+           s.nameEnd.line, s.nameEnd.col, container);
       s := s.next
     END;
     IF ix # NIL THEN
       PlsSymbols.InnerDeclarations(ix, module.name, inners);
       FOR k := 0 TO inners.n - 1 DO
         d := inners.i[k].decl;
-        symbols.Append(Info(lines, uri, d.name, inners.i[k].kind, d.span.line, d.span.start,
-                            d.span.line, d.span.end, inners.i[k].container))
+        Info(kept, lines, d.name, inners.i[k].kind, d.span.line, d.span.start,
+             d.span.line, d.span.end, inners.i[k].container)
       END
     ELSE
       PlsScanner.AddFields(module, tl);
       s := module.children;
       WHILE s # NIL DO
-        InnerSymbols(s, Ropes.Cat(Ropes.AppendChar(module.name, "."), s.name), lines, uri, symbols);
+        InnerSymbols(s, Ropes.Cat(Ropes.AppendChar(module.name, "."), s.name), lines, kept);
         s := s.next
       END
     END
   END;
-  IF kept = NIL THEN NEW(kept); RopeTables.Put(outlines, path, kept) END;
-  kept.text := text; kept.index := ix; kept.symbols := symbols;
+  kept.text := text; kept.index := ix;
   kept.hasStamp := hasStamp; kept.stamp := stamp;
-  RETURN symbols
+  RETURN kept
 END OutlineSymbols;
 
 PROCEDURE OnWorkspaceSymbol(params: Json.Value): Json.Value;
@@ -2971,12 +3041,13 @@ PROCEDURE OnWorkspaceSymbol(params: Json.Value): Json.Value;
    scanner, so a query never waits on poc and a module that does not
    parse has them too, with records' fields and what procedures declare
    (OutlineSymbols), those whose name matches the query (its letters in
-   order, any case) *)
-VAR found, syms: Json.Array; query: Rope; paths, gone: Ropes.PieceList; i, j: LONGINT;
-    s: Json.Object; e: RopeTables.Entry; listed: RopeTables.Table; all: BOOLEAN; m: Mark;
+   order, any case). Unlike pocls, the reply is written straight from
+   the kept records, not built as JSON values (E10). *)
+VAR reply: WsReply; query: Rope; paths, gone: Ropes.PieceList; i, j: LONGINT;
+    o: Outlined; e: RopeTables.Entry; listed: RopeTables.Table; all: BOOLEAN; m: Mark;
 BEGIN
-  found := Json.NewArray();
-  IF project = NIL THEN RETURN found END;
+  IF project = NIL THEN RETURN Json.NewArray() END;
+  NEW(reply); reply.n := 0;
   query := StringField(AsObject(params), "query");
   IF query = NIL THEN query := S("") END;
   query := Ropes.LowercaseAscii(query);
@@ -2985,10 +3056,11 @@ BEGIN
   listed := RopeTables.New(NIL);
   FOR i := 0 TO paths.n - 1 DO
     NEW(m); RopeTables.Put(listed, paths.items[i], m);
-    syms := OutlineSymbols(paths.items[i]);
-    FOR j := 0 TO syms.length - 1 DO
-      s := AsObject(syms.Item(j));
-      IF all OR Matches(query, Ropes.LowercaseAscii(StringField(s, "name"))) THEN found.Append(s) END
+    o := OutlineSymbols(paths.items[i]);
+    IF o # NIL THEN
+      FOR j := 0 TO o.n - 1 DO
+        IF all OR Matches(query, Ropes.LowercaseAscii(o.symbols[j].name)) THEN AddMatch(reply, o, j) END
+      END
     END
   END;
   Ropes.ClearList(gone);
@@ -2998,7 +3070,7 @@ BEGIN
     e := RopeTables.Next(e)
   END;
   FOR i := 0 TO gone.n - 1 DO IF RopeTables.Delete(outlines, gone.items[i]) THEN END END;
-  RETURN found
+  RETURN reply
 END OnWorkspaceSymbol;
 
 (* -- indexing while idle, and files changed on disk *)

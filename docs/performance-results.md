@@ -404,3 +404,52 @@ heap line poclso logs as it exits:
   to poJson; E10.
 - **The soak** of 200 edits on pofltk held at 212 MB resident from the
   80th edit on (heap 214 MB, live 73 MB at exit).
+
+## 2026-12-13: poclso's workspace symbols written as sent (E10)
+
+**What was measured.** The same as the section above, after E10: poclso
+keeps workspace symbols as records and writes the reply straight from
+them through a `Json.Writer` (poJson E2), instead of keeping them as
+JSON objects.
+
+**Setup.** poclso: main at 602b7f4, plus the changes committed with
+these results, built against poJson with E2. poc, host and settings as
+above. pocls was not measured again; its figures are in the section
+above.
+
+**Method.** `tools/measure.py` as above, then a soak of 200 edits
+(`--soak 200`) on pofltk. The heap figures are from the line poclso
+logs as it exits.
+
+| Step | after E9, empty cache | after E10, empty cache | after E9, started again | after E10, started again |
+|---|---|---|---|---|
+| **pofltk** | | | | |
+| indexing 436 modules while idle | 16.54 s | 16.44 s | 14.17 s | 14.02 s |
+| an exported constant added to Fl.Mod: Fl checked | 0.36 s | 0.37 s | 0.37 s | 0.37 s |
+| workspace symbols, every symbol (12,810) | 0.14 s | 0.06 s | 0.15 s | 0.07 s |
+| the same again | 0.04 s | 0.03 s | 0.05 s | 0.04 s |
+| peak memory (VmHWM) | 149 MB | 141 MB | 145 MB | 143 MB |
+| the heap at exit, and what was live | 213 MB, 100 MB | 144 MB, 68 MB | 198 MB, 93 MB | 148 MB, 69 MB |
+| the whole script | 18.75 s | 18.60 s | 16.26 s | 16.02 s |
+| **Peaseblossom** | | | | |
+| workspace symbols, every symbol (5,336) | 0.05 s | 0.04 s | 0.05 s | 0.04 s |
+| peak memory (VmHWM) | 103 MB | 95 MB | 100 MB | 93 MB |
+| the heap at exit, and what was live | 130 MB, 61 MB | 105 MB, 49 MB | 132 MB, 62 MB | 101 MB, 47 MB |
+| the whole script | 6.40 s | 6.23 s | 4.79 s | 4.63 s |
+
+The 200-edit soak on pofltk held at 155 MB resident from the 160th edit
+on, against 212 MB after E9 (heap 156 MB, live 73 MB at exit).
+
+### What they say
+
+- **A request for every symbol no longer grows the heap.** After E9 it
+  built a JSON object for each symbol, kept from request to request:
+  17 MB of pofltk's live memory. Now the reply is written from records
+  of about 60 bytes each, and the request takes half the time. On
+  pofltk the heap at exit is a third smaller, and what stays
+  resident through a long session of edits a quarter smaller.
+- **Records alone were not enough** (E9): with the JSON objects made
+  again for each request, the peak rose to 175 MB. The objects had to
+  go from the reply too, hence `Json.Writer`, a value whose program
+  writes it.
+- The other steps are unchanged.

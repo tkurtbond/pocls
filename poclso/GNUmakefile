@@ -14,7 +14,7 @@
 #
 # It needs the libraries ropes (Ropes, RopeTables), pounix (UnixFiles,
 # UnixProcesses, StopRequests, Clocks, Platform), ArgParser and pojson
-# (Json) installed under -OC in $(POCLIBDIR).
+# (Json, with Json.Writer: poJson E2) installed under -OC in $(POCLIBDIR).
 
 POC ?= poc
 PYTHON ?= python3

@@ -1588,15 +1588,20 @@ making their JSON only when sent, was tried and dropped (E10).
 
 ### Enhancement E10: Workspace symbols kept as records and written as sent
 
-Open. Found in E9. poclso keeps each module's workspace symbols as JSON
-objects, about 1.3 KB each, 17 MB of pofltk's live memory. Kept as
-records (name, kind, container, range: about 80 bytes), each request
-made the JSON again. The heap then grew by the reply's objects. On
-pofltk the peak was 175 MB instead of 147 MB, and a second request took
-0.09 s instead of 0.05 s. Writing each record's JSON straight into the
-reply would avoid both. poJson's `Write` writes only its own kinds of
-value, so this needs a change to poJson: a value that writes itself, or
-a reply written in pieces. Ask before changing poJson.
+Done (2026-12-13; `docs/performance-results.md`, "poclso's workspace
+symbols written as sent"). Found in E9. poclso kept each module's
+workspace symbols as JSON objects, about 1.3 KB each, 17 MB of pofltk's
+live memory. Kept as records instead (name, kind, container, range:
+about 60 bytes), with the JSON made again for each request, the heap
+grew by the reply's objects. On pofltk the peak was then 175 MB instead
+of 147 MB, and a second request took 0.09 s instead of 0.05 s.
+
+Now a request returns one value, `WsReply`, that writes the matching
+records straight into the reply. That value is a `Json.Writer`, added
+to poJson for this (poJson E2), so poclso needs that poJson. On pofltk
+the first request for every symbol takes 0.06–0.07 s (0.14–0.15 s after
+E9; pocls: 0.57 s). The heap at exit is 144–148 MB (199–217 MB), and a
+200-edit soak holds at 155 MB resident (212 MB).
 
 ## Bug Fixes
 

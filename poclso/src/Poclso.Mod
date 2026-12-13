@@ -1,16 +1,14 @@
 MODULE Poclso; (* poclso: a language server for Oberon-2 that uses poc *)
 
 (* Ported from pocls/server.py at fdb3ce5 (main). The command line is
-   pocls's: --stdio (the default), --log FILE, --version. SIGINT and
-   SIGTERM end it as exit does, so the scratch directory is removed;
-   SIGHUP, which pocls also catches, is not caught (StopRequests has
-   none): a server killed by it leaves its scratch directory for the
-   next one to remove. Unlike pocls, it logs its heap at the end:
+   pocls's: --stdio (the default), --log FILE, --version. SIGINT,
+   SIGTERM and SIGHUP (PlsStop, D4.4h) end it as exit does, so the
+   scratch directory is removed. Unlike pocls, it logs its heap at the end:
    "heap N MB, live M MB, K collections", the heap being every chunk the
    garbage collector took (it never gives one back), so the most it
    used, and live what the last collection found reachable. *)
 
-IMPORT ArgParser, GarbageCollectedHeap, Out, Platform, Ropes, StopRequests, PlsLog, PlsServer;
+IMPORT ArgParser, GarbageCollectedHeap, Out, Platform, Ropes, PlsLog, PlsStop, PlsServer;
 
 VAR
   parser: ArgParser.Parser;
@@ -66,7 +64,7 @@ BEGIN
   parser.AddOption(ArgParser.MakeOption(0X, "version", "print the version and exit", DoVersion));
   parser.AddOption(ArgParser.MakeOption("h", "help", "print this and exit", DoHelp));
   parser.ParseArguments(1);
-  StopRequests.Catch;
+  PlsStop.Catch;
   status := PlsServer.Run();
   PlsServer.Close;
   LogHeap;

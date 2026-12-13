@@ -16,7 +16,7 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    that makes it useless, _makes_useless, and the log line "cancelled".
    Columns inside are bytes, as in PlsScanner. *)
 
-IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
+IMPORT Ropes, RopeTables, Json, Clocks, PlsStop,
   PlsLog, PlsRpc, PlsPoc, PlsPaths, PlsUris, PlsFiles, PlsPositions, PlsScanner, PlsMembers,
   PlsIndex, PlsSymbols;
 
@@ -733,7 +733,7 @@ BEGIN
   project.cancel := Useless; project.cancelFd := 0;
   PlsPoc.Check(project, doc.path, r);
   project.cancel := NIL; project.cancelFd := -1; checking := NIL; Ropes.ClearList(reads);
-  IF StopRequests.Latest() # StopRequests.none THEN RETURN TRUE END;
+  IF PlsStop.Requested() THEN RETURN TRUE END;
   IF r.cancelled THEN
     Ropes.StartBuilder(b);
     Ropes.PutString(b, "cancelled "); Ropes.PutRope(b, doc.path); Ropes.PutString(b, " after ");
@@ -784,7 +784,7 @@ BEGIN
   todo := pending; Ropes.ClearList(pending);
   FOR i := 0 TO todo.n - 1 DO
     doc := DocumentOf(todo.items[i]);
-    IF (doc # NIL) & (StopRequests.Latest() = StopRequests.none) & ~CheckDocument(doc) THEN
+    IF (doc # NIL) & ~PlsStop.Requested() & ~CheckDocument(doc) THEN
       (* stopped by a message: it is handled first, and the checks left
          are done after it, as it schedules them *)
       Ropes.ClearList(rest);
@@ -3287,7 +3287,7 @@ BEGIN
   warmQueue := rest;
   started := Clocks.Monotonic();
   found := PlsPoc.IndexFor(project, path);
-  IF StopRequests.Latest() # StopRequests.none THEN RETURN END;
+  IF PlsStop.Requested() THEN RETURN END;
   Ropes.StartBuilder(b);
   Ropes.PutString(b, "indexed "); Ropes.PutRope(b, path); Ropes.PutString(b, " while idle in ");
   Ropes.PutRope(b, PlsLog.Seconds(Clocks.Monotonic() - started)); Ropes.PutString(b, " s");
@@ -3378,7 +3378,7 @@ PROCEDURE Run*(): INTEGER;
 VAR wait: HUGEINT; outcome: INTEGER; v: Json.Value; m: Json.Object; method: Rope;
 BEGIN
   LOOP
-    IF StopRequests.Latest() # StopRequests.none THEN RETURN 0 END;
+    IF PlsStop.Requested() THEN RETURN 0 END;
     IF hasDeadline THEN
       wait := (deadline - Clocks.Monotonic()) DIV 1000000;
       IF wait < 0 THEN wait := 0 END;

@@ -9,6 +9,7 @@ them; tests of pocls's Python are in test_internals.py."""
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1789,13 +1790,15 @@ class Scratch(unittest.TestCase):
         self.tmp = temporary_directory()
         try:
             cache = os.path.join(self.tmp.name, "cache")
-            proc = self.start(cache)
-            self.assertEqual(self.scratch_dirs(cache), ["scratch-%d" % proc.pid])
-            proc.terminate()  # SIGTERM, as an editor that exits may send
-            proc.wait(10)
-            proc.stdin.close()
-            proc.stdout.close()
-            self.assertEqual(self.scratch_dirs(cache), [])
+            # SIGTERM or SIGHUP, as an editor that exits may send (D4.4h)
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                proc = self.start(cache)
+                self.assertEqual(self.scratch_dirs(cache), ["scratch-%d" % proc.pid])
+                proc.send_signal(sig)
+                proc.wait(10)
+                proc.stdin.close()
+                proc.stdout.close()
+                self.assertEqual(self.scratch_dirs(cache), [], sig)
 
             # a scratch directory left by a pocls that is gone is removed
             dead = subprocess.Popen(["true"])

@@ -4,15 +4,15 @@ MODULE PlsRun; (* Running a program and taking what it writes *)
    capture_output=True, timeout=...), as Project._run uses it. Standard
    input is /dev/null; standard output and error are read together, with
    UnixFiles.WaitAny, into ropes. A program still running at the time
-   limit is killed. A stop request (SIGINT, SIGTERM) seen while waiting
-   kills it too, so that the server can exit.
+   limit is killed. A stop request (SIGINT, SIGTERM, SIGHUP: PlsStop)
+   seen while waiting kills it too, so that the server can exit.
 
    With poc.py in the same commit (E6): _run_cancellable's watch on the
    client's input, here watch and Cancel: whenever watch can be read,
    Cancel is asked whether to stop, and if it says so the program is
    killed. *)
 
-IMPORT Ropes, UnixFiles, UnixErrors, UnixProcesses, StopRequests, Clocks;
+IMPORT Ropes, UnixFiles, UnixErrors, UnixProcesses, PlsStop, Clocks;
 
 CONST
   (* Result.outcome *)
@@ -101,7 +101,7 @@ BEGIN
     IF (watch # -1) & (Cancel # NIL) THEN fds[n] := watch; INC(n) END;
     left := timeoutMs - SHORT((Clocks.Monotonic() - start) DIV 1000000);
     IF left <= 0 THEN r.outcome := timedOut
-    ELSIF StopRequests.Latest() # StopRequests.none THEN r.outcome := stopped
+    ELSIF PlsStop.Requested() THEN r.outcome := stopped
     ELSE
       IF left > Slice THEN left := Slice END;
       ok := UnixFiles.WaitAny(fds, n, left, ready, count, err);
@@ -129,7 +129,7 @@ BEGIN
     IF ~UnixProcesses.Poll(p, done, err) THEN r.outcome := failed; r.error := Ropes.FromString(err.text)
     ELSIF done THEN (* waited for *)
     ELSIF Clocks.Monotonic() - start >= timeoutMs * 1000000 THEN r.outcome := timedOut
-    ELSIF StopRequests.Latest() # StopRequests.none THEN r.outcome := stopped
+    ELSIF PlsStop.Requested() THEN r.outcome := stopped
     ELSE Clocks.Sleep(pause); IF pause < 5000000 THEN pause := pause * 2 END
     END
   END;

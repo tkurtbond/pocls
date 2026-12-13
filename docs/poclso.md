@@ -342,7 +342,8 @@ replace, with those patterns in comments, so the two can be compared.
 ### Signals, time, arguments, environment: the runtime (exists)
 
 - **SIGTERM, SIGHUP**: `StopRequests.Catch` plus a `Notifier`, or a
-  check of `StopRequests.Latest()` in the main loop. A stop must remove
+  check of `StopRequests.Latest()` in the main loop. (`StopRequests`
+  has no SIGHUP: poclso catches it in `PlsStop`'s part in C, D4.4h.) A stop must remove
   the scratch directory, so it is noticed in the loop, not acted on in
   the handler.
 - **Monotonic time** for the pause before a check:

@@ -1071,7 +1071,7 @@ linear in the size.
 
 #### Phase D4.4: a skeleton that gives diagnostics
 
-Done (2026-12-12), but for D4.4h. About 2,600 lines of server and 600
+Done (2026-12-12; D4.4h 2026-12-13). About 2,600 lines of server and 600
 of tests (the estimate was 1,500). The goal is the smallest server the
 editor can use. Every module is ported from pocls at fdb3ce5
 (`tools/port-status`, D4.1d). Besides `Scratch` and the diagnostics part
@@ -1147,7 +1147,7 @@ settings. It says whether the run ended, timed out or could not start.
 
 ##### D4.4g. Diagnostics for the open module
 
-Done (2026-12-12), but for SIGHUP (D4.4h). `PlsPoc` holds `parse_output`
+Done (2026-12-12; SIGHUP, D4.4h, 2026-12-13). `PlsPoc` holds `parse_output`
 (`test/ParseOutputTest.Mod`) and the part of `Project` that checks; the
 scanner's header and word at a position (`PlsScanner`, part of D4.6a,
 with `test/ScannerTest.Mod`) were needed already, for the imports and
@@ -1155,7 +1155,8 @@ for where a misplaced message goes. `didOpen`/`didChange`/`didClose`/`didSave`, 
 check, and `poc -check` on the scratch copy. `parse_output`
 (`test_poc_output.py` ported) and `publishDiagnostics`. The scratch
 directory is made at start, removed on `exit`, SIGTERM and SIGHUP
-(through `StopRequests`, noticed in the loop), and a stale one is
+(through `StopRequests` and, for SIGHUP, `PlsStop`, noticed in the
+loop), and a stale one is
 removed at start through `Alive`.
 
 Done when the `Scratch` test and the diagnostics part of
@@ -1163,12 +1164,19 @@ Done when the `Scratch` test and the diagnostics part of
 
 ##### D4.4h. SIGHUP
 
-Open. pocls removes its scratch directory on SIGHUP too; poclso does on
-SIGTERM and SIGINT only, because `StopRequests` catches only those two.
-A hang-up kills poclso, and the next server to start removes the
-directory it leaves. Needs SIGHUP in `StopRequests`, which is
-Peaseblossom's run-time library: a change there, under its rules, after
-asking; or a handler of poclso's own.
+Done (2026-12-13). pocls removes its scratch directory on SIGHUP too;
+poclso did on SIGTERM and SIGINT only, because `StopRequests`
+(Peaseblossom's run-time library) catches only those two, so a hang-up
+killed poclso and left the directory for the next server to remove.
+poclso now has a handler of its own: `PlsStop`, whose part in C,
+`PlsStop.c`, catches SIGHUP as `StopRequests.c` catches the other two
+(once, `SA_RESETHAND`; system calls restarted) and only sets a flag.
+`PlsStop.Requested` is TRUE after any of the three, and the server and
+`PlsRun` ask it where they asked `StopRequests.Latest`. A SIGHUP
+ignored when poclso starts (`nohup`) stays ignored, which pocls's
+`signal.signal` does not do. Neither pounix nor Peaseblossom changed:
+a module's part in C is how poc calls C (users' guide, section 9).
+`Scratch.test_killed_and_stale` sends SIGHUP as well as SIGTERM.
 
 #### Phase D4.5: the interface cache (`poc.py`'s `Project`)
 

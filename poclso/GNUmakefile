@@ -28,7 +28,7 @@ unexport POC_LIBRARY_PATH
 POCFLAGS := -OC -library-path $(abspath $(POCLIBDIR)) -import-path src \
   -output-dir $(BUILD)
 
-SRCS := $(wildcard src/*.Mod)
+SRCS := $(wildcard src/*.Mod src/*.c)
 TESTS := $(patsubst test/%.Mod,%,$(wildcard test/*Test.Mod))
 TEST_SRCS := $(filter-out $(TESTS:%=test/%.Mod),$(wildcard test/*.Mod))
 

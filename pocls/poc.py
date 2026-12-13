@@ -91,6 +91,9 @@ class Settings:
     # module named, and an imported module's interface must still be
     # written when it uses poc's extensions
     strict: bool = False
+    # the root and the workspace folders: a library whose modules all have
+    # their sources there is taken from them, not from the library (E5)
+    workspace: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -145,6 +148,17 @@ def _remove_stale_scratch(cache_root: str) -> None:
                 shutil.rmtree(os.path.join(cache_root, base, name), ignore_errors=True)
             except OSError:
                 pass  # alive, someone else's
+
+
+def _library_modules(path: str) -> list[str]:
+    """The modules of the library whose .library file is at path (its
+    "module M KEY" lines)."""
+    try:
+        with open(path, "rb") as f:
+            lines = positions.decode(f.read()).splitlines()
+    except OSError:
+        return []
+    return [w[1] for w in (line.split() for line in lines) if len(w) >= 2 and w[0] == "module"]
 
 
 def _file_hash(path: str) -> str | None:
@@ -281,7 +295,11 @@ class Project:
         """Where poc looks for a module in a library, in order: for each
         directory of its library path, <dir>/<triple>/<model>, after
         <model>-g under -g. A module is a library's when one of them has
-        its .owner file (Libraries.FindOwner)."""
+        its .owner file (Libraries.FindOwner). Sets library_args, what
+        poc is given for its library path: none, or one that leaves out
+        the workspace's own libraries (_own_libraries)."""
+        self.library_args: list[str] = []
+        self.own_libraries: list[str] = []
         version = self._poc_says(["-version"])
         path = self._poc_says(["-print-library-path"])
         if version is None or path is None:
@@ -292,8 +310,72 @@ class Project:
         triple, model = m.groups()
         cwd = self.root or os.getcwd()
         models = [model + "-g", model] if "-g" in self.settings.arguments else [model]
-        return [os.path.join(cwd, base, triple, mo)
-                for base in path.splitlines() if base for mo in models]
+        bases = [os.path.join(cwd, base) for base in path.splitlines() if base]
+        own = self._own_libraries([os.path.join(b, triple, mo) for b in bases for mo in models])
+        if own:
+            self.own_libraries = sorted(own)
+            self.library_args = ["-clear-library-path"]
+            for i, base in enumerate(bases):
+                farm = os.path.join(self.scratch, "library", str(i))
+                if self._leave_out(base, farm, triple, models, own):
+                    base = farm
+                self.library_args += ["-library-path", base]
+                bases[i] = base
+        return [os.path.join(b, triple, mo) for b in bases for mo in models]
+
+    def _workspace_dirs(self) -> list[str]:
+        """The workspace's directories: its root and folders, and the
+        directories of the import path within them."""
+        roots = [os.path.abspath(d) for d in self.settings.workspace]
+        dirs = list(roots)
+        for d in self.env_import_path() + self.settings.import_path:
+            d = os.path.abspath(d)
+            if d not in dirs and any(d.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+                dirs.append(d)
+        return dirs
+
+    def _own_libraries(self, library_dirs: list[str]) -> dict[str, list[str]]:
+        """The libraries on the library path whose modules all have their
+        sources in the workspace (a library's own checkout), each with its
+        modules: poc is to take them from those sources, so that an edit
+        to one reaches the modules that import it (E5)."""
+        sources = {os.path.splitext(name)[0] for d in self._workspace_dirs()
+                   for name in _listdir(d) if name.endswith(SOURCE_SUFFIXES)}
+        own: dict[str, list[str]] = {}
+        if not sources:
+            return own
+        for d in library_dirs:
+            for name in _listdir(d):
+                if not name.endswith(".library"):
+                    continue
+                modules = _library_modules(os.path.join(d, name))
+                if modules and all(mod in sources for mod in modules):
+                    own[name[:-len(".library")]] = modules
+        return own
+
+    def _leave_out(self, base: str, farm: str, triple: str, models: list[str],
+                   own: dict[str, list[str]]) -> bool:
+        """Makes farm a library directory like base, of links to its files,
+        but without the libraries own; False, and none made, when base has
+        none of them."""
+        left = set()
+        for library, modules in own.items():
+            left.add(library + ".library")
+            for mod in modules:
+                left.update((mod + ".owner", mod + ".sym"))
+        if not any(name in left for mo in models for name in _listdir(os.path.join(base, triple, mo))):
+            return False
+        for mo in models:
+            d = os.path.join(base, triple, mo)
+            to = os.path.join(farm, triple, mo)
+            os.makedirs(to, exist_ok=True)
+            for name in _listdir(d):
+                if name not in left:
+                    try:
+                        os.symlink(os.path.join(d, name), os.path.join(to, name))
+                    except FileExistsError:
+                        pass
+        return True
 
     def library_of(self, module: str) -> str | None:
         """The directory of the library that has module, None if none has
@@ -406,7 +488,7 @@ class Project:
         return dirs + self.env_import_path() + self.settings.import_path
 
     def _path_args(self) -> list[str]:
-        args = ["-clear-import-path", "-import-path", self.sym_dir]
+        args = self.library_args + ["-clear-import-path", "-import-path", self.sym_dir]
         for d in self.env_import_path() + self.settings.import_path:
             args += ["-import-path", d]
         return args

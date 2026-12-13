@@ -208,6 +208,19 @@ its `.pocls.json` is read, and relative paths are taken from it. Folders
 added and removed while pocls runs (`workspace/didChangeWorkspaceFolders`)
 are followed; when the root is removed, the next folder becomes it.
 
+A module that a library on poc's library path has is taken from the
+library, as poc takes it, not from a source of it that pocls finds;
+but when the workspace (its root and folders, and the import path
+within them) holds the source of every module of such a library, it is
+that library's own checkout, and pocls takes those modules from their
+sources, so that an edit to one reaches the modules that import it.
+Poc is then given a library path without that library (a copy of each
+library directory that has it, made of links, in pocls's scratch
+directory), and the other libraries there stay as they were. The log
+says which: `libraries from source: ropes, ropesutf8`. A project that
+cleared the library path by hand for this (`-clear-library-path` in
+`arguments`, poc's own sources on the import path) no longer needs to.
+
 `POC_IMPORT_PATH` is honoured, as poc honours it. Give the size model
 (`-O2` or `-OC`) in `arguments` when the project uses `-OC`: it decides
 which library interfaces poc reads.

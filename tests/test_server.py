@@ -1491,13 +1491,16 @@ class EndToEnd(unittest.TestCase):
 
     def test_library_module(self):
         # a module a library on the library path has is taken from the
-        # library, as poc takes it, even with a source of it beside the
-        # importer: no interface is written from that source, and
-        # definition goes to that source only when it is the library's
+        # library, as poc takes it, even with a source of it on the import
+        # path: no interface is written from that source, and definition
+        # goes to that source only when it is the library's (a source of
+        # it in the workspace is another matter: test_library_project)
         greet = "MODULE Greet;\nPROCEDURE Hello*;\nEND Hello;\nEND Greet.\n"
         other = greet.replace("END Greet.", "PROCEDURE Bye*;\nEND Bye;\nEND Greet.")
         libdir = os.path.join(self.tmp.name, "greet")
         os.mkdir(libdir)
+        vendor = os.path.join(self.tmp.name, "vendor")
+        os.mkdir(vendor)
 
         def build(text):
             with open(os.path.join(libdir, "Greet.Mod"), "w") as f:
@@ -1506,7 +1509,7 @@ class EndToEnd(unittest.TestCase):
                            env=dict(os.environ, POC_IMPORT_PATH=""))
 
         build(greet)
-        with open(os.path.join(self.dir, "Greet.Mod"), "w") as f:
+        with open(os.path.join(vendor, "Greet.Mod"), "w") as f:
             f.write(other)
         mid = "MODULE Mid;\nIMPORT Greet;\nPROCEDURE Hi*;\nBEGIN Greet.Hello\nEND Hi;\nEND Mid.\n"
         with open(os.path.join(self.dir, "Mid.Mod"), "w") as f:
@@ -1514,22 +1517,23 @@ class EndToEnd(unittest.TestCase):
         app = "MODULE App;\nIMPORT Greet, Mid;\nBEGIN Mid.Hi; Greet.Bye\nEND App.\n"
         uri = Path(self.dir, "App.Mod").as_uri()
         self.notify("workspace/didChangeConfiguration",
-                    {"settings": {"pocls": {"arguments": ["-library-path", libdir]}}})
+                    {"settings": {"pocls": {"arguments": ["-library-path", libdir],
+                                              "importPath": [vendor]}}})
         self.open(uri, app)
         ds = self.diagnostics(uri)
         self.assertEqual(len(ds), 1, ds)
         self.assertIn("Bye", ds[0]["message"])
         self.assertEqual(self.interfaces(), ["Mid.Mod"])
 
-        # Greet's source beside App is not the library's: go to its interface
+        # Greet's source on the import path is not the library's: go to its interface
         doc = {"uri": uri}
         at_greet = {"line": 1, "character": 8}
         where = self.request("textDocument/definition", {"textDocument": doc, "position": at_greet})
         self.assertTrue(where["uri"].endswith("/Greet.Def"), where)
-        with open(os.path.join(self.dir, "Greet.Mod"), "w") as f:
+        with open(os.path.join(vendor, "Greet.Mod"), "w") as f:
             f.write(greet.replace("PROCEDURE", "(* the same *)\nPROCEDURE"))
         where = self.request("textDocument/definition", {"textDocument": doc, "position": at_greet})
-        self.assertEqual(where["uri"], Path(self.dir, "Greet.Mod").as_uri())
+        self.assertEqual(where["uri"], Path(vendor, "Greet.Mod").as_uri())
 
         # the library rebuilt: Mid, which imports it, is written again
         build(other)
@@ -1537,6 +1541,61 @@ class EndToEnd(unittest.TestCase):
                                                "contentChanges": [{"text": app}]})
         self.assertEqual(self.diagnostics(uri), [])
         self.assertEqual(self.interfaces(), ["Mid.Mod", "Mid.Mod"])
+
+    def test_library_project(self):
+        # the workspace holds the sources of every module of a library on
+        # the library path, its own checkout: they are taken from there,
+        # not from the library, so that an edit to one reaches the modules
+        # that import it (E5); a library of which it holds only some is
+        # still taken from the library
+        greet = "MODULE Greet;\nPROCEDURE Hello*;\nEND Hello;\nEND Greet.\n"
+        mid = "MODULE Mid;\nIMPORT Greet;\nPROCEDURE Hi*;\nBEGIN Greet.Hello\nEND Hi;\nEND Mid.\n"
+        far = "MODULE Far;\nPROCEDURE Away*;\nEND Away;\nEND Far.\n"
+        far2 = "MODULE Far2;\nEND Far2.\n"
+        libdir = os.path.join(self.tmp.name, "libs")
+        os.mkdir(libdir)
+        for name, text in (("Greet", greet), ("Mid", mid), ("Far", far), ("Far2", far2)):
+            with open(os.path.join(libdir, name + ".Mod"), "w") as f:
+                f.write(text)
+        for library, modules in (("greet", ["Greet.Mod", "Mid.Mod"]), ("far", ["Far.Mod", "Far2.Mod"])):
+            subprocess.run([POC, "-library", library] + modules, cwd=libdir, check=True,
+                           env=dict(os.environ, POC_IMPORT_PATH=""), stdout=subprocess.DEVNULL)
+        newer = greet.replace("END Greet.", "PROCEDURE Bye*;\nEND Bye;\nEND Greet.")
+        with open(os.path.join(self.dir, "Greet.Mod"), "w") as f:
+            f.write(newer)
+        with open(os.path.join(self.dir, "Mid.Mod"), "w") as f:
+            f.write(mid)
+        with open(os.path.join(self.dir, "Far.Mod"), "w") as f:
+            f.write(far.replace("PROCEDURE Away", "PROCEDURE Gone"))
+        # (with an error of its own, so that its messages are published)
+        test = "MODULE Test;\nIMPORT Greet, Mid, Far;\nBEGIN Mid.Hi; Greet.Bye; Far.Away; z := 1\nEND Test.\n"
+        uri = Path(self.dir, "Test.Mod").as_uri()
+        self.notify("workspace/didChangeConfiguration",
+                    {"settings": {"pocls": {"arguments": ["-library-path", libdir]}}})
+        self.open(uri, test)
+        ds = self.diagnostics(uri)
+        self.assertEqual([d["message"] for d in ds], ["undeclared identifier: z"])
+        self.assertEqual(self.interfaces(), ["Greet.Mod, Mid.Mod"])
+        self.assertTrue(self.log_lines("libraries from source: greet\n"))
+
+        # an edit to Greet reaches Test (checked again, as it imports it)
+        greet_uri = Path(self.dir, "Greet.Mod").as_uri()
+        self.open(greet_uri, newer)
+        self.notify("textDocument/didChange", {"textDocument": {"uri": greet_uri, "version": 2},
+                                               "contentChanges": [{"text": greet}]})
+        ds = self.diagnostics(uri)
+        self.assertEqual(len(ds), 2, ds)
+        self.assertIn("Bye", ds[0]["message"])
+
+        # definition goes to the workspace's source of Greet, and to Far's
+        # interface (its source here is not the library's)
+        doc = {"uri": uri}
+        where = self.request("textDocument/definition",
+                             {"textDocument": doc, "position": {"line": 1, "character": 8}})
+        self.assertEqual(where["uri"], greet_uri)
+        where = self.request("textDocument/definition",
+                             {"textDocument": doc, "position": {"line": 1, "character": 20}})
+        self.assertTrue(where["uri"].endswith("/Far.Def"), where)
 
     def test_hover_tries_again(self):
         # a module poc could not show is asked for again at the next hover,

@@ -1528,9 +1528,41 @@ poclso too. `test_workspace_folders`, `test_file_watchers`.
 
 ### Enhancement E5: Library projects
 
-Open. Library projects: modules compiled with `-library` and found
-through the library path rather than as source. (Definition already
-falls back to a library module's interface, `M.Def`.)
+Done. Library projects: modules compiled with `-library` and found
+through the library path rather than as source. When the library is
+installed, poc takes its modules from the library, never from their
+sources (B8), so in the library's own checkout an edit to one module
+did not reach the modules importing it: they read the installed
+interface (found in the Ropes checkout with Ropes installed in
+`~/.local/lib/poc`; its `.pocls.json` worked round it by hand with
+`-clear-library-path` and poc's runtime sources on the import path).
+Now:
+- a library on the library path (a `<L>.library` file in one of the
+  library directories) is the workspace's own when every module it
+  lists (`module M KEY` lines) has a source in the workspace: the root,
+  the workspace folders, and the directories of the import path within
+  them. A library of which the workspace has only some modules, and
+  sources on the import path outside it (B8's case, ArgParser's
+  directory), are not;
+- poc is then given `-clear-library-path` and the whole library path
+  again (`-clear-library-path` also forgets `POC_LIBRARY_PATH` and
+  poc's own), each directory that has one of those libraries replaced
+  by a copy made of symbolic links, under the scratch directory,
+  without `L.library`, `M.owner` and `M.sym` of their modules. The other
+  libraries in the same directory (ArgParser beside Ropes in
+  `~/.local/lib/poc`) stay. poclso makes the links with one `ln -s` a
+  directory, UnixFiles having no symlink;
+- so the modules are no library's to pocls either: their interfaces
+  are written from source, and definition goes to their sources;
+- the server logs `libraries from source: L, M` after the settings; the
+  settings now hold the workspace (root and folders), so a change of
+  folders works it out again. A source added to the workspace later is
+  noticed at the next change of settings or folders, not before.
+In poclso too. `test_library_project`; `test_library_module` now puts
+its other `Greet.Mod` on the import path, outside the workspace, as in
+B8's case (in the root, it is now the library's checkout). The
+transcripts of pocls and poclso on a copy of Ropes's modules (without
+its `.pocls.json`) differ only in the server's name.
 
 ### Enhancement E6: Cancel a check a newer edit has made useless
 

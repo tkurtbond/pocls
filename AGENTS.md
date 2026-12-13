@@ -85,6 +85,9 @@ tests, as a change to the specification.
   - `indexed PATH while idle in N.NN s`, then ` (no index)` when poc
     wrote none
   - `indexing PATH for a request`
+  - `libraries from source: L, M`, after the settings, when the
+    workspace holds the sources of every module of libraries L and M
+    on the library path (E5)
 - **The cache**, under `cacheDir`:
   - `KEY/`, one directory for each project and set of poc arguments;
     `KEY` is 16 hexadecimal digits (the tests use any name).

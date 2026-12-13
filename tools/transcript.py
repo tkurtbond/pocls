@@ -54,7 +54,7 @@ IN IS LOOP MOD MODULE NIL OF OR POINTER PROCEDURE RECORD REPEAT RETURN THEN
 TO TYPE UNTIL VAR WHILE WITH""".split())
 
 # the log lines the tests read (AGENTS.md); their times are dropped
-LOG_LINE = re.compile(r"^\S+ ((?:checked|unchanged|indexing|indexed) .*)$")
+LOG_LINE = re.compile(r"^\S+ ((?:checked|unchanged|indexing|indexed|libraries from source:) .*)$")
 SECONDS = re.compile(r" in [0-9.]+ s\b")
 
 

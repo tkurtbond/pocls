@@ -20,6 +20,12 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    takes, is its source's absolute path, or "library:M" or "none:M":
    a path starts with "/", so the three cannot be confused.
 
+   With poc.py in the same commit (E5): Settings.workspace,
+   _workspace_dirs, _library_modules, _own_libraries, _leave_out, and
+   _library_dirs's library path leaving out the workspace's own
+   libraries (its links made with ln -s, there being no symlink in
+   UnixFiles).
+
    Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
@@ -66,7 +72,10 @@ TYPE
     importPath*: Ropes.PieceList;      (* absolute *)
     arguments*: Ropes.PieceList;
     timeoutMs*: LONGINT;
-    strict*: BOOLEAN
+    strict*: BOOLEAN;
+    (* the root and the workspace folders: a library whose modules all
+       have their sources there is taken from them (E5) *)
+    workspace*: Ropes.PieceList
   END;
 
   TextEntry = POINTER TO RECORD (RopeTables.EntryDesc) text: Rope END;
@@ -96,6 +105,8 @@ TYPE
     interfaceCache: RopeTables.Table;  (* _hash(path, text, sym) -> BoolEntry *)
     showCache: RopeTables.Table;       (* module, fromDir, the .sym's hash -> TextEntry *)
     libraryDirs*: Ropes.PieceList;
+    libraryArgs: Ropes.PieceList;      (* poc's library path, when it leaves out ownLibraries *)
+    ownLibraries*: Ropes.PieceList;    (* the workspace's own libraries, sorted (E5) *)
     hasIndex-: BOOLEAN;                (* this poc writes a name index (-check -index) *)
     indexes: RopeTables.Table;         (* path -> the IndexEntry of its last check that gave one *)
     files: RopeTables.Table;           (* path -> FileText: TextOf's last read of it (E8) *)
@@ -377,15 +388,168 @@ BEGIN
   RETURN FALSE
 END TargetLine;
 
+PROCEDURE EnvImportPath*(VAR l: Ropes.PieceList);
+(* env_import_path: POC_IMPORT_PATH's directories *)
+VAR env: Rope; parts: Ropes.Pieces; i: LONGINT;
+BEGIN
+  Ropes.ClearList(l);
+  env := PlsPaths.Getenv("POC_IMPORT_PATH");
+  IF env # NIL THEN
+    parts := Ropes.SplitArray(env, ":");
+    FOR i := 0 TO LEN(parts^) - 1 DO
+      IF Ropes.Length(parts[i]) > 0 THEN Ropes.AppendPiece(l, parts[i]) END
+    END
+  END
+END EnvImportPath;
+
+PROCEDURE WorkspaceDirs(p: Project; VAR dirs: Ropes.PieceList);
+(* _workspace_dirs: its root and folders, and the directories of the
+   import path within them *)
+VAR roots, env: Ropes.PieceList; i: LONGINT;
+
+  PROCEDURE Add(d: Rope);
+  VAR j: LONGINT; r: Rope; inside: BOOLEAN;
+  BEGIN
+    d := PlsPaths.Abspath(d);
+    IF Member(dirs, d) THEN RETURN END;
+    inside := FALSE;
+    FOR j := 0 TO roots.n - 1 DO
+      r := roots.items[j];
+      WHILE (Ropes.Length(r) > 0) & (Ropes.Fetch(r, Ropes.Length(r) - 1) = "/") DO
+        r := Ropes.Substring(r, 0, Ropes.Length(r) - 1)
+      END;
+      inside := inside OR Ropes.HasPrefixRope(d, Ropes.AppendChar(r, "/"))
+    END;
+    IF inside THEN Ropes.AppendPiece(dirs, d) END
+  END Add;
+
+BEGIN
+  Ropes.ClearList(roots); Ropes.ClearList(dirs);
+  FOR i := 0 TO p.settings.workspace.n - 1 DO
+    Ropes.AppendPiece(roots, PlsPaths.Abspath(p.settings.workspace.items[i]));
+    Ropes.AppendPiece(dirs, roots.items[i])
+  END;
+  EnvImportPath(env);
+  FOR i := 0 TO env.n - 1 DO Add(env.items[i]) END;
+  FOR i := 0 TO p.settings.importPath.n - 1 DO Add(p.settings.importPath.items[i]) END
+END WorkspaceDirs;
+
+PROCEDURE LibraryModules(path: Rope; VAR modules: Ropes.PieceList);
+(* _library_modules: the modules of the library whose .library file is
+   at path (its "module M KEY" lines) *)
+VAR text, line: Rope; lines: Ropes.Pieces; i, j, k, len: LONGINT;
+BEGIN
+  Ropes.ClearList(modules);
+  IF ~PlsFiles.Read(path, text) THEN RETURN END;
+  lines := PlsPositions.SplitLines(text);
+  FOR i := 0 TO LEN(lines^) - 1 DO
+    line := lines[i]; len := Ropes.Length(line);
+    j := 0;
+    WHILE (j < len) & IsSpace(Ropes.Fetch(line, j)) DO INC(j) END;
+    IF (j + 6 < len) & Ropes.EqualString(Ropes.Substring(line, j, 6), "module") & IsSpace(Ropes.Fetch(line, j + 6)) THEN
+      j := j + 6;
+      WHILE (j < len) & IsSpace(Ropes.Fetch(line, j)) DO INC(j) END;
+      k := j;
+      WHILE (k < len) & ~IsSpace(Ropes.Fetch(line, k)) DO INC(k) END;
+      IF k > j THEN Ropes.AppendPiece(modules, Ropes.Substring(line, j, k - j)) END
+    END
+  END
+END LibraryModules;
+
+PROCEDURE OwnLibraries(p: Project; VAR libraryDirs, left: Ropes.PieceList);
+(* _own_libraries: the libraries on the library path whose modules all
+   have their sources in the workspace (a library's own checkout), into
+   p.ownLibraries, sorted; left, the names of their files to leave out
+   of the library path: L.library, and M.owner and M.sym of each of
+   their modules. poc is to take them from those sources, so that an
+   edit to one reaches the modules that import it (E5). *)
+VAR dirs, names, modules: Ropes.PieceList; sources: RopeTables.Table; mark: KeyEntry;
+    i, j, k: LONGINT; name, library, t: Rope; all: BOOLEAN;
+BEGIN
+  Ropes.ClearList(p.ownLibraries); Ropes.ClearList(left);
+  sources := RopeTables.New(NIL);
+  WorkspaceDirs(p, dirs);
+  FOR i := 0 TO dirs.n - 1 DO
+    PlsFiles.ListKept(dirs.items[i], names);
+    FOR j := 0 TO names.n - 1 DO
+      name := names.items[j];
+      IF Ropes.HasSuffix(name, ".Mod") OR Ropes.HasSuffix(name, ".mod") THEN
+        NEW(mark); RopeTables.Put(sources, Ropes.Substring(name, 0, Ropes.Length(name) - 4), mark)
+      END
+    END
+  END;
+  IF RopeTables.First(sources) = NIL THEN RETURN END;
+  FOR i := 0 TO libraryDirs.n - 1 DO
+    PlsFiles.ListKept(libraryDirs.items[i], names);
+    FOR j := 0 TO names.n - 1 DO
+      name := names.items[j];
+      IF Ropes.HasSuffix(name, ".library") THEN
+        LibraryModules(PlsPaths.Join(libraryDirs.items[i], name), modules);
+        all := modules.n > 0;
+        FOR k := 0 TO modules.n - 1 DO all := all & (RopeTables.Find(sources, modules.items[k]) # NIL) END;
+        library := Ropes.Substring(name, 0, Ropes.Length(name) - 8);
+        IF all & ~Member(p.ownLibraries, library) THEN
+          Ropes.AppendPiece(p.ownLibraries, library);
+          Ropes.AppendPiece(left, name);
+          FOR k := 0 TO modules.n - 1 DO
+            Ropes.AppendPiece(left, Ropes.AppendString(modules.items[k], ".owner"));
+            Ropes.AppendPiece(left, Ropes.AppendString(modules.items[k], ".sym"))
+          END
+        END
+      END
+    END
+  END;
+  FOR i := 1 TO p.ownLibraries.n - 1 DO   (* sorted *)
+    j := i;
+    WHILE (j > 0) & (Ropes.Compare(p.ownLibraries.items[j - 1], p.ownLibraries.items[j]) > 0) DO
+      t := p.ownLibraries.items[j]; p.ownLibraries.items[j] := p.ownLibraries.items[j - 1];
+      p.ownLibraries.items[j - 1] := t; DEC(j)
+    END
+  END
+END OwnLibraries;
+
+PROCEDURE LeaveOut(p: Project; base, farm, triple: Rope; VAR models, left: Ropes.PieceList): BOOLEAN;
+(* _leave_out: makes farm a library directory like base, of links to its
+   files, but without those named in left; FALSE, and none made, when
+   base has none of them *)
+VAR names, command: Ropes.PieceList; i, j: LONGINT; any: BOOLEAN; d, to: Rope; run: PlsRun.Result;
+BEGIN
+  any := FALSE;
+  FOR i := 0 TO models.n - 1 DO
+    PlsFiles.ListKept(PlsPaths.Join(PlsPaths.Join(base, triple), models.items[i]), names);
+    FOR j := 0 TO names.n - 1 DO any := any OR Member(left, names.items[j]) END
+  END;
+  IF ~any THEN RETURN FALSE END;
+  FOR i := 0 TO models.n - 1 DO
+    d := PlsPaths.Join(PlsPaths.Join(base, triple), models.items[i]);
+    to := PlsPaths.Join(PlsPaths.Join(farm, triple), models.items[i]);
+    IF PlsFiles.MakeDirs(to) THEN END;
+    PlsFiles.ListKept(d, names);
+    Ropes.ClearList(command);
+    Ropes.AppendPiece(command, Ropes.FromString("ln"));
+    Ropes.AppendPiece(command, Ropes.FromString("-s"));
+    FOR j := 0 TO names.n - 1 DO
+      IF ~Member(left, names.items[j]) THEN Ropes.AppendPiece(command, PlsPaths.Join(d, names.items[j])) END
+    END;
+    IF command.n > 2 THEN
+      Ropes.AppendPiece(command, to);
+      PlsRun.Run(command.items, command.n, to, p.settings.timeoutMs, run)
+    END
+  END;
+  RETURN TRUE
+END LeaveOut;
+
 PROCEDURE LibraryDirs(p: Project);
 (* _library_dirs: where poc looks for a module in a library, in order:
    for each directory of its library path, <dir>/<triple>/<model>,
    after <model>-g under -g. A module is a library's when one of them
-   has its .owner file (Libraries.FindOwner). *)
-VAR version, path, triple, model, cwd, dir: Rope; lines, bases: Ropes.Pieces; i, j: LONGINT;
-    models: Ropes.PieceList; found: BOOLEAN;
+   has its .owner file (Libraries.FindOwner). Sets p.libraryArgs, what
+   poc is given for its library path: none, or one that leaves out the
+   workspace's own libraries (OwnLibraries). *)
+VAR version, path, triple, model, cwd, farm: Rope; lines, given: Ropes.Pieces; i, j: LONGINT;
+    models, bases, all, left: Ropes.PieceList; found: BOOLEAN;
 BEGIN
-  Ropes.ClearList(p.libraryDirs);
+  Ropes.ClearList(p.libraryDirs); Ropes.ClearList(p.libraryArgs); Ropes.ClearList(p.ownLibraries);
   version := PocSays(p, "-version");
   path := PocSays(p, "-print-library-path");
   IF (version = NIL) OR (path = NIL) THEN RETURN END;
@@ -399,13 +563,30 @@ BEGIN
     Ropes.AppendPiece(models, Ropes.AppendString(model, "-g"))
   END;
   Ropes.AppendPiece(models, model);
-  bases := PlsPositions.SplitLines(path);
-  FOR i := 0 TO LEN(bases^) - 1 DO
-    IF Ropes.Length(bases[i]) > 0 THEN
-      FOR j := 0 TO models.n - 1 DO
-        dir := PlsPaths.Join(PlsPaths.Join(PlsPaths.Join(cwd, bases[i]), triple), models.items[j]);
-        Ropes.AppendPiece(p.libraryDirs, dir)
-      END
+  given := PlsPositions.SplitLines(path);
+  Ropes.ClearList(bases);
+  FOR i := 0 TO LEN(given^) - 1 DO
+    IF Ropes.Length(given[i]) > 0 THEN Ropes.AppendPiece(bases, PlsPaths.Join(cwd, given[i])) END
+  END;
+  Ropes.ClearList(all);
+  FOR i := 0 TO bases.n - 1 DO
+    FOR j := 0 TO models.n - 1 DO
+      Ropes.AppendPiece(all, PlsPaths.Join(PlsPaths.Join(bases.items[i], triple), models.items[j]))
+    END
+  END;
+  OwnLibraries(p, all, left);
+  IF p.ownLibraries.n > 0 THEN
+    Ropes.AppendPiece(p.libraryArgs, Ropes.FromString("-clear-library-path"));
+    FOR i := 0 TO bases.n - 1 DO
+      farm := PlsPaths.Join(PlsPaths.JoinString(p.scratch, "library"), Ropes.FromInt(i));
+      IF LeaveOut(p, bases.items[i], farm, triple, models, left) THEN bases.items[i] := farm END;
+      Ropes.AppendPiece(p.libraryArgs, Ropes.FromString("-library-path"));
+      Ropes.AppendPiece(p.libraryArgs, bases.items[i])
+    END
+  END;
+  FOR i := 0 TO bases.n - 1 DO
+    FOR j := 0 TO models.n - 1 DO
+      Ropes.AppendPiece(p.libraryDirs, PlsPaths.Join(PlsPaths.Join(bases.items[i], triple), models.items[j]))
     END
   END
 END LibraryDirs;
@@ -735,20 +916,6 @@ PROCEDURE ClearOpenTexts*(p: Project);
 BEGIN RopeTables.Clear(p.openTexts); INC(p.locateGen)
 END ClearOpenTexts;
 
-PROCEDURE EnvImportPath*(VAR l: Ropes.PieceList);
-(* env_import_path: POC_IMPORT_PATH's directories *)
-VAR env: Rope; parts: Ropes.Pieces; i: LONGINT;
-BEGIN
-  Ropes.ClearList(l);
-  env := PlsPaths.Getenv("POC_IMPORT_PATH");
-  IF env # NIL THEN
-    parts := Ropes.SplitArray(env, ":");
-    FOR i := 0 TO LEN(parts^) - 1 DO
-      IF Ropes.Length(parts[i]) > 0 THEN Ropes.AppendPiece(l, parts[i]) END
-    END
-  END
-END EnvImportPath;
-
 PROCEDURE SearchDirs(p: Project; fromDir: Rope; VAR l: Ropes.PieceList);
 (* the importing module's directory, then the import path *)
 VAR env: Ropes.PieceList; i: LONGINT;
@@ -967,6 +1134,7 @@ BEGIN
   Ropes.ClearList(command);
   Ropes.AppendPiece(command, p.settings.poc);
   FOR i := 0 TO p.settings.arguments.n - 1 DO Ropes.AppendPiece(command, p.settings.arguments.items[i]) END;
+  FOR i := 0 TO p.libraryArgs.n - 1 DO Ropes.AppendPiece(command, p.libraryArgs.items[i]) END;
   Ropes.AppendPiece(command, Ropes.FromString("-clear-import-path"));
   Ropes.AppendPiece(command, Ropes.FromString("-import-path"));
   Ropes.AppendPiece(command, p.symDir);

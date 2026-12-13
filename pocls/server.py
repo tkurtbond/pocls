@@ -380,6 +380,7 @@ class Server:
         # each workspace folder is a root of the import path, after
         # importPath, so its modules can import each other's (E4)
         s.import_path += [f for f in self.folders if f not in s.import_path]
+        s.workspace = ([self.root] if self.root else []) + [f for f in self.folders if f != self.root]
         s.arguments = [str(a) for a in merged.get("arguments") or []]
         for i in range(1, len(s.arguments)):  # poc runs in other directories
             if s.arguments[i - 1] in ("-library-path", "-import-path"):
@@ -410,6 +411,8 @@ class Server:
             self.project.open_texts[doc.path] = doc.text
         self.log("settings: poc=%s import_path=%s arguments=%s strict=%s cache=%s"
                  % (s.poc, s.import_path, s.arguments, s.strict, self.project.base))
+        if self.project.own_libraries:  # E5
+            self.log("libraries from source: %s" % ", ".join(self.project.own_libraries))
         return True
 
     # -- lifecycle

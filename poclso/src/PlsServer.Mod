@@ -10,6 +10,8 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    prepareRename, rename, the command pocls.renameAcrossProject,
    workspace/symbol, indexing while idle and the file watchers.
    With server.py in the same commit (E4): the workspace folders.
+   With server.py in the same commit (E5): the workspace in the
+   settings, and the log line "libraries from source".
    Columns inside are bytes, as in PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
@@ -360,6 +362,7 @@ PROCEDURE SameSettings(VAR a, b: PlsPoc.Settings): BOOLEAN;
 BEGIN
   RETURN Ropes.Equal(a.poc, b.poc) & SameList(a.importPath, b.importPath)
     & SameList(a.arguments, b.arguments) & (a.timeoutMs = b.timeoutMs) & (a.strict = b.strict)
+    & SameList(a.workspace, b.workspace)
 END SameSettings;
 
 PROCEDURE Merge(into, from: Json.Object);
@@ -412,6 +415,11 @@ BEGIN
      importPath, so its modules can import each other's (E4) *)
   FOR i := 0 TO folders.n - 1 DO
     IF ~InList(s.importPath, folders.items[i]) THEN Ropes.AppendPiece(s.importPath, folders.items[i]) END
+  END;
+  Ropes.ClearList(s.workspace);
+  IF root # NIL THEN Ropes.AppendPiece(s.workspace, root) END;
+  FOR i := 0 TO folders.n - 1 DO
+    IF ~SameRope(folders.items[i], root) THEN Ropes.AppendPiece(s.workspace, folders.items[i]) END
   END;
   Ropes.ClearList(args);
   v := Field(merged, "arguments");
@@ -468,6 +476,14 @@ BEGIN
   IF s.strict THEN Ropes.PutString(b, "True") ELSE Ropes.PutString(b, "False") END;
   Ropes.PutString(b, " cache="); Ropes.PutRope(b, project.base);
   PlsLog.Log(Ropes.Built(b));
+  IF project.ownLibraries.n > 0 THEN   (* E5 *)
+    Ropes.StartBuilder(b); Ropes.PutString(b, "libraries from source: ");
+    FOR i := 0 TO project.ownLibraries.n - 1 DO
+      IF i > 0 THEN Ropes.PutString(b, ", ") END;
+      Ropes.PutRope(b, project.ownLibraries.items[i])
+    END;
+    PlsLog.Log(Ropes.Built(b))
+  END;
   RETURN TRUE
 END ApplySettings;
 

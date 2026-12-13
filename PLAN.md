@@ -1084,7 +1084,7 @@ of `test_server.py`. Where it differs from pocls for now:
   diagnostics in a module that imports another need them, but without
   what D4.5 adds: library ownership, the poc stamp and `modules.json`.
   So each start writes the interfaces again, and a library module's
-  source is treated as the project's.
+  source is treated as the project's. (D4.5 has added them since.)
 - No name index (`-index`), so nothing is indexed while idle.
 - Only `positionEncoding` and `textDocumentSync` are advertised;
   `documentSymbol` (not advertised) is answered with null until D4.6.
@@ -1172,7 +1172,35 @@ asking; or a handler of poclso's own.
 
 #### Phase D4.5: the interface cache (`poc.py`'s `Project`)
 
-Open. About 1,500 lines. Interfaces are written bottom up with
+Done (2026-12-12), but for the tests in D4.5a. About 600 lines, in
+`PlsPoc` and `PlsFiles` (the estimate was 1,500, since D4.4 had already
+ported the bottom-up writing). Added: the poc stamp (`Which`,
+`Realpath`), library ownership (`LibraryDirs`, `LibraryOf`, and
+`IsLibrarySource` and `SourceOf` for definition in D4.6), `modules.json`
+read, merged and written as pocls does, file stamps (`GetStamp`), the
+kept listings (`ListKept`) and `importable` (`GetImportable`, for
+completion in D4.6d). `make check` now runs `test_restart` too. A copy
+of `test_library_module` without its definition block passes.
+
+`modules.json` is written byte for byte as Python's `json.dump` writes
+it, `ensure_ascii` and all: a path that is not UTF-8 gets one `\udcXX`
+for each byte that is not, as Python's surrogateescape gives it. A
+throwaway test (not kept) ran pocls then poclso, and poclso then pocls,
+on one cache. Its paths were non-ASCII, not UTF-8, and had `"`, `\` and
+control characters, and the cache held entries another server wrote.
+Each server read the other's file and wrote no interface, and the
+merged file was the same as Python's. This is part of D4.8c. poJson
+refuses a lone surrogate, so before parsing poclso turns each lone
+`\udc80` to `\udcff` back into its byte. Any other lone surrogate still
+makes the file unreadable, but none comes from a path.
+
+Not ported yet, with the phases that need them: clearing the
+`show_module` cache when an interface is written (D4.6c), and
+`has_index` (D4.7).
+
+Planned as:
+
+About 1,500 lines. Interfaces are written bottom up with
 `-emit-interface`. Also: file stamps (D4.2a), the poc stamp, library
 ownership (`-print-library-path`, `poc -version`'s triple and model,
 `<Module>.owner`; B7, B8), the dependency keys of E1, `modules.json`
@@ -1182,6 +1210,15 @@ Tests: `test_project`, `test_only_what_changed`, `test_restart`,
 `test_stray_interface`, `test_hover_tries_again`, `test_strict` and
 `test_many_opens`. The last guards against B2's quadratic time, which a
 port can bring back unnoticed.
+
+##### D4.5a. The interface cache's tests that need later phases
+
+Open. `test_project`, `test_library_interface`, `test_stray_interface`
+and `test_hover_tries_again` ask for hover, definition or references,
+and so does the middle block of `test_library_module` (definition goes
+to a library module's source only when it is the library's, through
+`SourceOf`). Add each to `SERVER_TESTS` once D4.6 or D4.7 answers what
+it asks.
 
 #### Phase D4.6: the scanner and what it serves
 
@@ -1254,7 +1291,9 @@ MB on pofltk.
 
 Open. pocls, then poclso, then pocls again on one project and one
 cache. No interface is rewritten that need not be (if D4.0e chose a
-shared cache).
+shared cache). D4.5 has checked this for `modules.json` with a test
+that was not kept. What is left is to check it on a real project
+(Peaseblossom's source) once poclso has the name index.
 
 ##### D4.8d. A long run
 

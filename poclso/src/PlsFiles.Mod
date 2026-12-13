@@ -2,15 +2,34 @@ MODULE PlsFiles; (* Files and directories, by path *)
 
 (* Ported from pocls/poc.py at fdb3ce5: what poc.py does with open(),
    os.makedirs, shutil.rmtree, os.listdir, os.path.isfile and isdir,
-   and _file_hash. A path is a rope; it must hold no 0X. *)
+   os.path.realpath and shutil.which, and _file_hash, file_stamp and
+   _listdir. A path is a rope; it must hold no 0X. *)
 
-IMPORT Ropes, UnixFiles, UnixErrors, PlsPaths, PlsSha256;
+IMPORT Ropes, RopeTables, Instants, Clocks, UnixFiles, UnixErrors, PlsPaths, PlsSha256;
 
-CONST BufLen = 65536;
+CONST
+  BufLen = 65536;
+  PathLen = 4096;
+  (* _RECENT: a stamp or listing made this soon (ns) after its file or
+     directory changed is not trusted: a change within the same tick of
+     a coarse clock would not change the time *)
+  Recent = 2000000000;
 
-TYPE Rope = Ropes.Rope;
+TYPE
+  Rope = Ropes.Rope;
 
-VAR buf: ARRAY BufLen OF CHAR;
+  (* file_stamp: what says whether a file has changed *)
+  Stamp* = RECORD
+    mtime*, size*, inode*: HUGEINT    (* the time in ns *)
+  END;
+
+  Listing = POINTER TO RECORD (RopeTables.EntryDesc)
+    mtime: HUGEINT; names: Ropes.PieceList
+  END;
+
+VAR
+  buf: ARRAY BufLen OF CHAR;
+  listings: RopeTables.Table;   (* _listings: directory -> its Listing *)
 
 PROCEDURE Kind(path: Rope): INTEGER;
 (* UnixFiles.regular, directory, other; 0 if there is nothing there *)
@@ -144,6 +163,105 @@ BEGIN
   END
 END RemoveTree;
 
+PROCEDURE NowNs(): HUGEINT;
+(* time.time_ns() *)
+VAR t: Instants.Instant;
+BEGIN
+  Clocks.Now(t);
+  RETURN t.seconds * 1000000000 + t.nanosecond
+END NowNs;
+
+PROCEDURE Mtime(VAR info: UnixFiles.Info): HUGEINT;
+BEGIN RETURN info.modified * 1000000000 + info.modifiedNs
+END Mtime;
+
+PROCEDURE Stat*(path: Rope; VAR s: Stamp): BOOLEAN;
+(* os.stat: the file's modification time, size and inode; FALSE if
+   there is nothing there *)
+VAR c: Ropes.Chars; info: UnixFiles.Info; err: UnixErrors.Error;
+BEGIN
+  IF Ropes.Length(path) = 0 THEN RETURN FALSE END;
+  c := Ropes.ToChars(path);
+  IF ~UnixFiles.Status(c^, info, err) THEN RETURN FALSE END;
+  s.mtime := Mtime(info); s.size := info.size; s.inode := info.inode;
+  RETURN TRUE
+END Stat;
+
+PROCEDURE GetStamp*(path: Rope; VAR s: Stamp): BOOLEAN;
+(* file_stamp: FALSE if the file cannot be read or changed too recently
+   for its time to tell *)
+BEGIN RETURN Stat(path, s) & (NowNs() - s.mtime >= Recent)
+END GetStamp;
+
+PROCEDURE SameStamp*(VAR a, b: Stamp): BOOLEAN;
+BEGIN RETURN (a.mtime = b.mtime) & (a.size = b.size) & (a.inode = b.inode)
+END SameStamp;
+
+PROCEDURE ListKept*(dir: Rope; VAR names: Ropes.PieceList);
+(* _listdir: the names in dir, sorted, none if it cannot be read; a
+   listing is kept until the directory's time changes, as a project's
+   modules list the same directories again and again *)
+VAR c: Ropes.Chars; info: UnixFiles.Info; err: UnixErrors.Error; e: RopeTables.Entry;
+    l: Listing; mtime: HUGEINT;
+BEGIN
+  Ropes.ClearList(names);
+  IF Ropes.Length(dir) = 0 THEN RETURN END;
+  c := Ropes.ToChars(dir);
+  e := RopeTables.Find(listings, dir);
+  IF ~UnixFiles.Status(c^, info, err) THEN
+    IF e # NIL THEN RopeTables.Remove(e) END;
+    RETURN
+  END;
+  mtime := Mtime(info);
+  IF (e # NIL) & (e(Listing).mtime = mtime) THEN names := e(Listing).names; RETURN END;
+  IF ~List(dir, names) THEN
+    IF e # NIL THEN RopeTables.Remove(e) END;
+    RETURN
+  END;
+  IF NowNs() - mtime >= Recent THEN
+    NEW(l); l.mtime := mtime; l.names := names; RopeTables.Put(listings, dir, l)
+  ELSIF e # NIL THEN RopeTables.Remove(e)
+  END
+END ListKept;
+
+PROCEDURE Realpath*(path: Rope): Rope;
+(* os.path.realpath, for a path that is there; NIL if it is not *)
+VAR c: Ropes.Chars; real: ARRAY PathLen OF CHAR; err: UnixErrors.Error;
+BEGIN
+  IF Ropes.Length(path) = 0 THEN RETURN NIL END;
+  c := Ropes.ToChars(path);
+  IF UnixFiles.Resolve(c^, real, err) THEN RETURN Ropes.FromString(real) END;
+  RETURN NIL
+END Realpath;
+
+PROCEDURE Executable(path: Rope): BOOLEAN;
+VAR c: Ropes.Chars;
+BEGIN
+  IF Ropes.Length(path) = 0 THEN RETURN FALSE END;
+  c := Ropes.ToChars(path);
+  RETURN UnixFiles.Executable(c^)
+END Executable;
+
+PROCEDURE Which*(command: Rope): Rope;
+(* shutil.which: command itself if it names a directory, else the first
+   on $PATH (os.defpath without one) that one may run; NIL if none *)
+VAR path, found: Rope; dirs: Ropes.Pieces; i: LONGINT;
+BEGIN
+  IF Ropes.Length(command) = 0 THEN RETURN NIL END;
+  IF Ropes.IndexChar(command, "/", 0) >= 0 THEN
+    IF Executable(command) THEN RETURN command END;
+    RETURN NIL
+  END;
+  path := PlsPaths.Getenv("PATH");
+  IF path = NIL THEN path := Ropes.FromString(":/bin:/usr/bin") END;
+  dirs := Ropes.SplitArray(path, ":");
+  FOR i := 0 TO LEN(dirs^) - 1 DO
+    found := PlsPaths.Join(dirs[i], command);
+    IF Executable(found) THEN RETURN found END
+  END;
+  RETURN NIL
+END Which;
+
 PROCEDURE Hash*(path: Rope): Rope;
 (* _file_hash: the SHA-256 of the file's bytes and a 0X, in hex; NIL if
    it cannot be read *)
@@ -153,5 +271,8 @@ BEGIN
   PlsSha256.Init(s); PlsSha256.WriteRope(s, text); PlsSha256.WriteChar(s, 0X);
   RETURN PlsSha256.Hex(s)
 END Hash;
+
+BEGIN
+  listings := RopeTables.New(NIL)
 
 END PlsFiles.

@@ -34,9 +34,11 @@ TEST_SRCS := $(filter-out $(TESTS:%=test/%.Mod),$(wildcard test/*.Mod))
 TEST_TMP := $(CURDIR)/$(BUILD)/tmp
 
 # The end-to-end tests poclso passes, added to as each phase of D4 is
-# done (PLAN.md).  D4.4: diagnostics and the scratch directory.
+# done (PLAN.md).  D4.4: diagnostics and the scratch directory; D4.5:
+# the interface cache.
 SERVER_TESTS := Scratch EndToEnd.test_only_what_changed EndToEnd.test_strict \
-  EndToEnd.test_many_opens EndToEnd.test_no_watched_files
+  EndToEnd.test_many_opens EndToEnd.test_no_watched_files \
+  EndToEnd.test_restart
 
 .PHONY: all check check-unit check-all install uninstall clean
 

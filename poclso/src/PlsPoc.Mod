@@ -4,15 +4,15 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    _remove_stale_scratch, _hash, and of Project what a check needs:
    _configure, close, the search path, text_of, locate, _run,
    _scratch_copy, _collect, _write_interfaces, _sym_of, forget_check,
-   _dependency_key, _emit and check.
+   _dependency_key, _emit and check; _poc_stamp, _poc_says,
+   _library_dirs, library_of, _is_library_source, source_of, importable,
+   and modules.json (_read_modules_file, _load_modules, save_modules),
+   written byte for byte as json.dump writes it.
 
-   Not yet (D4.5 and later): libraries (library_of: a library's module
-   is looked for as any other, is not found, and its interface counts
-   as missing), modules.json and the poc stamp (what was written is
-   remembered only while the server runs), -index, show_module and the
-   rest. Texts are bytes, never decoded. *)
+   Not yet (D4.6 and later): -index, show_module, interface_file and
+   the rest. Texts are bytes, never decoded. *)
 
-IMPORT Ropes, RopeTables, Platform, UnixProcesses,
+IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
   PlsSha256, PlsPaths, PlsFiles, PlsRun, PlsScanner, PlsPositions;
 
 TYPE
@@ -64,6 +64,12 @@ TYPE
     dependencies: Rope; ok: BOOLEAN; sym: Rope
   END;
   KeyEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: Rope END;
+  BoolEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: BOOLEAN END;
+  JsonEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: Json.Value END;
+
+  (* importable's: a module, and where: a library's directory, a source,
+     or an interface on the import path *)
+  Importable* = POINTER TO RECORD (RopeTables.EntryDesc) where*: Rope END;
 
   Project* = POINTER TO ProjectDesc;
   ProjectDesc* = RECORD
@@ -72,7 +78,11 @@ TYPE
     cacheRoot*, base*, symDir*, scratch*, emptyDir*: Rope;
     openTexts: RopeTables.Table;       (* absolute path -> editor text *)
     modules: RopeTables.Table;         (* path -> ModuleState *)
-    checked: RopeTables.Table          (* path -> what its last check read *)
+    checked: RopeTables.Table;         (* path -> what its last check read *)
+    stamp: Rope;                       (* _poc_stamp; NIL if poc is not found *)
+    modulesDirty: BOOLEAN;
+    interfaceCache: RopeTables.Table;  (* _hash(path, text, sym) -> BoolEntry *)
+    libraryDirs*: Ropes.PieceList
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
@@ -250,6 +260,351 @@ BEGIN
   END
 END RemoveStaleScratch;
 
+PROCEDURE PocStamp(poc: Rope): Rope;
+(* which poc this is: its file, size and time (ns), so that a poc
+   reinstalled or rebuilt does not trust the interfaces an earlier one
+   wrote; NIL if it is not found *)
+VAR found, real, r: Rope; st: PlsFiles.Stamp;
+BEGIN
+  found := PlsFiles.Which(poc);
+  IF found = NIL THEN RETURN NIL END;
+  real := PlsFiles.Realpath(found);
+  IF real = NIL THEN RETURN NIL END;
+  IF ~PlsFiles.Stat(real, st) THEN RETURN NIL END;
+  r := Ropes.AppendChar(real, " ");
+  r := Ropes.Cat(r, Ropes.FromInt(st.size));
+  r := Ropes.AppendChar(r, " ");
+  RETURN Ropes.Cat(r, Ropes.FromInt(st.mtime))
+END PocStamp;
+
+PROCEDURE Member(VAR l: Ropes.PieceList; r: Rope): BOOLEAN;
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO l.n - 1 DO IF Ropes.Equal(l.items[i], r) THEN RETURN TRUE END END;
+  RETURN FALSE
+END Member;
+
+PROCEDURE PocSays(p: Project; arg: ARRAY OF CHAR): Rope;
+(* poc's standard output for arg (after the settings' arguments), run in
+   the root; NIL if it fails *)
+VAR command: Ropes.PieceList; i: LONGINT; cwd: Rope; run: PlsRun.Result;
+BEGIN
+  Ropes.ClearList(command);
+  Ropes.AppendPiece(command, p.settings.poc);
+  FOR i := 0 TO p.settings.arguments.n - 1 DO Ropes.AppendPiece(command, p.settings.arguments.items[i]) END;
+  Ropes.AppendPiece(command, Ropes.FromString(arg));
+  IF (p.root # NIL) & PlsFiles.IsDir(p.root) THEN cwd := p.root ELSE cwd := p.emptyDir END;
+  PlsRun.Run(command.items, command.n, cwd, p.settings.timeoutMs, run);
+  IF (run.outcome = PlsRun.ended) & (run.status = 0) THEN
+    IF run.out = NIL THEN RETURN Ropes.FromString("") END;
+    RETURN run.out
+  END;
+  RETURN NIL
+END PocSays;
+
+PROCEDURE IsWordChar(c: CHAR): BOOLEAN;
+BEGIN
+  RETURN (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z") OR IsDigit(c) OR (c = "_")
+END IsWordChar;
+
+PROCEDURE IsSpace(c: CHAR): BOOLEAN;
+BEGIN RETURN (c = " ") OR (c >= 9X) & (c <= 0DX)
+END IsSpace;
+
+PROCEDURE TargetLine(line: Rope; VAR triple, model: Rope): BOOLEAN;
+(* ^target ([^\s,]+).*size model -(\w+), on one line *)
+VAR i, j, k, len: LONGINT;
+BEGIN
+  len := Ropes.Length(line);
+  IF ~Ropes.HasPrefix(line, "target ") THEN RETURN FALSE END;
+  i := 7;
+  WHILE (i < len) & ~IsSpace(Ropes.Fetch(line, i)) & (Ropes.Fetch(line, i) # ",") DO INC(i) END;
+  IF i = 7 THEN RETURN FALSE END;
+  triple := Ropes.Substring(line, 7, i - 7);
+  (* .* is greedy: the last "size model -" with a word after it *)
+  j := Ropes.RFind(line, "size model -", len);
+  WHILE j >= i DO
+    k := j + 12;
+    WHILE (k < len) & IsWordChar(Ropes.Fetch(line, k)) DO INC(k) END;
+    IF k > j + 12 THEN model := Ropes.Substring(line, j + 12, k - j - 12); RETURN TRUE END;
+    j := Ropes.RFind(line, "size model -", j)
+  END;
+  RETURN FALSE
+END TargetLine;
+
+PROCEDURE LibraryDirs(p: Project);
+(* _library_dirs: where poc looks for a module in a library, in order:
+   for each directory of its library path, <dir>/<triple>/<model>,
+   after <model>-g under -g. A module is a library's when one of them
+   has its .owner file (Libraries.FindOwner). *)
+VAR version, path, triple, model, cwd, dir: Rope; lines, bases: Ropes.Pieces; i, j: LONGINT;
+    models: Ropes.PieceList; found: BOOLEAN;
+BEGIN
+  Ropes.ClearList(p.libraryDirs);
+  version := PocSays(p, "-version");
+  path := PocSays(p, "-print-library-path");
+  IF (version = NIL) OR (path = NIL) THEN RETURN END;
+  lines := PlsPositions.SplitLines(version);
+  found := FALSE; i := 0;
+  WHILE ~found & (i < LEN(lines^)) DO found := TargetLine(lines[i], triple, model); INC(i) END;
+  IF ~found THEN RETURN END;
+  IF p.root # NIL THEN cwd := p.root ELSE cwd := PlsPaths.Cwd() END;
+  Ropes.ClearList(models);
+  IF Member(p.settings.arguments, Ropes.FromString("-g")) THEN
+    Ropes.AppendPiece(models, Ropes.AppendString(model, "-g"))
+  END;
+  Ropes.AppendPiece(models, model);
+  bases := PlsPositions.SplitLines(path);
+  FOR i := 0 TO LEN(bases^) - 1 DO
+    IF Ropes.Length(bases[i]) > 0 THEN
+      FOR j := 0 TO models.n - 1 DO
+        dir := PlsPaths.Join(PlsPaths.Join(PlsPaths.Join(cwd, bases[i]), triple), models.items[j]);
+        Ropes.AppendPiece(p.libraryDirs, dir)
+      END
+    END
+  END
+END LibraryDirs;
+
+PROCEDURE LibraryOf*(p: Project; module: Rope): Rope;
+(* the directory of the library that has module, NIL if none has it:
+   there poc takes it from, never from its source *)
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO p.libraryDirs.n - 1 DO
+    IF PlsFiles.IsFile(PlsPaths.Join(p.libraryDirs.items[i], Ropes.AppendString(module, ".owner"))) THEN
+      RETURN p.libraryDirs.items[i]
+    END
+  END;
+  RETURN NIL
+END LibraryOf;
+
+(* -- modules.json: the cache's keys, kept on disk so that a server
+   started again does not write every interface again. Only interfaces
+   written without errors are kept (a module with errors is tried
+   again, so that its messages are seen), each with the hash of the
+   .sym it wrote: one that another server (or another source of the
+   module) has since replaced is written again. *)
+
+PROCEDURE ModulesFile(p: Project): Rope;
+BEGIN RETURN PlsPaths.JoinString(p.base, "modules.json")
+END ModulesFile;
+
+PROCEDURE IsOne(v: Json.Value): BOOLEAN;
+(* v == 1, as Python has it: 1, 1.0 and true *)
+BEGIN
+  IF v IS Json.Number THEN
+    IF v(Json.Number).integral THEN RETURN v(Json.Number).int = 1 END;
+    RETURN v(Json.Number).real = 1.0
+  ELSIF v IS Json.Bool THEN RETURN v(Json.Bool).value
+  END;
+  RETURN FALSE
+END IsOne;
+
+PROCEDURE HexAt(r: Rope; i: LONGINT): LONGINT;
+(* the four hex digits at i; -1 if they are not *)
+VAR n, k: LONGINT; c: CHAR;
+BEGIN
+  IF i + 4 > Ropes.Length(r) THEN RETURN -1 END;
+  n := 0;
+  FOR k := i TO i + 3 DO
+    c := Ropes.Fetch(r, k);
+    IF IsDigit(c) THEN n := n * 16 + ORD(c) - ORD("0")
+    ELSIF (c >= "a") & (c <= "f") THEN n := n * 16 + ORD(c) - ORD("a") + 10
+    ELSIF (c >= "A") & (c <= "F") THEN n := n * 16 + ORD(c) - ORD("A") + 10
+    ELSE RETURN -1
+    END
+  END;
+  RETURN n
+END HexAt;
+
+PROCEDURE SurrogateBytes(text: Rope): Rope;
+(* text with each lone \udc80 to \udcff, which Python writes for a byte
+   of a path that is not UTF-8 (surrogateescape), made that byte again:
+   Json takes a string's bytes as they are, but refuses a lone
+   surrogate *)
+VAR b: Ropes.Builder; i, start, len, n: LONGINT; changed: BOOLEAN;
+BEGIN
+  len := Ropes.Length(text); changed := FALSE;
+  Ropes.StartBuilder(b);
+  i := Ropes.IndexChar(text, "\", 0); start := 0;
+  WHILE (i >= 0) & (i + 1 < len) DO
+    IF Ropes.Fetch(text, i + 1) # "u" THEN INC(i, 2)
+    ELSE
+      n := HexAt(text, i + 2);
+      IF (n >= 0D800H) & (n <= 0DBFFH) THEN INC(i, 12)   (* a pair *)
+      ELSIF (n >= 0DC80H) & (n <= 0DCFFH) THEN
+        Ropes.PutRope(b, Ropes.Substring(text, start, i - start));
+        Ropes.PutChar(b, CHR(n - 0DC00H));
+        INC(i, 6); start := i; changed := TRUE
+      ELSE INC(i, 6)
+      END
+    END;
+    IF i < len THEN i := Ropes.IndexChar(text, "\", i) END
+  END;
+  IF ~changed THEN RETURN text END;
+  Ropes.PutRope(b, Ropes.Substring(text, start, len - start));
+  RETURN Ropes.Built(b)
+END SurrogateBytes;
+
+PROCEDURE ReadModulesFile(p: Project): Json.Object;
+(* the "modules" of modules.json, if it is version 1 and from this poc;
+   an empty object if not *)
+VAR text: Rope; v, version, poc, modules: Json.Value; err: Json.Error; o: Json.Object;
+BEGIN
+  o := Json.NewObject();
+  IF ~PlsFiles.Read(ModulesFile(p), text) OR ~Json.Parse(SurrogateBytes(text), v, err)
+      OR ~(v IS Json.Object) THEN
+    RETURN o
+  END;
+  version := v(Json.Object).Get("version");
+  poc := v(Json.Object).Get("poc");
+  modules := v(Json.Object).Get("modules");
+  IF (version = NIL) OR ~IsOne(version) OR (poc = NIL) OR ~(poc IS Json.String)
+      OR ~Ropes.Equal(poc(Json.String).value, p.stamp) THEN
+    RETURN o
+  END;
+  IF (modules # NIL) & (modules IS Json.Object) THEN RETURN modules(Json.Object) END;
+  RETURN o
+END ReadModulesFile;
+
+PROCEDURE StringOf(o: Json.Object; key: ARRAY OF CHAR; VAR s: Rope): BOOLEAN;
+VAR v: Json.Value;
+BEGIN
+  v := o.Get(key);
+  IF (v # NIL) & (v IS Json.String) THEN s := v(Json.String).value; RETURN TRUE END;
+  RETURN FALSE
+END StringOf;
+
+PROCEDURE LoadModules(p: Project);
+VAR modules: Json.Object; i: LONGINT; v: Json.Value; key, sym: Rope; state: ModuleState;
+BEGIN
+  IF p.stamp = NIL THEN RETURN END;
+  modules := ReadModulesFile(p);
+  FOR i := 0 TO modules.length - 1 DO
+    v := modules.ValueAt(i);
+    IF (v IS Json.Object) & StringOf(v(Json.Object), "key", key) & StringOf(v(Json.Object), "sym", sym) THEN
+      NEW(state); state.dependencies := key; state.ok := TRUE; state.sym := sym;
+      RopeTables.Put(p.modules, modules.KeyAt(i), state)
+    END
+  END
+END LoadModules;
+
+PROCEDURE Hex4(VAR b: Ropes.Builder; n: LONGINT);
+CONST digits = "0123456789abcdef";
+VAR i: LONGINT; d: ARRAY 17 OF CHAR;
+BEGIN
+  d := digits;
+  Ropes.PutString(b, "\u");
+  FOR i := 3 TO 0 BY -1 DO Ropes.PutChar(b, d[n DIV ASH(1, 4 * i) MOD 16]) END
+END Hex4;
+
+PROCEDURE PutJsonString(VAR b: Ropes.Builder; r: Rope);
+(* json.dumps(s) with ensure_ascii, of r decoded as Python decodes a
+   path: UTF-8, each byte that is not as \udcXX (surrogateescape) *)
+VAR c: Ropes.Chars; i, j, len: LONGINT; rune: Utf8.Rune; ch: CHAR;
+BEGIN
+  Ropes.PutChar(b, 22X);
+  len := Ropes.Length(r);
+  IF len > 0 THEN
+    c := Ropes.ToChars(r); i := 0;
+    WHILE i < len DO
+      ch := c[i];
+      IF ch = 22X THEN Ropes.PutString(b, "\"); Ropes.PutChar(b, 22X); INC(i)
+      ELSIF ch = "\" THEN Ropes.PutString(b, "\\"); INC(i)
+      ELSIF ch = 0AX THEN Ropes.PutString(b, "\n"); INC(i)
+      ELSIF ch = 0DX THEN Ropes.PutString(b, "\r"); INC(i)
+      ELSIF ch = 09X THEN Ropes.PutString(b, "\t"); INC(i)
+      ELSIF ch = 08X THEN Ropes.PutString(b, "\b"); INC(i)
+      ELSIF ch = 0CX THEN Ropes.PutString(b, "\f"); INC(i)
+      ELSIF (ch < " ") OR (ch = 7FX) THEN Hex4(b, ORD(ch)); INC(i)
+      ELSIF ch < 80X THEN Ropes.PutChar(b, ch); INC(i)
+      ELSE
+        j := i;
+        IF Utf8.Decode(c^, i, rune) & (i <= len) THEN
+          IF rune >= 10000H THEN
+            Hex4(b, 0D800H + (rune - 10000H) DIV 400H);
+            Hex4(b, 0DC00H + (rune - 10000H) MOD 400H)
+          ELSE Hex4(b, rune)
+          END
+        ELSE
+          IF i > len THEN i := len END;
+          WHILE j < i DO Hex4(b, 0DC00H + ORD(c[j])); INC(j) END
+        END
+      END
+    END
+  END;
+  Ropes.PutChar(b, 22X)
+END PutJsonString;
+
+PROCEDURE PutJson(VAR b: Ropes.Builder; v: Json.Value);
+(* json.dump's text for v, with its separators ", " and ": " *)
+VAR i: LONGINT; o: Json.Object; a: Json.Array;
+BEGIN
+  IF v IS Json.String THEN PutJsonString(b, v(Json.String).value)
+  ELSIF v IS Json.Object THEN
+    o := v(Json.Object);
+    Ropes.PutChar(b, "{");
+    FOR i := 0 TO o.length - 1 DO
+      IF i > 0 THEN Ropes.PutString(b, ", ") END;
+      PutJsonString(b, o.KeyAt(i)); Ropes.PutString(b, ": "); PutJson(b, o.ValueAt(i))
+    END;
+    Ropes.PutChar(b, "}")
+  ELSIF v IS Json.Array THEN
+    a := v(Json.Array);
+    Ropes.PutChar(b, "[");
+    FOR i := 0 TO a.length - 1 DO
+      IF i > 0 THEN Ropes.PutString(b, ", ") END;
+      PutJson(b, a.Item(i))
+    END;
+    Ropes.PutChar(b, "]")
+  ELSIF (v IS Json.Number) & v(Json.Number).integral THEN Ropes.PutInt(b, v(Json.Number).int)
+  ELSE Ropes.PutRope(b, Json.ToRope(v))   (* null, true, false; a real as Json writes it *)
+  END
+END PutJson;
+
+PROCEDURE SaveModules(p: Project);
+(* writes the keys of the interfaces written since the last time, merged
+   with what other servers using the cache wrote *)
+VAR old, entry, top: Json.Object; merged: RopeTables.Table; i: LONGINT; e, found: RopeTables.Entry;
+    j: JsonEntry; state: ModuleState; b: Ropes.Builder; new: Rope;
+BEGIN
+  IF ~p.modulesDirty OR (p.stamp = NIL) THEN RETURN END;
+  p.modulesDirty := FALSE;
+  old := ReadModulesFile(p);
+  merged := RopeTables.New(NIL);   (* a table, for Json.Object has no delete *)
+  FOR i := 0 TO old.length - 1 DO
+    e := RopeTables.Find(merged, old.KeyAt(i));
+    IF e # NIL THEN e(JsonEntry).value := old.ValueAt(i)
+    ELSE NEW(j); j.value := old.ValueAt(i); RopeTables.Put(merged, old.KeyAt(i), j)
+    END
+  END;
+  e := RopeTables.First(p.modules);
+  WHILE e # NIL DO
+    state := e(ModuleState);
+    IF state.ok & (Ropes.Length(state.sym) > 0) THEN
+      entry := Json.NewObject();
+      entry.PutRope("key", state.dependencies); entry.PutRope("sym", state.sym);
+      found := RopeTables.Find(merged, e.key);
+      IF found # NIL THEN found(JsonEntry).value := entry
+      ELSE NEW(j); j.value := entry; RopeTables.Put(merged, e.key, j)
+      END
+    ELSIF RopeTables.Delete(merged, e.key) THEN
+    END;
+    e := RopeTables.Next(e)
+  END;
+  top := Json.NewObject();
+  e := RopeTables.First(merged);
+  WHILE e # NIL DO top.Set(e.key, e(JsonEntry).value); e := RopeTables.Next(e) END;
+  Ropes.StartBuilder(b);
+  Ropes.PutString(b, '{"version": 1, "poc": '); PutJsonString(b, p.stamp);
+  Ropes.PutString(b, ', "modules": '); PutJson(b, top); Ropes.PutChar(b, "}");
+  new := Ropes.Cat(ModulesFile(p), Ropes.FromString(".new-"));
+  new := Ropes.Cat(new, Ropes.FromInt(Platform.PID));
+  IF ~PlsFiles.Write(new, Ropes.Built(b)) OR ~PlsFiles.Rename(new, ModulesFile(p)) THEN
+    IF PlsFiles.Remove(new) THEN END
+  END
+END SaveModules;
+
 PROCEDURE Configure(p: Project);
 VAR h: Hasher; i: LONGINT; tag: Rope;
 BEGIN
@@ -266,7 +621,12 @@ BEGIN
   RemoveStaleScratch(p.cacheRoot);
   IF PlsFiles.MakeDirs(p.symDir) & PlsFiles.MakeDirs(p.emptyDir) THEN END;
   p.modules := RopeTables.New(NIL);
-  p.checked := RopeTables.New(NIL)
+  p.stamp := PocStamp(p.settings.poc);
+  p.modulesDirty := FALSE;
+  p.interfaceCache := RopeTables.New(NIL);
+  p.checked := RopeTables.New(NIL);
+  LibraryDirs(p);
+  LoadModules(p)
 END Configure;
 
 PROCEDURE NewProject*(root, cacheRoot: Rope; VAR settings: Settings): Project;
@@ -358,6 +718,64 @@ BEGIN
   END;
   RETURN NIL
 END Locate;
+
+PROCEDURE IsSource(name: Rope): BOOLEAN;
+BEGIN
+  RETURN Ropes.EqualString(PlsPaths.Ext(name), ".Mod") OR Ropes.EqualString(PlsPaths.Ext(name), ".mod")
+END IsSource;
+
+PROCEDURE Found(t: RopeTables.Table; module, where: Rope);
+(* found.setdefault(module, where) *)
+VAR e: Importable;
+BEGIN
+  IF RopeTables.Find(t, module) = NIL THEN NEW(e); e.where := where; RopeTables.Put(t, module, e) END
+END Found;
+
+PROCEDURE GetImportable*(p: Project; fromDir: Rope): RopeTables.Table;
+(* importable: the modules a module in fromDir can import, as poc finds
+   them, each an Importable with where it is: a library's (the
+   directory of its .owner), a source in fromDir or on the import path,
+   or an interface (.sym) on the import path *)
+VAR t: RopeTables.Table; i, j: LONGINT; names, importPath, dirs, env: Ropes.PieceList;
+    name, ext, d: Rope; e: RopeTables.Entry;
+BEGIN
+  t := RopeTables.New(NIL);
+  FOR i := 0 TO p.libraryDirs.n - 1 DO
+    PlsFiles.ListKept(p.libraryDirs.items[i], names);
+    FOR j := 0 TO names.n - 1 DO
+      name := names.items[j];
+      IF Ropes.EqualString(PlsPaths.Ext(name), ".owner") & (Ropes.Length(name) > 6) THEN
+        Found(t, Ropes.Substring(name, 0, Ropes.Length(name) - 6), p.libraryDirs.items[i])
+      END
+    END
+  END;
+  Ropes.ClearList(importPath);
+  EnvImportPath(env);
+  FOR i := 0 TO env.n - 1 DO Ropes.AppendPiece(importPath, env.items[i]) END;
+  FOR i := 0 TO p.settings.importPath.n - 1 DO Ropes.AppendPiece(importPath, p.settings.importPath.items[i]) END;
+  Ropes.ClearList(dirs);
+  IF Ropes.Length(fromDir) > 0 THEN Ropes.AppendPiece(dirs, fromDir) END;
+  FOR i := 0 TO importPath.n - 1 DO Ropes.AppendPiece(dirs, importPath.items[i]) END;
+  FOR i := 0 TO dirs.n - 1 DO
+    d := dirs.items[i];
+    PlsFiles.ListKept(d, names);
+    FOR j := 0 TO names.n - 1 DO
+      name := names.items[j]; ext := PlsPaths.Ext(name);
+      IF IsSource(name) OR Ropes.EqualString(ext, ".sym") & Member(importPath, d) THEN
+        Found(t, PlsPaths.Root(name), PlsPaths.Join(d, name))
+      END
+    END
+  END;
+  e := RopeTables.First(p.openTexts);
+  WHILE e # NIL DO
+    IF Ropes.Equal(PlsPaths.Dirname(e.key), fromDir)
+        & (Ropes.HasSuffix(e.key, ".Mod") OR Ropes.HasSuffix(e.key, ".mod")) THEN
+      Found(t, PlsPaths.Root(PlsPaths.Basename(e.key)), e.key)
+    END;
+    e := RopeTables.Next(e)
+  END;
+  RETURN t
+END GetImportable;
 
 PROCEDURE Seconds(ms: LONGINT): Rope;
 (* %g of ms / 1000 for the time limits one gives *)
@@ -452,6 +870,57 @@ BEGIN
   END
 END Collect;
 
+PROCEDURE IsLibrarySource(p: Project; path, text, library, module: Rope): BOOLEAN;
+(* whether text, the source at path, is that of module in the library in
+   the directory library: whether the interface poc writes from it is
+   the library's, byte for byte *)
+VAR libSym, key, given, out: Rope; s: Hasher; e: RopeTables.Entry; b: BoolEntry;
+    args: Ropes.PieceList; run: PlsRun.Result; r: Result; hash: Rope;
+BEGIN
+  libSym := PlsFiles.Hash(PlsPaths.Join(library, Ropes.AppendString(module, ".sym")));
+  IF libSym = NIL THEN RETURN FALSE END;
+  StartHash(s); Part(s, path); Part(s, text); Part(s, libSym);
+  key := PlsSha256.Hex(s.s);
+  e := RopeTables.Find(p.interfaceCache, key);
+  IF e = NIL THEN
+    IF RopeTables.Find(p.openTexts, path) # NIL THEN given := ScratchCopy(p, path, text, "show")
+    ELSE given := path
+    END;
+    out := PlsPaths.Join(PlsPaths.JoinString(p.scratch, "compare"), Ropes.Substring(key, 0, 16));
+    IF PlsFiles.MakeDirs(out) THEN END;
+    Ropes.ClearList(args);
+    Ropes.AppendPiece(args, Ropes.FromString("-output-dir"));
+    Ropes.AppendPiece(args, out);
+    Ropes.AppendPiece(args, Ropes.FromString("-emit-interface"));
+    Ropes.AppendPiece(args, given);
+    InitResult(r);
+    IF ~Run(p, args, PlsPaths.Dirname(path), run, r) THEN RETURN FALSE END;
+    hash := PlsFiles.Hash(PlsPaths.Join(out, Ropes.AppendString(module, ".sym")));
+    NEW(b); b.value := (hash # NIL) & Ropes.Equal(hash, libSym);
+    RopeTables.Put(p.interfaceCache, key, b);
+    PlsFiles.RemoveTree(out);
+    e := b
+  END;
+  RETURN e(BoolEntry).value
+END IsLibrarySource;
+
+PROCEDURE SourceOf*(p: Project; module, fromPath: Rope): Rope;
+(* the source to go to for module, imported by the module at fromPath
+   (NIL if none): as Locate finds it, but for a library's module only one
+   whose interface is the library's (not an older checkout, nor another
+   module of the same name); NIL for another, so that definition goes to
+   the library's interface *)
+VAR src, library, text, fromDir: Rope;
+BEGIN
+  IF fromPath # NIL THEN fromDir := PlsPaths.Dirname(fromPath) ELSE fromDir := NIL END;
+  src := Locate(p, module, fromDir);
+  library := LibraryOf(p, module);
+  IF (src = NIL) OR (library = NIL) THEN RETURN src END;
+  text := TextOf(p, src);
+  IF (text # NIL) & IsLibrarySource(p, src, text, library, module) THEN RETURN src END;
+  RETURN NIL
+END SourceOf;
+
 PROCEDURE SymOf(p: Project; module, src: Rope): Rope;
 (* the interface poc reads for module: the one written when its source
    is found; else the first on poc's import path; else none (the
@@ -474,13 +943,16 @@ BEGIN IF RopeTables.Delete(p.checked, path) THEN END
 END ForgetCheck;
 
 PROCEDURE DependencyKey(p: Project; VAR h: PlsScanner.Header; text: Rope): Rope;
-(* text, and the interfaces of what it imports now in the cache *)
-VAR s: Hasher; i: LONGINT; sym: Rope;
+(* text, and the interfaces of what it imports: a library's, or those
+   now in the cache *)
+VAR s: Hasher; i: LONGINT; sym, dir: Rope;
 BEGIN
   StartHash(s); Part(s, text);
   FOR i := 0 TO h.count - 1 DO
     Part(s, h.imports[i].module);
-    IF PlsFiles.Read(PlsPaths.Join(p.symDir, Ropes.AppendString(h.imports[i].module, ".sym")), sym) THEN
+    dir := LibraryOf(p, h.imports[i].module);
+    IF dir = NIL THEN dir := p.symDir END;
+    IF PlsFiles.Read(PlsPaths.Join(dir, Ropes.AppendString(h.imports[i].module, ".sym")), sym) THEN
       Part(s, sym)
     ELSE PartString(s, "")
     END
@@ -517,34 +989,41 @@ BEGIN
   IF FilesOf(r, path) # NIL THEN END;
   Collect(run.err, given, NIL, path, p.emptyDir, r);
   Ropes.AppendPiece(r.emitted, path);
-  NEW(state); state.dependencies := key; state.ok := run.status = 0; state.sym := NIL;
+  (* a module already there keeps its place, as in a dict, and so in
+     modules.json *)
+  IF e # NIL THEN state := e(ModuleState)
+  ELSE NEW(state); RopeTables.Put(p.modules, path, state)
+  END;
+  state.dependencies := key; state.ok := run.status = 0; state.sym := NIL;
   IF state.ok & (sym # NIL) THEN state.sym := PlsFiles.Hash(sym) END;
-  RopeTables.Put(p.modules, path, state);
+  p.modulesDirty := TRUE;
   RETURN TRUE
 END Emit;
-
-PROCEDURE Member(VAR l: Ropes.PieceList; r: Rope): BOOLEAN;
-VAR i: LONGINT;
-BEGIN
-  FOR i := 0 TO l.n - 1 DO IF Ropes.Equal(l.items[i], r) THEN RETURN TRUE END END;
-  RETURN FALSE
-END Member;
 
 PROCEDURE WriteInterfaces(p: Project; path, text: Rope; VAR r: Result;
                           VAR chain, done: Ropes.PieceList; read: RopeTables.Table): BOOLEAN;
 (* writes the interfaces of the modules path's text imports, those they
    import first; read gets the interface poc will read for each module
    imported, directly or not. FALSE if poc could not be run. *)
-VAR h: PlsScanner.Header; i, j: LONGINT; fromDir, src, srcText: Rope; k: KeyEntry;
+VAR h: PlsScanner.Header; i, j: LONGINT; fromDir, src, srcText, library: Rope; k: KeyEntry;
     sub: Ropes.PieceList;
 BEGIN
   PlsScanner.ParseHeader(text, h);
   fromDir := PlsPaths.Dirname(path);
   FOR i := 0 TO h.count - 1 DO
-    src := Locate(p, h.imports[i].module, fromDir);
-    IF RopeTables.Find(read, h.imports[i].module) = NIL THEN
-      NEW(k); k.value := SymOf(p, h.imports[i].module, src);
-      RopeTables.Put(read, h.imports[i].module, k)
+    library := LibraryOf(p, h.imports[i].module);
+    IF library # NIL THEN   (* poc takes it from the library *)
+      src := NIL;
+      IF RopeTables.Find(read, h.imports[i].module) = NIL THEN
+        NEW(k); k.value := PlsPaths.Join(library, Ropes.AppendString(h.imports[i].module, ".sym"));
+        RopeTables.Put(read, h.imports[i].module, k)
+      END
+    ELSE
+      src := Locate(p, h.imports[i].module, fromDir);
+      IF RopeTables.Find(read, h.imports[i].module) = NIL THEN
+        NEW(k); k.value := SymOf(p, h.imports[i].module, src);
+        RopeTables.Put(read, h.imports[i].module, k)
+      END
     END;
     IF (src # NIL) & ~Member(chain, src) & ~Member(done, src) & ~Ropes.Equal(src, path) THEN
       Ropes.AppendPiece(done, src);
@@ -578,7 +1057,8 @@ BEGIN
   read := RopeTables.New(NIL);
   Ropes.ClearList(chain); Ropes.AppendPiece(chain, path);
   Ropes.ClearList(done);
-  IF ~WriteInterfaces(p, path, text, r, chain, done, read) THEN RETURN END;
+  IF ~WriteInterfaces(p, path, text, r, chain, done, read) THEN SaveModules(p); RETURN END;
+  SaveModules(p);
   StartHash(s); Part(s, text);
   IF p.settings.strict THEN PartString(s, "True") ELSE PartString(s, "False") END;
   Ropes.ClearList(modules);

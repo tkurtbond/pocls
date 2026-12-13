@@ -931,58 +931,69 @@ answers references (D4.7), which the script waits for (D4.8b).
 
 #### Phase D4.2: pounix additions
 
-Open. Done in `~/Repos/Oberon/pounix` under its `AGENTS.md`, with tests
-on Linux and the three BSDs. Recorded there as Phase 12 onward. Each
-item is useful without poclso. In order of need:
+Done (2026-12-12) in `~/Repos/Oberon/pounix` under its `AGENTS.md`, as
+its Phases 12 (`UnixFiles`) and 13 (`UnixProcesses`): `make test` and
+`make valgrind` on Linux, `gmake test` on FreeBSD, NetBSD and OpenBSD,
+amd64 and i386. `UnixErrors` gained `ERANGE` and `ENOTEMPTY`. Each item
+is useful without poclso. In order of need:
 
 ##### D4.2a. `UnixFiles.Status` and `LinkStatus`
 
-Open. `stat` and `lstat`: kind, size, inode, mode, and mtime in
-nanoseconds (seconds and nanoseconds as two `LONGINT`s, so it means the
-same on every system). pocls's file stamp is `(st_mtime_ns, st_size,
-st_ino)`.
+Done (2026-12-12), as an `Info` record that also has `device`;
+`LinkStatus` gives the kind `link`. `stat` and `lstat`: kind, size,
+inode, mode, and mtime in nanoseconds (seconds and nanoseconds as two
+`LONGINT`s, so it means the same on every system). pocls's file stamp is
+`(st_mtime_ns, st_size, st_ino)`.
 
 ##### D4.2b. `UnixFiles.RemoveDirectory` and `MakeDirectory`
 
-Open. `rmdir` and `mkdir` with an `Error`. The recursive remove
-(`rmtree`, never following a link) and `mkdir -p` are loops in poclso
-over these, `NextName`, `Remove` and `LinkStatus`.
+Done (2026-12-12). A directory not empty is `ENOTEMPTY`, or `EEXIST`
+where POSIX allows it. `rmdir` and `mkdir` with an `Error`. The
+recursive remove (`rmtree`, never following a link) and `mkdir -p` are
+loops in poclso over these, `NextName`, `Remove` and `LinkStatus`.
 
 ##### D4.2c. `UnixFiles.CurrentDirectory`
 
-Open. `getcwd` into the caller's array, failing with `ERANGE` rather
-than cutting the path short. `Platform.CWD` holds 256 characters.
+Done (2026-12-12). `getcwd` into the caller's array, failing with
+`ERANGE` rather than cutting the path short. `Platform.CWD` holds 256
+characters.
 
 ##### D4.2d. `UnixFiles.Executable`
 
-Open. `access(path, X_OK)`, for the `PATH` search (`shutil.which`) that
-finds poc and stamps it.
+Done (2026-12-12); FALSE for a directory too, as `shutil.which` has it.
+`access(path, X_OK)`, for the `PATH` search (`shutil.which`) that finds
+poc and stamps it.
 
 ##### D4.2e. `UnixProcesses.SetDirectory`
 
-Open. The child's working directory, set in the C start routine between
-`fork` and `exec`. A `chdir` failure is reported through the same pipe
-as an `exec` failure is now.
+Done (2026-12-12), `""` for the caller's directory; a failure reads
+"start PROGRAM in DIR: ...". The child's working directory, set in the C
+start routine between `fork` and `exec`. A `chdir` failure is reported
+through the same pipe as an `exec` failure is now.
 
 ##### D4.2f. `UnixProcesses.Poll` and a `Wait` with a time limit
 
-Open. `Poll(p, VAR done, VAR err)` uses `waitpid(WNOHANG)`. This
-answers pounix's open question about a `Wait` that doesn't block.
-poclso builds a time limit from it: read the pipes until they close or
-the time runs out, then `Signal(p, kill)`, then `Wait`.
+Done (2026-12-12): `Poll`; the time limit is poclso's, as below.
+`Poll(p, VAR done, VAR err)` uses `waitpid(WNOHANG)`. This answers
+pounix's open question about a `Wait` that doesn't block. poclso builds
+a time limit from it: read the pipes until they close or the time runs
+out, then `Signal(p, kill)`, then `Wait`.
 
 ##### D4.2g. `UnixFiles.WaitAny`
 
-Open. `poll` over a list of descriptors with a time limit, giving which
-are ready. Reading poc's standard output and standard error together
-needs either this or two `Tasks` tasks. This is the simpler of the two
-for the single loop of D4.4. D4.9 can move to tasks later.
+Done (2026-12-12): `WaitAny(fds, n, ms, VAR ready, VAR count, VAR err)`,
+up to `MaxWait` (64) descriptors, `ms` -1 for no limit, a negative
+descriptor passed over. `poll` over a list of descriptors with a time
+limit, giving which are ready. Reading poc's standard output and
+standard error together needs either this or two `Tasks` tasks. This is
+the simpler of the two for the single loop of D4.4. D4.9 can move to
+tasks later.
 
 ##### D4.2h. `UnixProcesses.Alive(pid)`
 
-Open. `kill(pid, 0)` on a bare pid. True on success or `EPERM`, false
-on `ESRCH`. Used to tell whether the server that left a `scratch-PID`
-is still running.
+Done (2026-12-12); a pid of 0 or less halts. `kill(pid, 0)` on a bare
+pid. True on success or `EPERM`, false on `ESRCH`. Used to tell whether
+the server that left a `scratch-PID` is still running.
 
 #### Phase D4.3: poJson
 

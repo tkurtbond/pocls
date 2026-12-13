@@ -42,8 +42,9 @@ ID there; cite it in commit messages.
   on modules of a project given, and writes every message and the log
   lines above as normalized JSON lines, the same at every run: diff two
   servers' transcripts (D4.1e). `--every N` asks at every Nth name only.
-- `tools/measure.py`: not a test; drives pocls on a project as an
-  editor would and times each step (`docs/performance-results.md`).
+- `tools/measure.py`: not a test; drives a server (`--server`, default
+  pocls) on a project as an editor would, times each step and reports
+  the server's peak memory (`docs/performance-results.md`).
 
 Run one test file with `python3 -m unittest tests.test_oberon`.
 

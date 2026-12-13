@@ -1,22 +1,27 @@
-"""Time pocls on a real project, driving it as an editor would.
+"""Time a language server on a real project, driving it as an editor would.
 
-    python3 tools/measure.py [--poc POC] [--cache DIR] [--log FILE] ROOT MODULE IMPORTED
+    python3 tools/measure.py [--server CMD] [--poc POC] [--cache DIR] [--log FILE]
+                             ROOT MODULE IMPORTED
 
-ROOT is the project's root; pocls reads its .pocls.json as for an
-editor. MODULE (a path under ROOT) is opened and edited in a procedure
-body; IMPORTED, a module MODULE imports, is opened, an exported constant
-is added to it in the editor and taken away again, and the references to
+The server is CMD, split as a shell splits it and started as the tests
+start it, CMD --log FILE (poclso, D4.1f); without --server, this
+pocls (python3 -m pocls --stdio, run from this checkout). ROOT is the
+project's root; the server reads its .pocls.json as for an editor.
+MODULE (a path under ROOT) is opened and edited in a procedure body;
+IMPORTED, a module MODULE imports, is opened, an exported constant is
+added to it in the editor and taken away again, and the references to
 its first exported procedure are asked for across the project. Each time
-runs from the request, or the edit, to pocls's answer or to the line in
-its log that says the work is done (a module without errors gets no
-diagnostics, so the log is the only sign). The "poc" figures are pocls's
-own, from its log.
+runs from the request, or the edit, to the server's answer or to the
+line in its log that says the work is done (a module without errors gets
+no diagnostics, so the log is the only sign; its lines are those
+AGENTS.md lists). The "poc" figures are the server's own, from its log.
+The peak memory is the server process's (VmHWM), not its poc runs': CMD
+must be the server, or exec it, not a wrapper that stays.
 
-Run it twice with the same --cache to see a cold cache, then pocls
+Run it twice with the same --cache to see a cold cache, then the server
 started again on a warm one. Its files go in the cache directory given
 (default: a new one under ./build, kept for the second run), never in
-/tmp. pocls is run from this checkout (python3 -m pocls). The text on
-disk is never changed.
+/tmp. The text on disk is never changed.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -40,14 +46,18 @@ TIMEOUT = 600
 
 
 class Client:
-    def __init__(self, root: str, poc: str | None, cache: str, log: str):
+    def __init__(self, server: list[str] | None, root: str, poc: str | None, cache: str, log: str):
         self.log = log
         open(log, "w").close()
         options = {"cacheDir": cache}
         if poc:
             options["poc"] = poc
-        self.proc = subprocess.Popen([sys.executable, "-m", "pocls", "--stdio", "--log", log],
-                                     cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        command = server or [sys.executable, "-m", "pocls", "--stdio"]
+        try:
+            self.proc = subprocess.Popen(command + ["--log", log], cwd=None if server else HERE,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError as e:
+            sys.exit("measure: cannot start %s: %s" % (command[0], e.strerror))
         self.messages: queue.Queue = queue.Queue()
         self.next_id = 0
         threading.Thread(target=self._read, daemon=True).start()
@@ -70,7 +80,7 @@ class Client:
                 if line.lower().startswith(b"content-length:"):
                     length = int(line.split(b":")[1])
             msg = json.loads(out.read(length))
-            if "method" in msg and "id" in msg:   # a request from pocls
+            if "method" in msg and "id" in msg:   # a request from the server
                 self.send({"id": msg["id"], "result": None})
             elif "id" in msg:
                 self.messages.put(msg)
@@ -89,7 +99,7 @@ class Client:
         while True:
             msg = self.messages.get(timeout=TIMEOUT)
             if msg is None:
-                sys.exit("pocls stopped")
+                sys.exit("the server stopped")
             if msg.get("id") == self.next_id:
                 return msg.get("result")
 
@@ -112,7 +122,7 @@ class Client:
             time.sleep(0.005)
 
     def wait_indexed(self, since: int):
-        """Once pocls has indexed while idle all it last listed after
+        """Once the server has indexed while idle all it last listed after
         offset since (each list replaces the one before): how many, and
         the matches of their "indexed" lines."""
         listing = re.compile(r"indexing (\d+) module\(s\) while idle")
@@ -161,9 +171,10 @@ def main() -> None:
     parser.add_argument("root")
     parser.add_argument("module")
     parser.add_argument("imported")
+    parser.add_argument("--server", help="the server's command (default: this pocls)")
     parser.add_argument("--poc", help="the poc to run (default: the project's setting, else poc)")
-    parser.add_argument("--cache", help="pocls's cache directory (default: build/measure-cache)")
-    parser.add_argument("--log", help="pocls's log (default: build/measure.log)")
+    parser.add_argument("--cache", help="the server's cache directory (default: build/measure-cache)")
+    parser.add_argument("--log", help="the server's log (default: build/measure.log)")
     args = parser.parse_args()
     root = os.path.abspath(os.path.expanduser(args.root))
     cache = os.path.abspath(args.cache or HERE / "build" / "measure-cache")
@@ -175,7 +186,7 @@ def main() -> None:
     lib_text = Path(lib_path).read_text(encoding="utf-8")
     main_uri, lib_uri = Path(main_path).as_uri(), Path(lib_path).as_uri()
     whole = time.monotonic()
-    c = Client(root, args.poc, cache, log)
+    c = Client(shlex.split(args.server or "") or None, root, args.poc, cache, log)
     version = {main_uri: 1, lib_uri: 1}
 
     def checked(path: str, since: int):
@@ -260,7 +271,7 @@ def main() -> None:
     timed("completion in %s's body" % args.module, "textDocument/completion",
           {"textDocument": {"uri": main_uri}, "position": {"line": begin.line + 1, "character": 0}},
           lambda r: "(%d)" % len((r or {}).get("items", [])))
-    print("pocls's peak memory: %s" % c.peak_memory())
+    print("the server's peak memory (VmHWM): %s" % c.peak_memory())
     c.close()
     report("the whole run", time.monotonic() - whole)
 

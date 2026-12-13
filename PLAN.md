@@ -917,9 +917,15 @@ order, number formatting, `split` rules, `normpath`.
 
 ##### D4.1f. `measure.py` for any server
 
-Open. `tools/measure.py` takes the server command, as D4.1a does, and
-reports peak memory. pocls and poclso are then measured on the same
-projects (Peaseblossom, pofltk) in `docs/performance-results.md`.
+Done (2026-12-12). `tools/measure.py` takes the server command
+(`--server CMD`, started as `CMD --log FILE`, as D4.1a does), and
+reports the server process's peak memory (VmHWM; it already did for
+pocls), not its poc runs'. On Peaseblossom (`src/front/Parser.Mod`,
+`src/front/Lexer.Mod`, a cold cache) pocls's peak was 193 MB, the same
+started through `--server bin/pocls`. pocls and poclso are to be
+measured on the same projects (Peaseblossom, pofltk) in
+`docs/performance-results.md` once poclso indexes while idle and
+answers references (D4.7), which the script waits for (D4.8b).
 
 #### Phase D4.2: pounix additions
 

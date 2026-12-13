@@ -852,7 +852,8 @@ Open: the new JSON library's name (poJson is a working name).
 
 #### Phase D4.1: make the test suite the specification
 
-Open. Small changes to pocls's tests and tools, made before any
+Done (2026-12-12), but for D4.1d, which waits for the first poclso
+module (D4.4). Small changes to pocls's tests and tools, made before any
 Oberon. They also make pocls's own behaviour easier to see.
 
 ##### D4.1a. `POCLS_TEST_SERVER`
@@ -887,7 +888,8 @@ the specification, for both servers.
 
 ##### D4.1d. Port tracking
 
-Open. Each poclso module begins with a comment naming the pocls file
+Open; to be done with the first poclso module (D4.4), when there is a
+comment for `tools/port-status` to read. Each poclso module begins with a comment naming the pocls file
 and the commit it was ported from (`(* Ported from pocls/oberon.py at
 5f95606. *)`). A script, `tools/port-status`, prints
 `git log --oneline <commit>..HEAD -- <file>` for each module, so what

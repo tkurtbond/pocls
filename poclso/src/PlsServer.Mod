@@ -5,13 +5,15 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    their diagnostics (D4.4).
    From server.py at 8b9110c (D4.6): hover, definition, documentSymbol,
    completion and signatureHelp, by the scanner and poc -show-module.
-   Not yet: the file watchers, indexing while idle, poc's name index for
-   those requests and the others about names (references, rename, ...),
-   which come in D4.7 and after. Columns inside are bytes, as in
-   PlsScanner. *)
+   From server.py at 8b9110c (D4.7): poc's name index for hover,
+   definition and documentSymbol, references, documentHighlight,
+   prepareRename, rename, the command pocls.renameAcrossProject,
+   workspace/symbol, indexing while idle and the file watchers.
+   Columns inside are bytes, as in PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
-  PlsLog, PlsRpc, PlsPoc, PlsPaths, PlsUris, PlsFiles, PlsPositions, PlsScanner, PlsMembers;
+  PlsLog, PlsRpc, PlsPoc, PlsPaths, PlsUris, PlsFiles, PlsPositions, PlsScanner, PlsMembers,
+  PlsIndex, PlsSymbols;
 
 CONST
   Version* = "0.1.0";
@@ -20,6 +22,10 @@ CONST
   InvalidParams = -32602;
   NotInitialized = -32002;
   InvalidRequest = -32600;
+  RequestFailed = -32803;
+
+  RenameAcross = "pocls.renameAcrossProject";   (* RENAME_ACROSS, and _RENAME_ANNOTATION *)
+  SourcePattern = "*.{Mod,mod}";
 
   MaxDelay = 2000000000;    (* ns: checks wait for a pause in messages no longer than this *)
   Slice = 200;              (* ms: the longest wait, so a stop request is seen *)
@@ -57,6 +63,30 @@ TYPE
   END;
   Loaded = POINTER TO RECORD (RopeTables.EntryDesc) context: PlsMembers.Context END;
 
+  (* outlines[path]: what workspace/symbol made of a module *)
+  Outlined = POINTER TO RECORD (RopeTables.EntryDesc)
+    text: Rope;
+    index: PlsIndex.Index;
+    symbols: Json.Array;
+    hasStamp: BOOLEAN;
+    stamp: PlsFiles.Stamp           (* the file's, if it was read *)
+  END;
+
+  (* the places a rename changes in one module: (line, start, end), sorted *)
+  Places = POINTER TO RECORD (RopeTables.EntryDesc)
+    line, start, end: Longs;
+    n: LONGINT
+  END;
+
+  (* _family_across's: a target, the module declaring it, its index, its declaration *)
+  FamilyMember = POINTER TO RECORD
+    target: PlsIndex.Target;
+    path: Rope;
+    index: PlsIndex.Index;
+    decl: PlsIndex.Decl;
+    next: FamilyMember
+  END;
+
 VAR
   handlers: RopeTables.Table;
   documents: Document;              (* in the order opened *)
@@ -76,6 +106,17 @@ VAR
   bad: BOOLEAN;
   badMessage: Rope;
   predeclaredHeadings, systemHeadings: RopeTables.Table;   (* name -> Headings *)
+  (* RequestFailed: the request cannot be done, and why *)
+  failed: BOOLEAN;
+  failMessage: Rope;
+  clientCaps: Json.Object;          (* the client's capabilities, from initialize *)
+  requestsSent: LONGINT;
+  outlines: RopeTables.Table;       (* path -> Outlined *)
+  (* indexing the project's modules that are not open while idle, so
+     that references across them do not wait for it *)
+  backgroundIndex, warmNeeded: BOOLEAN;
+  warmQueue: Ropes.PieceList;       (* those still to index *)
+  watching: Rope;                   (* the file watchers registered with the client, as JSON; NIL if none *)
 
 (* -- reading params *)
 
@@ -164,6 +205,23 @@ BEGIN
   e := Json.NewObject(); e.PutInt("code", code); e.PutRope("message", message);
   m.Put("error", e); Send(m)
 END SendError;
+
+PROCEDURE Request(method: ARRAY OF CHAR; params: Json.Value);
+(* sends a request to the client; its answer is only logged *)
+VAR m: Json.Object;
+BEGIN
+  INC(requestsSent);
+  m := Json.NewObject();
+  m.PutRope("id", Ropes.Cat(Ropes.FromString("pocls-"), Ropes.FromInt(requestsSent)));
+  m.PutStr("method", method); m.Put("params", params);
+  Send(m)
+END Request;
+
+PROCEDURE Fail(message: Rope);
+(* raise RequestFailed(message): the handler answers with this error *)
+BEGIN
+  IF ~failed THEN failed := TRUE; failMessage := message END
+END Fail;
 
 PROCEDURE Show(message: Rope);
 (* tells the user once, as an error, and logs it *)
@@ -343,6 +401,8 @@ BEGIN
   v := Field(merged, "timeout");
   IF Truthy(v) THEN s.timeoutMs := ENTIER(NumberOf(v, 60) * 1000) ELSE s.timeoutMs := 60000 END;
   debounceMs := ENTIER(NumberOf(Field(merged, "debounceMs"), 300));
+  backgroundIndex := ~merged.Has("indexInBackground") OR Truthy(Field(merged, "indexInBackground"));
+  warmNeeded := TRUE;
   cache := StringField(merged, "cacheDir");
   IF (cache # NIL) & (Ropes.Length(cache) > 0) THEN newCache := Absolute(base, cache)
   ELSE
@@ -599,6 +659,77 @@ BEGIN
   END
 END RunChecks;
 
+(* -- the file watchers *)
+
+PROCEDURE Within(path, root: Rope): BOOLEAN;
+(* _within: whether path is root or a directory under it *)
+VAR p, r: Rope;
+BEGIN
+  p := PlsPaths.Abspath(path); r := PlsPaths.Abspath(root);
+  IF Ropes.Equal(p, r) THEN RETURN TRUE END;
+  WHILE (Ropes.Length(r) > 0) & (Ropes.Fetch(r, Ropes.Length(r) - 1) = "/") DO
+    r := Ropes.Substring(r, 0, Ropes.Length(r) - 1)
+  END;
+  RETURN Ropes.HasPrefixRope(p, Ropes.AppendChar(r, "/"))
+END Within;
+
+PROCEDURE FileWatchers(VAR importPath: Ropes.PieceList; root: Rope; relative: BOOLEAN): Json.Array;
+(* file_watchers: the watchers of the project's sources: those in the
+   workspace, and, if the client takes relative patterns, those in each
+   directory of the import path outside it (that exists) *)
+VAR watchers: Json.Array; w, g: Json.Object; i: LONGINT; d: Rope;
+BEGIN
+  watchers := Json.NewArray();
+  w := Json.NewObject(); w.PutStr("globPattern", "**/*.{Mod,mod}"); watchers.Append(w);
+  IF relative THEN
+    FOR i := 0 TO importPath.n - 1 DO
+      d := importPath.items[i];
+      IF PlsFiles.IsDir(d) & ~((root # NIL) & Within(d, root)) THEN
+        g := Json.NewObject();
+        g.PutRope("baseUri", PlsUris.FromPath(PlsPaths.Abspath(d)));
+        g.PutStr("pattern", SourcePattern);
+        w := Json.NewObject(); w.Put("globPattern", g); watchers.Append(w)
+      END
+    END
+  END;
+  RETURN watchers
+END FileWatchers;
+
+PROCEDURE Registration(): Json.Object;
+VAR r: Json.Object;
+BEGIN
+  r := Json.NewObject();
+  r.PutStr("id", "pocls-watch"); r.PutStr("method", "workspace/didChangeWatchedFiles");
+  RETURN r
+END Registration;
+
+PROCEDURE Watch;
+(* _watch: asks the client to tell of the project's sources changed on
+   disk (workspace/didChangeWatchedFiles), if it can be asked: those in
+   the workspace, and with relative patterns those on the import path *)
+VAR watched, p, r, options: Json.Object; dirs: Ropes.PieceList; i: LONGINT; watchers, a: Json.Array;
+    text: Rope;
+BEGIN
+  watched := ObjectField(ObjectField(clientCaps, "workspace"), "didChangeWatchedFiles");
+  IF ~Truthy(Field(watched, "dynamicRegistration")) OR (project = NIL) THEN RETURN END;
+  PlsPoc.EnvImportPath(dirs);
+  FOR i := 0 TO settings.importPath.n - 1 DO Ropes.AppendPiece(dirs, settings.importPath.items[i]) END;
+  watchers := FileWatchers(dirs, root, Truthy(Field(watched, "relativePatternSupport")));
+  text := Json.ToRope(watchers);
+  IF (watching # NIL) & Ropes.Equal(text, watching) THEN RETURN END;
+  IF watching # NIL THEN
+    a := Json.NewArray(); a.Append(Registration());
+    p := Json.NewObject(); p.Put("unregisterations", a);
+    Request("client/unregisterCapability", p)
+  END;
+  r := Registration();
+  options := Json.NewObject(); options.Put("watchers", watchers); r.Put("registerOptions", options);
+  a := Json.NewArray(); a.Append(r);
+  p := Json.NewObject(); p.Put("registrations", a);
+  Request("client/registerCapability", p);
+  watching := text
+END Watch;
+
 (* -- the handlers *)
 
 PROCEDURE OnInitialize(params: Json.Value): Json.Value;
@@ -607,6 +738,7 @@ VAR p, caps, general, options, result, sync, save, info: Json.Object; v: Json.Va
 BEGIN
   p := AsObject(params);
   caps := ObjectField(p, "capabilities");
+  clientCaps := caps;
   general := ObjectField(caps, "general");
   encoding := PlsPositions.utf16;
   v := Field(general, "positionEncodings");
@@ -660,6 +792,14 @@ BEGIN
   trigger := Json.NewArray(); trigger.AppendStr(")");
   options.Put("retriggerCharacters", trigger);
   caps.Put("signatureHelpProvider", options);
+  caps.PutBool("workspaceSymbolProvider", TRUE);
+  caps.PutBool("referencesProvider", TRUE);
+  caps.PutBool("documentHighlightProvider", TRUE);
+  options := Json.NewObject(); options.PutBool("prepareProvider", TRUE);
+  caps.Put("renameProvider", options);
+  options := Json.NewObject(); trigger := Json.NewArray(); trigger.AppendStr(RenameAcross);
+  options.Put("commands", trigger);
+  caps.Put("executeCommandProvider", options);
   result.Put("capabilities", caps);
   info := Json.NewObject(); info.PutStr("name", "poclso"); info.PutStr("version", Version);
   result.Put("serverInfo", info);
@@ -667,7 +807,7 @@ BEGIN
 END OnInitialize;
 
 PROCEDURE OnInitialized(params: Json.Value): Json.Value;
-BEGIN RETURN NIL
+BEGIN Watch; RETURN NIL
 END OnInitialized;
 
 PROCEDURE OnShutdown(params: Json.Value): Json.Value;
@@ -685,7 +825,10 @@ BEGIN
     s := ObjectField(v(Json.Object), "pocls");
     IF s = NIL THEN s := Json.NewObject() END;
     clientSettings := s;
-    IF ApplySettings() THEN Schedule(NIL, FALSE, FALSE) END
+    IF ApplySettings() THEN
+      Schedule(NIL, FALSE, FALSE);
+      Watch   (* the import path, maybe another *)
+    END
   END;
   RETURN NIL
 END OnDidChangeConfiguration;
@@ -717,6 +860,7 @@ BEGIN
   (* The other open modules saw the file; if the editor's text is the
      same, opening it changes nothing for them. *)
   Schedule(uri, TRUE, same);
+  warmNeeded := TRUE;   (* its directory's modules, maybe new *)
   RETURN NIL
 END OnDidOpen;
 
@@ -757,12 +901,14 @@ BEGIN
   IF doc = NIL THEN RETURN NIL END;
   RemoveDocument(doc);
   PlsPoc.ForgetOpenText(project, doc.path);
+  PlsPoc.ForgetIndex(project, doc.path);
   Ropes.ClearList(rest);
   FOR i := 0 TO pending.n - 1 DO
     IF ~Ropes.Equal(pending.items[i], uri) THEN Ropes.AppendPiece(rest, pending.items[i]) END
   END;
   pending := rest;
   Publish(uri, Json.NewArray());
+  warmNeeded := TRUE;   (* its file, now the project's text *)
   IF ~SameAsFile(doc.path, doc.text) THEN
     Schedule(NIL, FALSE, FALSE)   (* the others see the file again, not the editor's text *)
   END;
@@ -942,6 +1088,136 @@ BEGIN
   RETURN Ropes.Built(b)
 END Describe;
 
+(* -- what poc's name index says *)
+
+PROCEDURE DocIndex(doc: Document): PlsIndex.Index;
+(* _index: doc's name index, if one was made from its text as it is; a
+   check waiting for the pause after typing is done now *)
+VAR found: PlsIndex.Index; rest: Ropes.PieceList; i: LONGINT; waiting: BOOLEAN;
+BEGIN
+  IF (project = NIL) OR ~project.hasIndex THEN RETURN NIL END;
+  found := PlsPoc.IndexOf(project, doc.path, doc.text);
+  IF found = NIL THEN
+    waiting := FALSE; Ropes.ClearList(rest);
+    FOR i := 0 TO pending.n - 1 DO
+      IF Ropes.Equal(pending.items[i], doc.uri) THEN waiting := TRUE
+      ELSE Ropes.AppendPiece(rest, pending.items[i])
+      END
+    END;
+    IF waiting THEN
+      pending := rest;
+      IF pending.n = 0 THEN hasDeadline := FALSE END;
+      CheckDocument(doc);
+      found := PlsPoc.IndexOf(project, doc.path, doc.text)
+    END
+  END;
+  RETURN found
+END DocIndex;
+
+PROCEDURE EntryOf(doc: Document; params: Json.Value; VAR ix: PlsIndex.Index): PlsIndex.Entry;
+(* _entry: the declaration or use whose name is at the position params
+   give, in ix, doc's index; NIL if none *)
+VAR lines: Ropes.Pieces; line, character: LONGINT;
+BEGIN
+  ix := NIL;
+  IF doc = NIL THEN RETURN NIL END;
+  ix := DocIndex(doc);
+  IF ix = NIL THEN RETURN NIL END;
+  lines := PlsPositions.SplitLines(doc.text);
+  PositionOf(params, line, character);
+  IF (line < 0) OR (line >= LEN(lines^)) THEN RETURN NIL END;
+  RETURN PlsIndex.EntryAt(ix, line, PlsPositions.FromClient(lines[line], character, encoding))
+END EntryOf;
+
+PROCEDURE ProjectIndex(path: Rope): PlsIndex.Index;
+(* _project_index: the name index of a module of the project, of its
+   editor text if it is open, checking it if need be *)
+VAR doc: Document; text: Rope;
+BEGIN
+  doc := DocumentOf(UriOf(path));
+  IF (doc # NIL) & Ropes.Equal(doc.path, path) THEN RETURN DocIndex(doc) END;
+  text := PlsPoc.TextOf(project, path);
+  IF (text # NIL) & (PlsPoc.IndexOf(project, path, text) = NIL) THEN
+    PlsLog.Log(Cat3("indexing ", path, " for a request"))
+  END;
+  RETURN PlsPoc.IndexFor(project, path)
+END ProjectIndex;
+
+PROCEDURE SymbolNamedAt(text: Rope; span: PlsIndex.Span): PlsScanner.Symbol;
+(* _symbol_named_at: the outline's symbol whose name is at span *)
+
+  PROCEDURE Find(sym: PlsScanner.Symbol): PlsScanner.Symbol;
+  VAR c, found: PlsScanner.Symbol;
+  BEGIN
+    IF (sym.nameStart.line = span.line) & (sym.nameStart.col = span.start) THEN RETURN sym END;
+    c := sym.children;
+    WHILE c # NIL DO
+      found := Find(c);
+      IF found # NIL THEN RETURN found END;
+      c := c.next
+    END;
+    RETURN NIL
+  END Find;
+
+VAR module: PlsScanner.Symbol;
+BEGIN
+  module := PlsScanner.Outline(PlsScanner.Tokenize(text));
+  IF module = NIL THEN RETURN NIL END;
+  RETURN Find(module)
+END SymbolNamedAt;
+
+PROCEDURE DescribeDecl(ix: PlsIndex.Index; decl: PlsIndex.Decl; module: Rope): Rope;
+(* _describe_decl: decl, from the text around it, a record it declares
+   written out to its END, with where it is declared when that is in a
+   procedure or a record; with module (not NIL), the module that
+   declares it, for a name declared in another *)
+VAR k, end: LONGINT; tl: PlsScanner.TokenList; text, record: Rope; owner: PlsIndex.Decl;
+BEGIN
+  k := PlsIndex.TokenAt(ix, decl.span.line, decl.span.start);
+  IF k < 0 THEN RETURN NIL END;
+  tl := PlsIndex.Tokens(ix);
+  text := PlsScanner.DeclarationText(tl, k, decl.kind);
+  IF text = NIL THEN RETURN NIL END;
+  IF decl.hasEnd & ((decl.kind = "type") OR (decl.kind = "var") OR (decl.kind = "field")) THEN
+    end := PlsIndex.TokenAt(ix, decl.endLine, decl.endCol);
+    IF end >= 0 THEN text := PlsScanner.WithRecord(text, ix.text, tl, k, end) END
+  END;
+  owner := NIL;
+  IF decl.scope # PlsIndex.none THEN owner := PlsIndex.DeclAt(ix, decl.scope) END;
+  IF (decl.kind = "param") & (owner # NIL) THEN
+    text := Ropes.Cat(text, Noted("(* a parameter of ", owner.name, " *)"))
+  ELSIF decl.kind = "field" THEN
+    IF Empty(decl.record) THEN record := S("a record")
+    ELSIF module # NIL THEN record := Ropes.Cat(Ropes.AppendChar(module, "."), decl.record)
+    ELSE record := decl.record
+    END;
+    text := Ropes.Cat(text, Noted("(* a field of ", record, " *)"))
+  ELSIF owner # NIL THEN
+    text := Ropes.Cat(text, Noted("(* in ", owner.name, " *)"))
+  ELSIF module # NIL THEN
+    text := Ropes.Cat(text, Noted("(* ", module, " *)"))
+  END;
+  RETURN text
+END DescribeDecl;
+
+PROCEDURE ExternalHover(module, name: Rope; doc: Document): Rope;
+(* _external_hover: what module declares as name (record.name for a
+   member of a record), from its source by its index, poc checking it
+   first when the index there is not of its text; NIL for a module with
+   no source or a name its index does not have or cannot describe *)
+VAR source: Rope; ix: PlsIndex.Index; t: PlsIndex.Target; decl: PlsIndex.Decl;
+BEGIN
+  IF Ropes.EqualString(module, "SYSTEM") THEN RETURN NIL END;
+  source := PlsPoc.SourceOf(project, module, doc.path);
+  IF source = NIL THEN RETURN NIL END;
+  ix := ProjectIndex(source);
+  IF ix = NIL THEN RETURN NIL END;
+  PlsIndex.Ext(module, name, t);
+  decl := PlsIndex.Declaration(ix, t);
+  IF (decl = NIL) OR (decl.span = NIL) THEN RETURN NIL END;
+  RETURN DescribeDecl(ix, decl, module)
+END ExternalHover;
+
 (* -- hover *)
 
 PROCEDURE Hover(text: Rope; rng: Json.Object): Json.Object;
@@ -968,12 +1244,30 @@ BEGIN
 END ModuleHover;
 
 PROCEDURE OnHover(params: Json.Value): Json.Value;
-(* By the scanner; not yet (D4.7) by poc's name index *)
+(* By poc's name index, else by the scanner *)
 VAR doc: Document; lines: Ropes.Pieces; line, k: LONGINT; w: PlsScanner.Word;
     h: PlsScanner.Header; rng: Json.Object; alias, module, shown, decl: Rope;
-    sym: PlsScanner.Symbol;
+    sym: PlsScanner.Symbol; ix: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target;
+    d: PlsIndex.Decl;
 BEGIN
   IF ~WordOf(params, doc, lines, line, w) THEN RETURN NIL END;
+  e := EntryOf(doc, params, ix);
+  IF e # NIL THEN
+    decl := NIL; d := NIL;
+    IF PlsIndex.TargetOf(ix, e, t) THEN d := PlsIndex.Declaration(ix, t) ELSE t.kind := PlsIndex.noTarget END;
+    IF (d # NIL) & (d.span # NIL) THEN
+      decl := DescribeDecl(ix, d, NIL);
+      IF decl = NIL THEN
+        sym := SymbolNamedAt(doc.text, d.span);
+        IF sym # NIL THEN decl := Describe(sym) END
+      END
+    ELSIF (t.kind = PlsIndex.ext) & (d = NIL) THEN
+      decl := ExternalHover(t.module, t.name, doc)
+    END;
+    IF decl # NIL THEN
+      RETURN Hover(decl, Range(lines, e.span.line, e.span.start, e.span.line, e.span.end))
+    END
+  END;
   PlsScanner.ParseHeader(doc.text, h);
   rng := Range(lines, line, w.start, line, w.end);
   IF w.qualifier = NIL THEN
@@ -1020,6 +1314,10 @@ END Location;
 PROCEDURE TokenLocation(path: Rope; lines: Ropes.Pieces; VAR t: PlsScanner.Token): Json.Object;
 BEGIN RETURN Location(path, Range(lines, t.line, t.column, t.line, t.endColumn))
 END TokenLocation;
+
+PROCEDURE SpanLocation(path: Rope; span: PlsIndex.Span): Json.Object;
+BEGIN RETURN Location(path, Range(LinesOf(path), span.line, span.start, span.line, span.end))
+END SpanLocation;
 
 PROCEDURE SymbolLocation(path: Rope; sym: PlsScanner.Symbol): Json.Object;
 BEGIN
@@ -1080,17 +1378,27 @@ END ModuleLocation;
 
 PROCEDURE ExternalLocation(module, name: Rope; doc: Document): Json.Object;
 (* _external_location: where module declares name (record.name for a
-   member of a record): in its source by the scanner, or in its
-   interface. Not yet (D4.7): by its index. *)
+   member of a record): in its source, by its index (poc checks it
+   first when the index there is not of its text), else by the scanner;
+   or in its interface *)
 VAR source, text, record, member: Rope; tl: PlsScanner.TokenList; k: LONGINT;
-    sym: PlsScanner.Symbol;
+    sym: PlsScanner.Symbol; ix: PlsIndex.Index; t: PlsIndex.Target; decl: PlsIndex.Decl;
 BEGIN
   IF Ropes.EqualString(module, "SYSTEM") THEN RETURN NIL END;
   source := PlsPoc.SourceOf(project, module, doc.path);
   IF source = NIL THEN RETURN InterfaceLocation(module, doc, name) END;
+  text := PlsPoc.TextOf(project, source);
+  IF text # NIL THEN
+    ix := ProjectIndex(source);
+    IF ix # NIL THEN
+      PlsIndex.Ext(module, name, t);
+      decl := PlsIndex.Declaration(ix, t);
+      IF (decl # NIL) & (decl.span # NIL) THEN RETURN SpanLocation(source, decl.span) END
+    END
+  ELSE text := S("")
+  END;
   SplitMember(name, record, member);
   IF record # NIL THEN
-    text := PlsPoc.TextOf(project, source);
     tl := PlsScanner.Tokenize(text);
     k := PlsScanner.FindMember(tl, record, member);
     IF k < 0 THEN RETURN NIL END;
@@ -1101,12 +1409,39 @@ BEGIN
   RETURN SymbolLocation(source, sym)
 END ExternalLocation;
 
+PROCEDURE DeclarationLocation(VAR t: PlsIndex.Target; doc: Document): Json.Object;
+(* _declaration_location *)
+VAR ix: PlsIndex.Index; decl: PlsIndex.Decl; module: Rope;
+BEGIN
+  IF t.kind = PlsIndex.local THEN
+    ix := PlsPoc.StoredIndex(project, t.path);
+    decl := NIL;
+    IF ix # NIL THEN decl := PlsIndex.Declaration(ix, t) END;
+    IF (decl # NIL) & (decl.kind = "module") THEN
+      (* an import: its module, not the IMPORT list *)
+      module := decl.module;
+      IF Empty(module) THEN module := decl.name END;
+      IF Ropes.EqualString(module, "SYSTEM") THEN RETURN NIL END;
+      RETURN ModuleLocation(module, doc)
+    END;
+    IF (decl # NIL) & (decl.span # NIL) THEN RETURN SpanLocation(t.path, decl.span) END;
+    RETURN NIL
+  END;
+  RETURN ExternalLocation(t.module, t.name, doc)
+END DeclarationLocation;
+
 PROCEDURE OnDefinition(params: Json.Value): Json.Value;
-(* By the scanner; not yet (D4.7) by poc's name index *)
+(* By poc's name index, else by the scanner *)
 VAR doc: Document; lines: Ropes.Pieces; line, k: LONGINT; w: PlsScanner.Word;
-    h: PlsScanner.Header; name: Rope; sym: PlsScanner.Symbol;
+    h: PlsScanner.Header; name: Rope; sym: PlsScanner.Symbol; where: Json.Object;
+    ix: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target;
 BEGIN
   IF ~WordOf(params, doc, lines, line, w) THEN RETURN NIL END;
+  e := EntryOf(doc, params, ix);
+  IF (e # NIL) & PlsIndex.TargetOf(ix, e, t) THEN
+    where := DeclarationLocation(t, doc);
+    IF where # NIL THEN RETURN where END
+  END;
   PlsScanner.ParseHeader(doc.text, h);
   IF w.qualifier = NIL THEN
     k := ImportAt(h, line, w);
@@ -1157,10 +1492,12 @@ END ConvertSymbol;
 PROCEDURE OnDocumentSymbol(params: Json.Value): Json.Value;
 (* The scanner's outline: the module's declarations, and those of each
    procedure under it, the fields of each record under the type,
-   variable or field declared with it, by the scanner. Not yet (D4.7):
-   the fields and the ends by poc's index. *)
+   variable or field declared with it; with the module's index of its
+   text, the fields by the index and the ends of procedures and records,
+   else the fields by the scanner (after an edit, until the check, or
+   with a poc that has no index). *)
 VAR uri: Rope; doc: Document; tl: PlsScanner.TokenList; module: PlsScanner.Symbol;
-    result: Json.Array;
+    result: Json.Array; ix: PlsIndex.Index;
 BEGIN
   uri := NeedString(TextDocument(params), "uri");
   IF bad THEN RETURN NIL END;
@@ -1170,7 +1507,11 @@ BEGIN
   module := PlsScanner.Outline(tl);
   result := Json.NewArray();
   IF module # NIL THEN
-    PlsScanner.AddFields(module, tl);
+    ix := NIL;
+    IF (project # NIL) & project.hasIndex THEN ix := PlsPoc.IndexOf(project, doc.path, doc.text) END;
+    IF ix # NIL THEN PlsSymbols.AddFields(module, ix); PlsSymbols.ApplyEnds(module, ix)
+    ELSE PlsScanner.AddFields(module, tl)
+    END;
     result.Append(ConvertSymbol(module, PlsPositions.SplitLines(doc.text)))
   END;
   RETURN result
@@ -1712,6 +2053,1017 @@ BEGIN
   RETURN result
 END OnSignatureHelp;
 
+(* -- references and highlights *)
+
+PROCEDURE DocOfParams(params: Json.Value): Document;
+BEGIN RETURN DocumentOf(StringField(TextDocument(params), "uri"))
+END DocOfParams;
+
+PROCEDURE OnReferences(params: Json.Value): Json.Value;
+VAR doc: Document; ix, other: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target;
+    withDecl, declared: BOOLEAN; result, out: Json.Array; key: Rope;
+    paths: Ropes.PieceList; i, j: LONGINT; o: PlsIndex.Occurrences; where: Json.Object;
+BEGIN
+  doc := DocOfParams(params);
+  e := EntryOf(doc, params, ix);
+  IF (e = NIL) OR ~PlsIndex.TargetOf(ix, e, t) THEN RETURN NIL END;
+  withDecl := Truthy(Field(ObjectField(AsObject(params), "context"), "includeDeclaration"));
+  result := Json.NewArray(); declared := FALSE;
+  Ropes.ClearList(paths);
+  IF t.kind = PlsIndex.local THEN Ropes.AppendPiece(paths, doc.path)
+  ELSE
+    IF Ropes.Equal(t.module, ix.module) THEN key := doc.path
+    ELSE key := PlsPoc.ModuleKey(project, t.module, doc.path)
+    END;
+    PlsPoc.UsersOf(project, key, paths)
+  END;
+  FOR i := 0 TO paths.n - 1 DO
+    IF t.kind = PlsIndex.local THEN other := ix ELSE other := ProjectIndex(paths.items[i]) END;
+    IF other # NIL THEN
+      PlsIndex.OccurrencesOf(other, t, FALSE, o);
+      FOR j := 0 TO o.n - 1 DO
+        IF o.o[j].isDecl THEN declared := TRUE END;
+        IF withDecl OR ~o.o[j].isDecl THEN result.Append(SpanLocation(paths.items[i], o.o[j].span)) END
+      END
+    END
+  END;
+  IF withDecl & ~declared & (t.kind = PlsIndex.ext) THEN
+    where := ExternalLocation(t.module, t.name, doc);
+    IF where # NIL THEN
+      out := Json.NewArray(); out.Append(where);
+      FOR i := 0 TO result.length - 1 DO out.Append(result.Item(i)) END;
+      result := out
+    END
+  END;
+  RETURN result
+END OnReferences;
+
+PROCEDURE OnDocumentHighlight(params: Json.Value): Json.Value;
+VAR doc: Document; ix: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target;
+    o: PlsIndex.Occurrences; lines: Ropes.Pieces; result: Json.Array; h: Json.Object;
+    s: PlsIndex.Span; j: LONGINT;
+BEGIN
+  doc := DocOfParams(params);
+  e := EntryOf(doc, params, ix);
+  IF (e = NIL) OR ~PlsIndex.TargetOf(ix, e, t) THEN RETURN NIL END;
+  lines := PlsPositions.SplitLines(doc.text);
+  PlsIndex.OccurrencesOf(ix, t, TRUE, o);
+  result := Json.NewArray();
+  FOR j := 0 TO o.n - 1 DO
+    s := o.o[j].span;
+    h := Json.NewObject();
+    h.Put("range", Range(lines, s.line, s.start, s.line, s.end));
+    h.PutInt("kind", 1);
+    result.Append(h)
+  END;
+  RETURN result
+END OnDocumentHighlight;
+
+(* -- rename *)
+
+PROCEDURE NewPlaces(): Places;
+VAR p: Places;
+BEGIN
+  NEW(p); p.n := 0; NEW(p.line, 8); NEW(p.start, 8); NEW(p.end, 8);
+  RETURN p
+END NewPlaces;
+
+PROCEDURE AddPlace(p: Places; s: PlsIndex.Span);
+(* s among p's places, sorted, once *)
+VAR i, j: LONGINT; line, start, end: Longs;
+BEGIN
+  i := 0;
+  WHILE (i < p.n) & ((p.line[i] < s.line) OR (p.line[i] = s.line) & ((p.start[i] < s.start)
+      OR (p.start[i] = s.start) & (p.end[i] < s.end))) DO INC(i)
+  END;
+  IF (i < p.n) & (p.line[i] = s.line) & (p.start[i] = s.start) & (p.end[i] = s.end) THEN RETURN END;
+  IF p.n = LEN(p.line^) THEN
+    NEW(line, 2 * p.n); NEW(start, 2 * p.n); NEW(end, 2 * p.n);
+    FOR j := 0 TO p.n - 1 DO line[j] := p.line[j]; start[j] := p.start[j]; end[j] := p.end[j] END;
+    p.line := line; p.start := start; p.end := end
+  END;
+  FOR j := p.n TO i + 1 BY -1 DO
+    p.line[j] := p.line[j - 1]; p.start[j] := p.start[j - 1]; p.end[j] := p.end[j - 1]
+  END;
+  p.line[i] := s.line; p.start[i] := s.start; p.end[i] := s.end;
+  INC(p.n)
+END AddPlace;
+
+PROCEDURE AddOccurrences(p: Places; ix: PlsIndex.Index; VAR t: PlsIndex.Target);
+VAR o: PlsIndex.Occurrences; j: LONGINT;
+BEGIN
+  PlsIndex.OccurrencesOf(ix, t, TRUE, o);
+  FOR j := 0 TO o.n - 1 DO AddPlace(p, o.o[j].span) END
+END AddOccurrences;
+
+PROCEDURE IsRenamableKind(VAR kind: PlsIndex.Kind; method: BOOLEAN): BOOLEAN;
+BEGIN
+  RETURN (kind = "const") OR (kind = "type") OR (kind = "var") OR (kind = "param")
+    OR (kind = "proc") OR (kind = "field") OR method & (kind = "method")
+END IsRenamableKind;
+
+PROCEDURE IsMemberKind(VAR kind: PlsIndex.Kind): BOOLEAN;
+BEGIN RETURN (kind = "field") OR (kind = "method")
+END IsMemberKind;
+
+PROCEDURE CheckParam(ix: PlsIndex.Index; decl: PlsIndex.Decl): BOOLEAN;
+(* _check_param: refuses a parameter of a procedure declared forward *)
+VAR owner: PlsIndex.Decl; i: LONGINT; u: PlsIndex.Use;
+BEGIN
+  IF decl.kind = "param" THEN
+    owner := NIL;
+    IF decl.scope # PlsIndex.none THEN owner := PlsIndex.DeclAt(ix, decl.scope) END;
+    IF owner # NIL THEN
+      FOR i := 0 TO ix.nu - 1 DO
+        u := ix.uses[i];
+        IF (u.local = owner.at) & PlsIndex.IsForward(ix, u) THEN
+          Fail(Ropes.AppendString(owner.name,
+            " has a forward declaration, whose parameters poc's index does not give"));
+          RETURN FALSE
+        END
+      END
+    END
+  END;
+  RETURN TRUE
+END CheckParam;
+
+PROCEDURE Renamable(doc: Document; params: Json.Value; VAR ix: PlsIndex.Index; VAR decl: PlsIndex.Decl;
+                    VAR e: PlsIndex.Entry; VAR family: PlsIndex.DeclList): BOOLEAN;
+(* _renamable: ix, the declaration to rename, the entry at the position,
+   the declarations whose names change with it: itself, or for a
+   type-bound procedure those it overrides or is overridden by; FALSE,
+   having failed saying why, for a name pocls will not rename *)
+VAR t: PlsIndex.Target; i: LONGINT; d: PlsIndex.Decl;
+BEGIN
+  IF doc = NIL THEN Fail(S("pocls does not have this document")); RETURN FALSE END;
+  IF ~project.hasIndex THEN
+    Fail(S("renaming needs a poc that writes a name index (-index)")); RETURN FALSE
+  END;
+  IF DocIndex(doc) = NIL THEN Fail(S("poc has no index of this text yet (does it parse?)")); RETURN FALSE END;
+  e := EntryOf(doc, params, ix);
+  IF e = NIL THEN Fail(S("no name declared in this module here")); RETURN FALSE END;
+  IF ix.errors THEN Fail(S("poc finds errors in this module: fix them first")); RETURN FALSE END;
+  decl := NIL;
+  IF PlsIndex.TargetOf(ix, e, t) THEN decl := PlsIndex.Declaration(ix, t) END;
+  IF decl = NIL THEN
+    IF e IS PlsIndex.Use THEN Fail(Ropes.AppendString(e(PlsIndex.Use).text, " is declared in another module"))
+    ELSE Fail(S("not a name pocls can rename"))
+    END;
+    RETURN FALSE
+  END;
+  family.d := NIL; family.n := 0;
+  IF decl.kind = "method" THEN
+    (* those it overrides and those that override it change with it *)
+    IF ix.format < 2 THEN
+      Fail(S("renaming a type-bound procedure needs a newer poc, whose index says what each overrides"));
+      RETURN FALSE
+    END;
+    PlsIndex.OverrideFamily(ix, decl, family);
+    FOR i := 0 TO family.n - 1 DO
+      IF family.d[i].overridesExternal # NIL THEN
+        Fail(Ropes.AppendString(decl.name, " overrides a type-bound procedure another module declares"));
+        RETURN FALSE
+      END
+    END
+  ELSIF ~IsRenamableKind(decl.kind, FALSE) THEN
+    Fail(Cat3("pocls cannot rename an import, ", decl.name, "")); RETURN FALSE
+  ELSE PlsIndex.AddDecl(family, decl)
+  END;
+  FOR i := 0 TO family.n - 1 DO
+    d := family.d[i];
+    IF d.mark # "." THEN
+      Fail(Ropes.AppendString(decl.name,
+        " is exported: other modules may use it; rename it across the project instead"));
+      RETURN FALSE
+    END;
+    IF d.span = NIL THEN Fail(Cat3("poc's index does not say where ", d.name, " is")); RETURN FALSE END
+  END;
+  RETURN CheckParam(ix, decl)
+END Renamable;
+
+PROCEDURE RecordOf(ix: PlsIndex.Index; decl: PlsIndex.Decl; path: Rope; VAR resolver: ServerResolver;
+                   VAR here: PlsMembers.Context; VAR start: LONGINT): BOOLEAN;
+(* _record_of: a resolver, the module as a PlsMembers.Context, and the
+   token of the RECORD decl (a field or a type-bound procedure) is
+   declared in; FALSE when pocls cannot tell *)
+VAR tl: PlsScanner.TokenList; k: LONGINT; h: PlsScanner.Header; name: Rope; record: PlsMembers.Type;
+BEGIN
+  IF decl.span = NIL THEN RETURN FALSE END;
+  k := PlsIndex.TokenAt(ix, decl.span.line, decl.span.start);
+  IF k < 0 THEN RETURN FALSE END;
+  tl := PlsIndex.Tokens(ix);
+  PlsScanner.ParseHeaderOf(tl, h);
+  name := h.name;
+  IF name = NIL THEN name := S("") END;
+  here := PlsMembers.NewContext(name, ix.text, TRUE);
+  resolver := NewResolver(path);
+  IF decl.kind = "field" THEN start := PlsScanner.EnclosingRecord(here.tl, k)
+  ELSE   (* PROCEDURE (r: T) P: T's record *)
+    IF (k < 2) OR ~Ropes.EqualString(tl.t[k - 1].text, ")") THEN RETURN FALSE END;
+    record := resolver.Record(resolver.Named(here, NIL, tl.t[k - 2].text, TRUE));
+    IF record = NIL THEN RETURN FALSE END;
+    start := record.start
+  END;
+  RETURN start >= 0
+END RecordOf;
+
+PROCEDURE BaseWith(ix: PlsIndex.Index; decl: PlsIndex.Decl; path, new: Rope): Rope;
+(* _base_with: the base type, as written, of the record decl (a field or
+   a type-bound procedure) is declared in, whose members (its base
+   types' too) include new; NIL when none does or pocls cannot tell *)
+VAR resolver: ServerResolver; here: PlsMembers.Context; start, base, next: LONGINT;
+    fs: PlsScanner.Fields; record: PlsMembers.Type; qualifier, name: Rope;
+BEGIN
+  IF ~RecordOf(ix, decl, path, resolver, here, start) THEN RETURN NIL END;
+  PlsScanner.RecordFields(here.tl, start, base, fs);
+  IF base < 0 THEN RETURN NIL END;
+  record := resolver.Record(PlsMembers.NewType(here.tl, base, here));
+  IF (record = NIL) OR (resolver.Member(record, new) = NIL) THEN RETURN NIL END;
+  qualifier := NIL;
+  IF ~PlsScanner.Qualident(here.tl, base, qualifier, name, next) THEN RETURN S("its base type") END;
+  IF qualifier = NIL THEN RETURN name END;
+  RETURN Ropes.Cat(Ropes.AppendChar(qualifier, "."), name)
+END BaseWith;
+
+PROCEDURE CheckBase(ix: PlsIndex.Index; decl: PlsIndex.Decl; path, new: Rope): BOOLEAN;
+(* _check_bases, for one declaration: refuses new for a field or
+   type-bound procedure when a base type of its record has a member
+   named new, read from the interface of the module that declares it:
+   one this module never names, which its text does not show *)
+VAR base: Rope; b: Ropes.Builder;
+BEGIN
+  IF IsMemberKind(decl.kind) & (decl.span # NIL) THEN
+    base := BaseWith(ix, decl, path, new);
+    IF base # NIL THEN
+      Ropes.StartBuilder(b);
+      Ropes.PutRope(b, new); Ropes.PutString(b, " is already a field or type-bound procedure of ");
+      Ropes.PutRope(b, base); Ropes.PutString(b, ", a base type of ");
+      Ropes.PutRope(b, decl.name); Ropes.PutString(b, "'s record");
+      Fail(Ropes.Built(b));
+      RETURN FALSE
+    END
+  END;
+  RETURN TRUE
+END CheckBase;
+
+PROCEDURE Extending(idx: PlsIndex.Index; path, new: Rope; VAR recModules, recNames: Ropes.PieceList): Rope;
+(* _extending: the name of a field or type-bound procedure named new
+   that the module at path declares in an extension of one of the
+   records (recModules[i], recNames[i]); NIL when there is none *)
+VAR i, j, k, start: LONGINT; d: PlsIndex.Decl; resolver: ServerResolver; here: PlsMembers.Context;
+    modules, names: Ropes.PieceList;
+BEGIN
+  FOR i := 0 TO idx.nd - 1 DO
+    d := idx.decls[i];
+    IF IsMemberKind(d.kind) & Ropes.Equal(d.name, new) & RecordOf(idx, d, path, resolver, here, start) THEN
+      resolver.BaseNames(PlsMembers.NewType(here.tl, start, here), modules, names);
+      FOR j := 0 TO modules.n - 1 DO
+        FOR k := 0 TO recModules.n - 1 DO
+          IF Ropes.Equal(modules.items[j], recModules.items[k])
+              & Ropes.Equal(names.items[j], recNames.items[k]) THEN
+            IF ~Empty(d.record) THEN RETURN d.record END;
+            RETURN d.name
+          END
+        END
+      END
+    END
+  END;
+  RETURN NIL
+END Extending;
+
+PROCEDURE InWords(words: ARRAY OF CHAR; w: Rope): BOOLEAN;
+VAR p: Ropes.Pieces; i: LONGINT;
+BEGIN
+  p := Ropes.SplitArray(S(words), " ");
+  FOR i := 0 TO LEN(p^) - 1 DO IF Ropes.Equal(p[i], w) THEN RETURN TRUE END END;
+  RETURN FALSE
+END InWords;
+
+PROCEDURE CheckNewName(new: Rope): BOOLEAN;
+VAR i, n: LONGINT; ch: CHAR; ok: BOOLEAN;
+BEGIN
+  n := Ropes.Length(new); ok := n > 0;
+  FOR i := 0 TO n - 1 DO
+    ch := Ropes.Fetch(new, i);
+    IF ~(IsIdentChar(ch) & ((i > 0) OR ~IsDigit(ch))) THEN ok := FALSE END
+  END;
+  IF ~ok THEN Fail(Ropes.AppendString(Repr(new), " is not an identifier")); RETURN FALSE END;
+  IF InWords(Keywords, new) OR InWords(UniverseTypes, new) OR InWords(UniverseConstants, new)
+      OR InWords(UniverseProcedures, new) OR InWords(SystemTypes, new)
+      OR InWords(SystemProcedures, new) OR Ropes.EqualString(new, "SYSTEM") THEN
+    Fail(Ropes.AppendString(new, " is a keyword or a predeclared name")); RETURN FALSE
+  END;
+  RETURN TRUE
+END CheckNewName;
+
+PROCEDURE OnPrepareRename(params: Json.Value): Json.Value;
+VAR doc: Document; ix: PlsIndex.Index; decl: PlsIndex.Decl; e: PlsIndex.Entry;
+    family: PlsIndex.DeclList; result: Json.Object; lines: Ropes.Pieces;
+BEGIN
+  doc := DocOfParams(params);
+  IF ~Renamable(doc, params, ix, decl, e, family) THEN RETURN NIL END;
+  lines := PlsPositions.SplitLines(doc.text);
+  result := Json.NewObject();
+  result.Put("range", Range(lines, e.span.line, e.span.start, e.span.line, e.span.end));
+  result.PutRope("placeholder", decl.name);
+  RETURN result
+END OnPrepareRename;
+
+PROCEDURE PlaceEdits(lines: Ropes.Pieces; p: Places; new: Rope; annotate: BOOLEAN): Json.Array;
+VAR edits: Json.Array; e: Json.Object; j: LONGINT;
+BEGIN
+  edits := Json.NewArray();
+  FOR j := 0 TO p.n - 1 DO
+    e := Json.NewObject();
+    e.Put("range", Range(lines, p.line[j], p.start[j], p.line[j], p.end[j]));
+    e.PutRope("newText", new);
+    IF annotate THEN e.PutStr("annotationId", RenameAcross) END;
+    edits.Append(e)
+  END;
+  RETURN edits
+END PlaceEdits;
+
+PROCEDURE OnRename(params: Json.Value): Json.Value;
+VAR doc: Document; ix: PlsIndex.Index; decl: PlsIndex.Decl; e: PlsIndex.Entry;
+    family: PlsIndex.DeclList; new: Rope; tl: PlsScanner.TokenList; k: LONGINT;
+    p: Places; t: PlsIndex.Target; result, changes: Json.Object;
+BEGIN
+  doc := DocOfParams(params);
+  IF ~Renamable(doc, params, ix, decl, e, family) THEN RETURN NIL END;
+  new := StringField(AsObject(params), "newName");
+  IF new = NIL THEN new := S("") END;
+  IF ~CheckNewName(new) THEN RETURN NIL END;
+  IF Ropes.Equal(new, decl.name) THEN RETURN NIL END;
+  tl := PlsScanner.Tokenize(doc.text);
+  FOR k := 0 TO tl.n - 1 DO
+    IF (tl.t[k].kind = PlsScanner.ident) & Ropes.Equal(tl.t[k].text, new) THEN
+      Fail(Ropes.AppendString(new, " is already a name in this module")); RETURN NIL
+    END
+  END;
+  FOR k := 0 TO family.n - 1 DO
+    IF ~CheckBase(ix, family.d[k], doc.path, new) THEN RETURN NIL END
+  END;
+  p := NewPlaces();
+  FOR k := 0 TO family.n - 1 DO
+    IF PlsIndex.TargetOf(ix, family.d[k], t) THEN AddOccurrences(p, ix, t) END
+  END;
+  changes := Json.NewObject();
+  changes.Set(doc.uri, PlaceEdits(PlsPositions.SplitLines(doc.text), p, new, FALSE));
+  result := Json.NewObject();
+  result.Put("changes", changes);
+  RETURN result
+END OnRename;
+
+(* -- rename across the project (a command of its own) *)
+
+PROCEDURE InFamily(f: FamilyMember; VAR t: PlsIndex.Target): BOOLEAN;
+BEGIN
+  WHILE f # NIL DO
+    IF PlsIndex.SameTarget(f.target, t) THEN RETURN TRUE END;
+    f := f.next
+  END;
+  RETURN FALSE
+END InFamily;
+
+PROCEDURE Declared(VAR t: PlsIndex.Target; fromPath: Rope; via: PlsIndex.Decl;
+                   VAR path: Rope; VAR idx: PlsIndex.Index; VAR decl: PlsIndex.Decl): BOOLEAN;
+(* _declared: the module (path, idx) that declares t, of the project,
+   and its declaration there, which pocls can rename; via, the
+   type-bound procedure that led to it, if any *)
+VAR what, key, where, base: Rope; ix: PlsIndex.Index; b: Ropes.Builder;
+BEGIN
+  IF t.kind = PlsIndex.ext THEN what := t.name ELSE what := S("this name") END;
+  IF t.kind = PlsIndex.local THEN path := t.path
+  ELSE
+    key := PlsPoc.ModuleKey(project, t.module, fromPath);
+    ix := PlsPoc.StoredIndex(project, fromPath);
+    IF (ix # NIL) & Ropes.Equal(ix.module, t.module) THEN key := fromPath END;
+    IF Ropes.HasPrefix(key, "library:") OR Ropes.HasPrefix(key, "none:") THEN
+      IF Ropes.HasPrefix(key, "library:") THEN where := Cat3("the library module ", t.module, "")
+      ELSE where := Ropes.AppendString(t.module, ", whose source pocls does not find")
+      END;
+      Ropes.StartBuilder(b);
+      IF via # NIL THEN
+        Ropes.PutRope(b, via.name); Ropes.PutString(b, " overrides a type-bound procedure of ");
+        Ropes.PutRope(b, where); Ropes.PutString(b, ", outside the project")
+      ELSE
+        Ropes.PutRope(b, what); Ropes.PutString(b, " is declared in "); Ropes.PutRope(b, where)
+      END;
+      Fail(Ropes.Built(b));
+      RETURN FALSE
+    END;
+    path := key
+  END;
+  base := PlsPaths.Basename(path);
+  idx := ProjectIndex(path);
+  IF idx = NIL THEN Fail(Cat3("poc has no index of ", base, " (does it parse?)")); RETURN FALSE END;
+  IF idx.errors THEN Fail(Cat3("poc finds errors in ", base, ": fix them first")); RETURN FALSE END;
+  decl := PlsIndex.Declaration(idx, t);
+  IF decl = NIL THEN
+    Fail(Ropes.Cat(Cat3("poc's index of ", base, " does not declare "), what)); RETURN FALSE
+  END;
+  IF ~IsRenamableKind(decl.kind, TRUE) THEN
+    Fail(Cat3("pocls cannot rename an import, ", decl.name, "")); RETURN FALSE
+  END;
+  IF decl.span = NIL THEN Fail(Cat3("poc's index does not say where ", decl.name, " is")); RETURN FALSE END;
+  RETURN CheckParam(idx, decl)
+END Declared;
+
+PROCEDURE FamilyAcross(VAR target: PlsIndex.Target; fromPath: Rope; VAR family: FamilyMember): BOOLEAN;
+(* _family_across: target and, for a type-bound procedure, every one of
+   the project's that overrides it or that it overrides, directly or
+   not, each with the module that declares it, target first *)
+TYPE
+  Todo = POINTER TO RECORD t: PlsIndex.Target; from: Rope; via: PlsIndex.Decl; next: Todo END;
+VAR todo, item: Todo; last, fm: FamilyMember; path, overridden, module, name, oe: Rope;
+    idx, other: PlsIndex.Index; decl, d: PlsIndex.Decl; fam: PlsIndex.DeclList;
+    i, j, k: LONGINT; t, here: PlsIndex.Target; users: Ropes.PieceList;
+
+  PROCEDURE Push(VAR t: PlsIndex.Target; from: Rope; via: PlsIndex.Decl);
+  VAR n: Todo;
+  BEGIN NEW(n); n.t := t; n.from := from; n.via := via; n.next := todo; todo := n
+  END Push;
+
+BEGIN
+  family := NIL; last := NIL; todo := NIL;
+  Push(target, fromPath, NIL);
+  WHILE todo # NIL DO
+    item := todo; todo := todo.next;
+    IF ~InFamily(family, item.t) THEN
+      IF ~Declared(item.t, item.from, item.via, path, idx, decl) THEN RETURN FALSE END;
+      NEW(fm); fm.target := item.t; fm.path := path; fm.index := idx; fm.decl := decl; fm.next := NIL;
+      IF last = NIL THEN family := fm ELSE last.next := fm END;
+      last := fm;
+      IF decl.kind = "method" THEN
+        IF idx.format < 2 THEN
+          Fail(S("renaming a type-bound procedure needs a newer poc, whose index says what each overrides"));
+          RETURN FALSE
+        END;
+        PlsIndex.OverrideFamily(idx, decl, fam);
+        FOR i := 0 TO fam.n - 1 DO
+          d := fam.d[i];
+          IF PlsIndex.TargetOf(idx, d, t) THEN Push(t, path, decl) END;
+          oe := d.overridesExternal;
+          IF oe # NIL THEN
+            IF Ropes.EqualString(oe, "-") THEN
+              Fail(Ropes.AppendString(d.name,
+                " overrides a type-bound procedure whose record poc's index does not name"));
+              RETURN FALSE
+            END;
+            k := Ropes.IndexChar(oe, ".", 0);
+            IF k < 0 THEN module := oe; name := S("")
+            ELSE module := Ropes.Substring(oe, 0, k); name := Ropes.Substring(oe, k + 1, Ropes.Length(oe) - k - 1)
+            END;
+            PlsIndex.Ext(module, name, t); Push(t, path, decl)
+          END
+        END;
+        IF PlsIndex.TargetOf(idx, decl, here) & (here.kind = PlsIndex.ext) THEN
+          overridden := Ropes.Cat(Ropes.AppendChar(here.module, "."), here.name);
+          PlsPoc.UsersOf(project, path, users);
+          FOR j := 0 TO users.n - 1 DO
+            IF ~Ropes.Equal(users.items[j], path) THEN
+              other := ProjectIndex(users.items[j]);
+              IF other # NIL THEN
+                FOR i := 0 TO other.nd - 1 DO
+                  d := other.decls[i];
+                  IF (d.kind = "method") & (d.overridesExternal # NIL)
+                      & Ropes.Equal(d.overridesExternal, overridden)
+                      & PlsIndex.TargetOf(other, d, t) THEN
+                    Push(t, users.items[j], decl)
+                  END
+                END
+              END
+            END
+          END
+        END
+      END
+    END
+  END;
+  RETURN TRUE
+END FamilyAcross;
+
+PROCEDURE AddOnceTo(VAR l: Ropes.PieceList; r: Rope);
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO l.n - 1 DO IF Ropes.Equal(l.items[i], r) THEN RETURN END END;
+  Ropes.AppendPiece(l, r)
+END AddOnceTo;
+
+PROCEDURE InPieces(VAR l: Ropes.PieceList; r: Rope): BOOLEAN;
+VAR i: LONGINT;
+BEGIN
+  FOR i := 0 TO l.n - 1 DO IF Ropes.Equal(l.items[i], r) THEN RETURN TRUE END END;
+  RETURN FALSE
+END InPieces;
+
+PROCEDURE ProjectRename(doc: Document; args: Json.Object; new: Rope; VAR old: Rope;
+                        places: RopeTables.Table): BOOLEAN;
+(* _project_rename: old, the name, and in places (path -> Places) every
+   place in the project's modules that names what is at the position,
+   or a member of its override family; FALSE, having failed saying
+   why, when pocls will not rename it *)
+VAR ix, idx: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target; family, fm: FamilyMember;
+    first, d: PlsIndex.Decl; declaring, users, us, recModules, recNames: Ropes.PieceList;
+    i, k: LONGINT; members, has, clash: BOOLEAN; h: PlsScanner.Header; path, text, base, where: Rope;
+    tl: PlsScanner.TokenList; spans: Places; b: Ropes.Builder; v: Json.Value;
+BEGIN
+  IF doc = NIL THEN Fail(S("pocls does not have this document")); RETURN FALSE END;
+  IF ~project.hasIndex THEN
+    Fail(S("renaming needs a poc that writes a name index (-index)")); RETURN FALSE
+  END;
+  IF DocIndex(doc) = NIL THEN Fail(S("poc has no index of this text yet (does it parse?)")); RETURN FALSE END;
+  v := args.Get("position");
+  IF (v = NIL) OR ~(v IS Json.Object) THEN Fail(S("no position")); RETURN FALSE END;
+  e := EntryOf(doc, args, ix);
+  IF e = NIL THEN Fail(S("no name here")); RETURN FALSE END;
+  IF ~PlsIndex.TargetOf(ix, e, t) THEN Fail(S("not a name pocls can rename")); RETURN FALSE END;
+  IF ~CheckNewName(new) THEN RETURN FALSE END;
+  IF ~FamilyAcross(t, doc.path, family) THEN RETURN FALSE END;
+  first := family.decl; old := first.name;
+  IF Ropes.Equal(new, first.name) THEN RETURN TRUE END;
+  (* every module that can name a member of the family, by the modules
+     that declare them *)
+  Ropes.ClearList(declaring); Ropes.ClearList(users);
+  fm := family;
+  WHILE fm # NIL DO
+    AddOnceTo(declaring, fm.path);
+    AddOnceTo(users, fm.path);
+    IF fm.target.kind # PlsIndex.local THEN
+      PlsPoc.UsersOf(project, fm.path, us);
+      FOR i := 0 TO us.n - 1 DO AddOnceTo(users, us.items[i]) END
+    END;
+    fm := fm.next
+  END;
+  fm := family;
+  WHILE fm # NIL DO
+    IF ~CheckBase(fm.index, fm.decl, fm.path, new) THEN RETURN FALSE END;
+    fm := fm.next
+  END;
+  members := IsMemberKind(first.kind);
+  (* the records the family's members are declared in, by name *)
+  Ropes.ClearList(recModules); Ropes.ClearList(recNames);
+  fm := family;
+  WHILE fm # NIL DO
+    d := fm.decl;
+    IF IsMemberKind(d.kind) & ~Empty(d.record) & (Ropes.IndexChar(d.record, ".", 0) < 0) THEN
+      PlsScanner.ParseHeaderOf(PlsIndex.Tokens(fm.index), h);
+      Ropes.AppendPiece(recModules, h.name); Ropes.AppendPiece(recNames, d.record)
+    END;
+    fm := fm.next
+  END;
+  (* A module whose text has neither name can neither name the target
+     nor declare a member that would clash: it needs no index, and its
+     errors, if any, do not matter here. (A comment is not a token,
+     and a string's text has its quotes.) *)
+  FOR i := 0 TO users.n - 1 DO
+    path := users.items[i];
+    text := PlsPoc.TextOf(project, path);
+    has := TRUE;
+    IF text # NIL THEN
+      tl := PlsScanner.Tokenize(text); has := FALSE;
+      FOR k := 0 TO tl.n - 1 DO
+        IF Ropes.Equal(tl.t[k].text, first.name) OR members & Ropes.Equal(tl.t[k].text, new) THEN
+          has := TRUE
+        END
+      END
+    END;
+    IF has THEN
+      base := PlsPaths.Basename(path);
+      idx := ProjectIndex(path);
+      IF idx = NIL THEN Fail(Cat3("poc has no index of ", base, " (does it parse?)")); RETURN FALSE END;
+      IF idx.errors THEN
+        Fail(Ropes.Cat(Cat3("poc finds errors in ", base, ", which may name "),
+                       Ropes.AppendString(first.name, ": fix them first")));
+        RETURN FALSE
+      END;
+      spans := NewPlaces();
+      fm := family;
+      WHILE fm # NIL DO AddOccurrences(spans, idx, fm.target); fm := fm.next END;
+      IF InPieces(declaring, path) THEN
+        tl := PlsIndex.Tokens(idx);
+        FOR k := 0 TO tl.n - 1 DO
+          IF (tl.t[k].kind = PlsScanner.ident) & Ropes.Equal(tl.t[k].text, new) THEN
+            Fail(Ropes.Cat(Ropes.AppendString(new, " is already a name in "), base)); RETURN FALSE
+          END
+        END
+      ELSIF (spans.n > 0) & members THEN
+        (* other modules name it qualified, M.x, but a member as r.x *)
+        clash := FALSE;
+        FOR k := 0 TO idx.nd - 1 DO
+          IF IsMemberKind(idx.decls[k].kind) & Ropes.Equal(idx.decls[k].name, new) THEN clash := TRUE END
+        END;
+        IF clash THEN
+          Fail(Ropes.Cat(Ropes.AppendString(new, " is already a field or type-bound procedure in "), base));
+          RETURN FALSE
+        END
+      ELSIF members THEN
+        (* a module that extends the record without naming the target *)
+        where := Extending(idx, path, new, recModules, recNames);
+        IF where # NIL THEN
+          Ropes.StartBuilder(b);
+          Ropes.PutRope(b, new); Ropes.PutString(b, " is already a field or type-bound procedure of ");
+          Ropes.PutRope(b, where); Ropes.PutString(b, " in "); Ropes.PutRope(b, base);
+          Ropes.PutString(b, ", which extends "); Ropes.PutRope(b, first.name);
+          Ropes.PutString(b, "'s record");
+          Fail(Ropes.Built(b));
+          RETURN FALSE
+        END
+      END;
+      IF spans.n > 0 THEN RopeTables.Put(places, path, spans) END
+    END
+  END;
+  RETURN TRUE
+END ProjectRename;
+
+PROCEDURE WorkspaceEdit(places: RopeTables.Table; VAR paths: Ropes.PieceList; new, label: Rope): Json.Object;
+(* _workspace_edit: the edit putting new at places, as the client takes
+   one: each module's edits under its version when it is open, and to
+   be confirmed when the client can ask *)
+VAR editCaps, changes, edit, td, c, annotations, a: Json.Object; documentChanges, edits: Json.Array;
+    withDocumentChanges, annotate: BOOLEAN; i: LONGINT; path, uri: Rope; doc: Document;
+    p: RopeTables.Entry;
+BEGIN
+  editCaps := ObjectField(ObjectField(clientCaps, "workspace"), "workspaceEdit");
+  withDocumentChanges := Truthy(Field(editCaps, "documentChanges"));
+  annotate := withDocumentChanges & editCaps.Has("changeAnnotationSupport");
+  changes := Json.NewObject(); documentChanges := Json.NewArray();
+  FOR i := 0 TO paths.n - 1 DO
+    path := paths.items[i];
+    p := RopeTables.Find(places, path);
+    edits := PlaceEdits(LinesOf(path), p(Places), new, annotate);
+    uri := UriOf(path);
+    doc := DocumentOf(uri);
+    changes.Set(uri, edits);
+    td := Json.NewObject(); td.PutRope("uri", uri);
+    IF doc # NIL THEN td.PutInt("version", doc.version) ELSE td.PutNull("version") END;
+    c := Json.NewObject(); c.Put("textDocument", td); c.Put("edits", edits);
+    documentChanges.Append(c)
+  END;
+  edit := Json.NewObject();
+  IF ~withDocumentChanges THEN edit.Put("changes", changes); RETURN edit END;
+  edit.Put("documentChanges", documentChanges);
+  IF annotate THEN
+    a := Json.NewObject();
+    a.PutRope("label", label); a.PutBool("needsConfirmation", TRUE);
+    a.PutStr("description", "every module of the project that names it; code outside the project is not seen");
+    annotations := Json.NewObject(); annotations.Put(RenameAcross, a);
+    edit.Put("changeAnnotations", annotations)
+  END;
+  RETURN edit
+END WorkspaceEdit;
+
+PROCEDURE RenameAcrossProject(args: Json.Object): Json.Value;
+(* _rename_across_project: renames a name in every module of the project
+   that names it: with "preview" true, answers what would change, {name,
+   newName, modules: [{uri, path, count}], places, edit}, and changes
+   nothing; otherwise sends the edit by workspace/applyEdit and answers
+   the same, without the edit. "expect", the number of places a preview
+   gave, refuses the edit if there are now more or fewer. *)
+VAR doc: Document; new, old, path, label: Rope; places: RopeTables.Table; paths: Ropes.PieceList;
+    e: RopeTables.Entry; modules: Json.Array; m, summary, edit, p: Json.Object; i, total: LONGINT;
+    b: Ropes.Builder; v: Json.Value; expect: LONGREAL;
+BEGIN
+  doc := DocumentOf(StringField(ObjectField(args, "textDocument"), "uri"));
+  new := StringField(args, "newName");
+  IF new = NIL THEN new := S("") END;
+  places := RopeTables.New(NIL); old := NIL;
+  IF ~ProjectRename(doc, args, new, old, places) THEN RETURN NIL END;
+  Ropes.ClearList(paths);
+  e := RopeTables.First(places);
+  WHILE e # NIL DO Ropes.AppendPiece(paths, e.key); e := RopeTables.Next(e) END;
+  Ropes.SortList(paths, Less);
+  modules := Json.NewArray(); total := 0;
+  FOR i := 0 TO paths.n - 1 DO
+    path := paths.items[i];
+    e := RopeTables.Find(places, path);
+    m := Json.NewObject();
+    m.PutRope("uri", UriOf(path)); m.PutRope("path", path); m.PutInt("count", e(Places).n);
+    INC(total, e(Places).n);
+    modules.Append(m)
+  END;
+  summary := Json.NewObject();
+  summary.PutRope("name", old); summary.PutRope("newName", new);
+  summary.Put("modules", modules); summary.PutInt("places", total);
+  Ropes.StartBuilder(b);
+  Ropes.PutString(b, "Rename "); Ropes.PutRope(b, old); Ropes.PutString(b, " to "); Ropes.PutRope(b, new);
+  Ropes.PutString(b, ": "); Ropes.PutRope(b, Ropes.FromInt(total)); Ropes.PutString(b, " place");
+  IF total # 1 THEN Ropes.PutChar(b, "s") END;
+  Ropes.PutString(b, " in "); Ropes.PutRope(b, Ropes.FromInt(paths.n)); Ropes.PutString(b, " module");
+  IF paths.n # 1 THEN Ropes.PutChar(b, "s") END;
+  label := Ropes.Built(b);
+  edit := NIL;
+  IF paths.n > 0 THEN edit := WorkspaceEdit(places, paths, new, label) END;
+  IF Truthy(args.Get("preview")) THEN summary.Put("edit", edit); RETURN summary END;
+  v := args.Get("expect");
+  IF (v # NIL) & ~(v IS Json.Null) THEN
+    expect := NumberOf(v, -1);
+    IF expect # total THEN
+      Ropes.StartBuilder(b);
+      Ropes.PutString(b, "the project changed: "); Ropes.PutRope(b, old);
+      Ropes.PutString(b, " is now named in "); Ropes.PutRope(b, Ropes.FromInt(total));
+      Ropes.PutString(b, " places, not "); Ropes.PutRope(b, Ropes.FromInt(ENTIER(expect)));
+      Ropes.PutString(b, "; try again");
+      Fail(Ropes.Built(b));
+      RETURN NIL
+    END
+  END;
+  IF edit # NIL THEN
+    IF ~Truthy(Field(ObjectField(clientCaps, "workspace"), "applyEdit")) THEN
+      Fail(S("the editor does not take edits from pocls (applyEdit)")); RETURN NIL
+    END;
+    p := Json.NewObject(); p.PutRope("label", label); p.Put("edit", edit);
+    Request("workspace/applyEdit", p)
+  END;
+  RETURN summary
+END RenameAcrossProject;
+
+PROCEDURE OnExecuteCommand(params: Json.Value): Json.Value;
+VAR p: Json.Object; command: Rope; v, arg: Json.Value; ok: BOOLEAN;
+BEGIN
+  p := AsObject(params);
+  command := StringField(p, "command");
+  IF command = NIL THEN command := S("None") END;
+  IF Ropes.EqualString(command, RenameAcross) THEN
+    v := Field(p, "arguments"); ok := FALSE; arg := NIL;
+    IF (v # NIL) & (v IS Json.Array) & (v(Json.Array).length = 1) THEN
+      arg := v(Json.Array).Item(0);
+      ok := (arg # NIL) & (arg IS Json.Object)
+    END;
+    IF ~ok THEN
+      Fail(Ropes.AppendString(command, " takes one argument: the document, the position and the new name"));
+      RETURN NIL
+    END;
+    RETURN RenameAcrossProject(arg(Json.Object))
+  END;
+  Fail(Cat3("no command ", command, ""));
+  RETURN NIL
+END OnExecuteCommand;
+
+(* -- workspace symbols *)
+
+PROCEDURE ReceiverType(heading: Rope): Rope;
+(* _receiver_type: the receiver's type in a type-bound procedure's
+   heading as the outline gives it, PROCEDURE (VAR r: T) P..., or
+   PROCEDURE (p: P) ...; NIL if none *)
+VAR i, n: LONGINT; found: Rope;
+
+  PROCEDURE Blanks(VAR j: LONGINT);
+  BEGIN WHILE (j < n) & IsBlank(Ropes.Fetch(heading, j)) DO INC(j) END
+  END Blanks;
+
+  PROCEDURE Word(VAR j: LONGINT): BOOLEAN;
+  VAR k: LONGINT;
+  BEGIN
+    k := j;
+    WHILE (j < n) & IsIdentChar(Ropes.Fetch(heading, j)) DO INC(j) END;
+    RETURN j > k
+  END Word;
+
+  PROCEDURE Try(j: LONGINT; skipVar: BOOLEAN): Rope;
+  VAR k: LONGINT;
+  BEGIN
+    Blanks(j);
+    IF skipVar THEN
+      IF (j + 3 < n) & (Ropes.Fetch(heading, j) = "V") & (Ropes.Fetch(heading, j + 1) = "A")
+          & (Ropes.Fetch(heading, j + 2) = "R") & IsBlank(Ropes.Fetch(heading, j + 3)) THEN
+        INC(j, 3); Blanks(j)
+      ELSE RETURN NIL
+      END
+    END;
+    IF ~Word(j) THEN RETURN NIL END;
+    Blanks(j);
+    IF (j >= n) OR (Ropes.Fetch(heading, j) # ":") THEN RETURN NIL END;
+    INC(j); Blanks(j);
+    k := j;
+    IF ~Word(j) THEN RETURN NIL END;
+    found := Ropes.Substring(heading, k, j - k);
+    Blanks(j);
+    IF (j >= n) OR (Ropes.Fetch(heading, j) # ")") THEN RETURN NIL END;
+    RETURN found
+  END Try;
+
+BEGIN
+  IF heading = NIL THEN RETURN NIL END;
+  n := Ropes.Length(heading);
+  FOR i := 0 TO n - 1 DO
+    IF Ropes.Fetch(heading, i) = "(" THEN
+      found := Try(i + 1, TRUE);
+      IF found # NIL THEN RETURN found END;
+      found := Try(i + 1, FALSE);
+      IF found # NIL THEN RETURN found END
+    END
+  END;
+  RETURN NIL
+END ReceiverType;
+
+PROCEDURE Info(lines: Ropes.Pieces; uri, name: Rope; kind: LONGINT; l1, c1, l2, c2: LONGINT;
+               container: Rope): Json.Object;
+VAR out, location: Json.Object;
+BEGIN
+  out := Json.NewObject();
+  out.PutRope("name", name); out.PutInt("kind", kind);
+  location := Json.NewObject();
+  location.PutRope("uri", uri); location.Put("range", Range(lines, l1, c1, l2, c2));
+  out.Put("location", location);
+  IF ~Empty(container) THEN out.PutRope("containerName", container) END;
+  RETURN out
+END Info;
+
+PROCEDURE InnerSymbols(symbol: PlsScanner.Symbol; container: Rope; lines: Ropes.Pieces; uri: Rope;
+                       symbols: Json.Array);
+(* _inner_symbols: each field under symbol in the scanner's outline, and
+   each procedure, constant and type declared in a procedure there: what
+   InnerDeclarations gives from an index, for a text that has none *)
+VAR c: PlsScanner.Symbol; inProcedure: BOOLEAN;
+BEGIN
+  inProcedure := (symbol.kind = PlsScanner.functionKind) OR (symbol.kind = PlsScanner.methodKind);
+  c := symbol.children;
+  WHILE c # NIL DO
+    IF (c.kind = PlsScanner.fieldKind) OR (c.kind # PlsScanner.variableKind) & inProcedure THEN
+      symbols.Append(Info(lines, uri, c.name, c.kind, c.nameStart.line, c.nameStart.col,
+                          c.nameEnd.line, c.nameEnd.col, container))
+    END;
+    InnerSymbols(c, Ropes.Cat(Ropes.AppendChar(container, "."), c.name), lines, uri, symbols);
+    c := c.next
+  END
+END InnerSymbols;
+
+PROCEDURE OutlineSymbols(path: Rope): Json.Array;
+(* _outline_symbols: SymbolInformation for the module at path and what it
+   declares at its top level, by the scanner; its fields too, and the
+   procedures, constants and types declared in procedures, from its
+   index when poc has checked this text, else by the scanner. Kept
+   while its text, and whether it has an index, are the same; a module
+   that is not open is read again only when its file's stamp has
+   changed. *)
+VAR e: RopeTables.Entry; kept: Outlined; hasStamp: BOOLEAN; stamp: PlsFiles.Stamp; text, uri, container,
+    receiver: Rope; ix: PlsIndex.Index; symbols: Json.Array; tl: PlsScanner.TokenList;
+    module, s: PlsScanner.Symbol; lines: Ropes.Pieces; inners: PlsSymbols.Inners; k: LONGINT;
+    d: PlsIndex.Decl;
+BEGIN
+  e := RopeTables.Find(outlines, path);
+  kept := NIL;
+  IF e # NIL THEN kept := e(Outlined) END;
+  hasStamp := FALSE;
+  IF IsOpen(path) THEN text := PlsPoc.TextOf(project, path)
+  ELSE
+    hasStamp := PlsFiles.GetStamp(path, stamp);
+    IF hasStamp & (kept # NIL) & kept.hasStamp & PlsFiles.SameStamp(kept.stamp, stamp) THEN text := kept.text
+    ELSE text := PlsPoc.TextOf(project, path)
+    END
+  END;
+  IF text = NIL THEN RETURN Json.NewArray() END;
+  ix := PlsPoc.IndexOf(project, path, text);
+  IF (kept # NIL) & Ropes.Equal(kept.text, text) & (kept.index = ix) THEN
+    kept.hasStamp := hasStamp; kept.stamp := stamp;
+    RETURN kept.symbols
+  END;
+  symbols := Json.NewArray();
+  tl := PlsScanner.Tokenize(text);
+  module := PlsScanner.Outline(tl);
+  IF module # NIL THEN
+    lines := PlsPositions.SplitLines(text);
+    uri := UriOf(path);
+    symbols.Append(Info(lines, uri, module.name, module.kind, module.nameStart.line, module.nameStart.col,
+                        module.nameEnd.line, module.nameEnd.col, NIL));
+    s := module.children;
+    WHILE s # NIL DO
+      container := module.name;
+      IF s.kind = PlsScanner.methodKind THEN
+        receiver := ReceiverType(s.detail);
+        IF receiver # NIL THEN container := Ropes.Cat(Ropes.AppendChar(container, "."), receiver) END
+      END;
+      symbols.Append(Info(lines, uri, s.name, s.kind, s.nameStart.line, s.nameStart.col,
+                          s.nameEnd.line, s.nameEnd.col, container));
+      s := s.next
+    END;
+    IF ix # NIL THEN
+      PlsSymbols.InnerDeclarations(ix, module.name, inners);
+      FOR k := 0 TO inners.n - 1 DO
+        d := inners.i[k].decl;
+        symbols.Append(Info(lines, uri, d.name, inners.i[k].kind, d.span.line, d.span.start,
+                            d.span.line, d.span.end, inners.i[k].container))
+      END
+    ELSE
+      PlsScanner.AddFields(module, tl);
+      s := module.children;
+      WHILE s # NIL DO
+        InnerSymbols(s, Ropes.Cat(Ropes.AppendChar(module.name, "."), s.name), lines, uri, symbols);
+        s := s.next
+      END
+    END
+  END;
+  IF kept = NIL THEN NEW(kept); RopeTables.Put(outlines, path, kept) END;
+  kept.text := text; kept.index := ix; kept.symbols := symbols;
+  kept.hasStamp := hasStamp; kept.stamp := stamp;
+  RETURN symbols
+END OutlineSymbols;
+
+PROCEDURE OnWorkspaceSymbol(params: Json.Value): Json.Value;
+(* The declarations of the project's modules at their top level, by the
+   scanner, so a query never waits on poc and a module that does not
+   parse has them too, with records' fields and what procedures declare
+   (OutlineSymbols), those whose name matches the query (its letters in
+   order, any case) *)
+VAR found, syms: Json.Array; query: Rope; paths, gone: Ropes.PieceList; i, j: LONGINT;
+    s: Json.Object; e: RopeTables.Entry;
+BEGIN
+  found := Json.NewArray();
+  IF project = NIL THEN RETURN found END;
+  query := StringField(AsObject(params), "query");
+  IF query = NIL THEN query := S("") END;
+  query := Ropes.LowercaseAscii(query);
+  PlsPoc.Sources(project, paths);
+  FOR i := 0 TO paths.n - 1 DO
+    syms := OutlineSymbols(paths.items[i]);
+    FOR j := 0 TO syms.length - 1 DO
+      s := AsObject(syms.Item(j));
+      IF Matches(query, Ropes.LowercaseAscii(StringField(s, "name"))) THEN found.Append(s) END
+    END
+  END;
+  Ropes.ClearList(gone);
+  e := RopeTables.First(outlines);
+  WHILE e # NIL DO
+    IF ~InPieces(paths, e.key) THEN Ropes.AppendPiece(gone, e.key) END;
+    e := RopeTables.Next(e)
+  END;
+  FOR i := 0 TO gone.n - 1 DO IF RopeTables.Delete(outlines, gone.items[i]) THEN END END;
+  RETURN found
+END OnWorkspaceSymbol;
+
+(* -- indexing while idle, and files changed on disk *)
+
+PROCEDURE Warming(): BOOLEAN;
+(* _warming: whether there is indexing to do while idle *)
+BEGIN
+  RETURN backgroundIndex & initialized & ~shutdownRequested & (project # NIL) & project.hasIndex
+    & (warmNeeded OR (warmQueue.n > 0))
+END Warming;
+
+PROCEDURE WarmStep;
+(* warm_step: one step of indexing while idle: listing the project's
+   modules not open whose index is not of their text, or indexing one of
+   them, one check; a message is read between steps *)
+VAR all, rest: Ropes.PieceList; i: LONGINT; text, path: Rope; started: HUGEINT; found: PlsIndex.Index;
+    b: Ropes.Builder;
+BEGIN
+  IF warmNeeded THEN
+    warmNeeded := FALSE;
+    PlsPoc.Sources(project, all);
+    Ropes.ClearList(warmQueue);
+    FOR i := 0 TO all.n - 1 DO
+      IF ~IsOpen(all.items[i]) THEN   (* checked as the documents are, even with no index *)
+        text := PlsPoc.TextOf(project, all.items[i]);
+        IF (text # NIL) & (PlsPoc.IndexOf(project, all.items[i], text) = NIL) THEN
+          Ropes.AppendPiece(warmQueue, all.items[i])
+        END
+      END
+    END;
+    IF warmQueue.n > 0 THEN
+      Ropes.StartBuilder(b);
+      Ropes.PutString(b, "indexing "); Ropes.PutRope(b, Ropes.FromInt(warmQueue.n));
+      Ropes.PutString(b, " module(s) while idle");
+      PlsLog.Log(Ropes.Built(b))
+    END;
+    RETURN
+  END;
+  (* A module opened since was taken off: opening one lists them again. *)
+  path := warmQueue.items[0];
+  Ropes.ClearList(rest);
+  FOR i := 1 TO warmQueue.n - 1 DO Ropes.AppendPiece(rest, warmQueue.items[i]) END;
+  warmQueue := rest;
+  started := Clocks.Monotonic();
+  found := PlsPoc.IndexFor(project, path);
+  IF StopRequests.Latest() # StopRequests.none THEN RETURN END;
+  Ropes.StartBuilder(b);
+  Ropes.PutString(b, "indexed "); Ropes.PutRope(b, path); Ropes.PutString(b, " while idle in ");
+  Ropes.PutRope(b, PlsLog.Seconds(Clocks.Monotonic() - started)); Ropes.PutString(b, " s");
+  IF found = NIL THEN Ropes.PutString(b, " (no index)") END;
+  PlsLog.Log(Ropes.Built(b))
+END WarmStep;
+
+PROCEDURE OnDidChangeWatchedFiles(params: Json.Value): Json.Value;
+(* A source changed on disk: one that is not open is indexed again while
+   idle, and the open modules are checked again, as they may import it. *)
+VAR v: Json.Value; changes: Json.Array; i: LONGINT; uri, path: Rope; changed: BOOLEAN;
+BEGIN
+  IF project = NIL THEN RETURN NIL END;
+  v := Field(AsObject(params), "changes");
+  changed := FALSE;
+  IF (v # NIL) & (v IS Json.Array) THEN
+    changes := v(Json.Array);
+    FOR i := 0 TO changes.length - 1 DO
+      uri := StringField(AsObject(changes.Item(i)), "uri");
+      IF (uri # NIL) & PlsUris.ToPath(uri, path) & PlsPoc.IsSource(path) & ~IsOpen(path) THEN
+        PlsPoc.ForgetIndex(project, path);   (* never of the new text (or none): memory *)
+        changed := TRUE
+      END
+    END
+  END;
+  IF changed THEN warmNeeded := TRUE; Schedule(NIL, FALSE, FALSE) END;
+  RETURN NIL
+END OnDidChangeWatchedFiles;
+
 PROCEDURE On(method: ARRAY OF CHAR; h: Handler);
 VAR e: HandlerEntry;
 BEGIN NEW(e); e.handler := h; RopeTables.Put(handlers, Ropes.FromString(method), e)
@@ -1727,10 +3079,13 @@ BEGIN
   isRequest := m.Has("id");
   id := m.Get("id");
   IF method = NIL THEN   (* an answer to a request of ours *)
-    IF m.Has("error") THEN
+    answer := AsObject(m.Get("result"));
+    IF m.Has("error") OR (answer # NIL) & answer.Has("applied") & ~Truthy(answer.Get("applied")) THEN
       Ropes.StartBuilder(b); Ropes.PutString(b, "request ");
       Ropes.PutRope(b, Json.ToRope(id)); Ropes.PutString(b, ": ");
-      Ropes.PutRope(b, Json.ToRope(m.Get("error")));
+      IF m.Has("error") THEN Ropes.PutRope(b, Json.ToRope(m.Get("error")))
+      ELSE Ropes.PutRope(b, Json.ToRope(answer))
+      END;
       PlsLog.Log(Ropes.Built(b))
     END;
     RETURN
@@ -1749,12 +3104,14 @@ BEGIN
     END;
     RETURN
   END;
-  bad := FALSE; badMessage := NIL;
+  bad := FALSE; badMessage := NIL; failed := FALSE; failMessage := NIL;
   result := e(HandlerEntry).handler(params);
   IF bad THEN
     IF isRequest THEN SendError(id, InvalidParams, badMessage)
     ELSE PlsLog.Log(Ropes.Cat(Ropes.AppendString(method, ": "), badMessage))
     END
+  ELSIF failed THEN
+    IF isRequest THEN SendError(id, RequestFailed, failMessage) END
   ELSIF isRequest THEN
     answer := Json.NewObject(); answer.Put("id", id);
     IF result = NIL THEN result := Json.NewNull() END;
@@ -1773,6 +3130,7 @@ BEGIN
       wait := (deadline - Clocks.Monotonic()) DIV 1000000;
       IF wait < 0 THEN wait := 0 END;
       IF wait > Slice THEN wait := Slice END
+    ELSIF Warming() THEN wait := 0   (* a message first, if one is waiting *)
     ELSE wait := Slice
     END;
     outcome := PlsRpc.Read(SHORT(wait), v);
@@ -1795,6 +3153,8 @@ BEGIN
     IF hasDeadline & ((outcome # PlsRpc.message) OR (Clocks.Monotonic() >= deadline + MaxDelay))
         & (Clocks.Monotonic() >= deadline) THEN
       RunChecks
+    ELSIF ~hasDeadline & (outcome # PlsRpc.message) & Warming() THEN
+      WarmStep
     END
   END
 END Run;
@@ -1819,11 +3179,21 @@ BEGIN
   On("textDocument/definition", OnDefinition);
   On("textDocument/completion", OnCompletion);
   On("textDocument/signatureHelp", OnSignatureHelp);
+  On("textDocument/references", OnReferences);
+  On("textDocument/documentHighlight", OnDocumentHighlight);
+  On("textDocument/prepareRename", OnPrepareRename);
+  On("textDocument/rename", OnRename);
+  On("workspace/executeCommand", OnExecuteCommand);
+  On("workspace/symbol", OnWorkspaceSymbol);
+  On("workspace/didChangeWatchedFiles", OnDidChangeWatchedFiles);
   InitHeadings;
   documents := NIL; encoding := PlsPositions.utf16; root := NIL;
   initOptions := NIL; clientSettings := NIL; debounceMs := 300; cacheRoot := NIL;
   project := NIL; initialized := FALSE; shutdownRequested := FALSE;
   Ropes.ClearList(pending); hasDeadline := FALSE;
   published := RopeTables.New(NIL); warned := RopeTables.New(NIL);
-  bad := FALSE
+  bad := FALSE;
+  failed := FALSE; failMessage := NIL; clientCaps := NIL; requestsSent := 0;
+  outlines := RopeTables.New(NIL);
+  backgroundIndex := TRUE; warmNeeded := FALSE; Ropes.ClearList(warmQueue); watching := NIL
 END PlsServer.

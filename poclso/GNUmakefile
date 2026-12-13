@@ -51,7 +51,9 @@ INTERFACE_MODULES := Files Out In Strings Math SYSTEM Texts DVIDEF \
 # The end-to-end tests poclso passes, added to as each phase of D4 is
 # done (PLAN.md).  D4.4: diagnostics and the scratch directory; D4.5:
 # the interface cache; D4.6: hover, definition, outline, completion and
-# signature help by the scanner (and D4.5a's, which waited for them).
+# signature help by the scanner (and D4.5a's, which waited for them);
+# D4.7: the name index and what it serves (and D4.7a's).  Left for
+# D4.8a: test_everything and test_killed_and_stale.
 SERVER_TESTS := Scratch EndToEnd.test_only_what_changed EndToEnd.test_strict \
   EndToEnd.test_many_opens EndToEnd.test_no_watched_files \
   EndToEnd.test_restart \
@@ -60,7 +62,14 @@ SERVER_TESTS := Scratch EndToEnd.test_only_what_changed EndToEnd.test_strict \
   EndToEnd.test_completion EndToEnd.test_completion_import \
   EndToEnd.test_completion_filtered EndToEnd.test_library_interface \
   EndToEnd.test_stray_interface EndToEnd.test_hover_tries_again \
-  EndToEnd.test_library_module
+  EndToEnd.test_library_module \
+  EndToEnd.test_project EndToEnd.test_hover_record EndToEnd.test_members \
+  EndToEnd.test_index EndToEnd.test_definition_member_indexed \
+  EndToEnd.test_hover_external_indexed EndToEnd.test_background_index \
+  EndToEnd.test_background_index_open EndToEnd.test_no_background_index \
+  EndToEnd.test_watched_files EndToEnd.test_workspace_symbols \
+  EndToEnd.test_workspace_symbols_kept EndToEnd.test_rename_imported_base \
+  EndToEnd.test_rename_extended_elsewhere EndToEnd.test_rename_across_project
 
 .PHONY: all check check-unit check-all install uninstall clean
 

@@ -1275,7 +1275,17 @@ and rename.
 
 #### Phase D4.7: the name index and what it serves
 
-Open. About 1,500 lines. `PlsIndex` (`index.py`) reads `poc -check
+Done (2026-12-12). About 3,300 lines: `PlsIndex` 690 (and
+`IndexTest` 530), `PlsSymbols` 220 (`InnerDeclarations`, the outline's
+fields and ends by the index; `SymbolsTest`), 190 more in `PlsPoc` (the
+index of each module, kept and forgotten as pocls keeps it), 1,400 more
+in `PlsServer`. Every test listed passes and is in `SERVER_TESTS`, and
+the whole of `test_server.py` passes against poclso with poc 0.20.0
+(33 tests, one skipped: `test_no_background_index`, for a poc without
+`-index`) and with 0.19.0, built from its tag (12 skipped, those that
+need the index). The plan was:
+
+About 1,500 lines. `PlsIndex` (`index.py`) reads `poc -check
 -index`, with a binary search over `(line, column)` packed into one
 integer. `test_index.py` is ported. Then references, document
 highlights, prepare-rename and rename (within a module, across the
@@ -1290,7 +1300,9 @@ file passes with poc 0.19.0 (no `-index`) as well.
 
 ##### D4.7a. The tests D4.5 and D4.6 leave for the index
 
-Open. Add each to `SERVER_TESTS` once it passes: `test_project` asks for
+Done (2026-12-12): the three pass and are in `SERVER_TESTS`; hover and
+definition go through the index first, then the scanner, as pocls's do.
+It was: Add each to `SERVER_TESTS` once it passes: `test_project` asks for
 references; `test_hover_record` for hover by the index; `test_members`
 for definition of a field by the index (`t.a`), documentHighlight and
 rename. The parts of hover and definition that go through the index
@@ -1305,7 +1317,9 @@ Open.
 ##### D4.8a. The whole suite, everywhere
 
 Open. All of `test_server.py` passes under `POCLS_TEST_SERVER`, with
-poc 0.20.0 and with 0.19.0. That holds on Linux and on the three BSDs
+poc 0.20.0 and with 0.19.0. On Linux it already does at D4.7
+(`test_everything` and `test_killed_and_stale` too, which are not yet
+in `SERVER_TESTS`). That holds on Linux and on the three BSDs
 pounix supports, and on konrad, where the user also runs pocls.
 
 ##### D4.8b. Transcripts and measurements

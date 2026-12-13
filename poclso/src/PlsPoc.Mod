@@ -14,10 +14,16 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    summarize_interface, declaration_in_interface and
    declaration_position.
 
-   Not yet (D4.7): -index. Texts are bytes, never decoded. *)
+   From poc.py at 8b9110c (D4.7): _has_index, the -index of check and
+   the indexes it keeps, index_of, sources, module_key, users_of and
+   index_for. A module's key, which module_key gives and users_of
+   takes, is its source's absolute path, or "library:M" or "none:M":
+   a path starts with "/", so the three cannot be confused.
+
+   Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
-  PlsSha256, PlsPaths, PlsFiles, PlsRun, PlsScanner, PlsPositions;
+  PlsSha256, PlsPaths, PlsFiles, PlsRun, PlsScanner, PlsPositions, PlsIndex;
 
 TYPE
   Rope = Ropes.Rope;
@@ -70,6 +76,7 @@ TYPE
   KeyEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: Rope END;
   BoolEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: BOOLEAN END;
   JsonEntry = POINTER TO RECORD (RopeTables.EntryDesc) value: Json.Value END;
+  IndexEntry = POINTER TO RECORD (RopeTables.EntryDesc) index: PlsIndex.Index END;
 
   (* importable's: a module, and where: a library's directory, a source,
      or an interface on the import path *)
@@ -87,7 +94,9 @@ TYPE
     modulesDirty: BOOLEAN;
     interfaceCache: RopeTables.Table;  (* _hash(path, text, sym) -> BoolEntry *)
     showCache: RopeTables.Table;       (* module, fromDir, the .sym's hash -> TextEntry *)
-    libraryDirs*: Ropes.PieceList
+    libraryDirs*: Ropes.PieceList;
+    hasIndex-: BOOLEAN;                (* this poc writes a name index (-check -index) *)
+    indexes: RopeTables.Table          (* path -> the IndexEntry of its last check that gave one *)
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
@@ -613,6 +622,30 @@ BEGIN
   END
 END SaveModules;
 
+PROCEDURE HasIndex(p: Project): BOOLEAN;
+(* _has_index: whether this poc writes a name index: a line of poc -help
+   that is -index, after blanks, as ^\s*-index\b finds it *)
+VAR command: Ropes.PieceList; run: PlsRun.Result; said: Rope; i, n: LONGINT; c: CHAR;
+BEGIN
+  Ropes.ClearList(command);
+  Ropes.AppendPiece(command, p.settings.poc); Ropes.AppendPiece(command, Ropes.FromString("-help"));
+  PlsRun.Run(command.items, command.n, p.emptyDir, p.settings.timeoutMs, run);
+  IF run.outcome # PlsRun.ended THEN RETURN FALSE END;
+  said := Ropes.Cat(run.out, run.err);
+  n := Ropes.Length(said); i := 0;
+  WHILE i < n DO
+    WHILE (i < n) & IsSpace(Ropes.Fetch(said, i)) DO INC(i) END;
+    IF Ropes.MatchAt(said, i, "-index") THEN
+      IF i + 6 >= n THEN RETURN TRUE END;
+      c := Ropes.Fetch(said, i + 6);
+      IF ~IsWordChar(c) THEN RETURN TRUE END
+    END;
+    i := Ropes.IndexChar(said, 0AX, i);
+    IF i < 0 THEN i := n ELSE INC(i) END
+  END;
+  RETURN FALSE
+END HasIndex;
+
 PROCEDURE Configure(p: Project);
 VAR h: Hasher; i: LONGINT; tag: Rope;
 BEGIN
@@ -635,6 +668,8 @@ BEGIN
   p.showCache := RopeTables.New(NIL);
   p.checked := RopeTables.New(NIL);
   LibraryDirs(p);
+  p.hasIndex := HasIndex(p);
+  p.indexes := RopeTables.New(NIL);
   LoadModules(p)
 END Configure;
 
@@ -668,7 +703,8 @@ PROCEDURE ClearOpenTexts*(p: Project);
 BEGIN RopeTables.Clear(p.openTexts)
 END ClearOpenTexts;
 
-PROCEDURE EnvImportPath(VAR l: Ropes.PieceList);
+PROCEDURE EnvImportPath*(VAR l: Ropes.PieceList);
+(* env_import_path: POC_IMPORT_PATH's directories *)
 VAR env: Rope; parts: Ropes.Pieces; i: LONGINT;
 BEGIN
   Ropes.ClearList(l);
@@ -728,7 +764,7 @@ BEGIN
   RETURN NIL
 END Locate;
 
-PROCEDURE IsSource(name: Rope): BOOLEAN;
+PROCEDURE IsSource*(name: Rope): BOOLEAN;
 BEGIN
   RETURN Ropes.EqualString(PlsPaths.Ext(name), ".Mod") OR Ropes.EqualString(PlsPaths.Ext(name), ".mod")
 END IsSource;
@@ -1060,6 +1096,7 @@ PROCEDURE Check*(p: Project; path: Rope; VAR r: Result);
 VAR text, copy, cwd, key, hash, message: Rope; read: RopeTables.Table;
     chain, done, modules, args: Ropes.PieceList; e: RopeTables.Entry; k: KeyEntry;
     s: Hasher; i: LONGINT; run: PlsRun.Result; f: FileDiagnostics; d: Diagnostic;
+    found: PlsIndex.Index; ie: IndexEntry;
 BEGIN
   InitResult(r);
   text := TextOf(p, path);
@@ -1091,6 +1128,7 @@ BEGIN
   Ropes.ClearList(args);
   IF p.settings.strict THEN Ropes.AppendPiece(args, Ropes.FromString("-strict")) END;
   Ropes.AppendPiece(args, Ropes.FromString("-check"));
+  IF p.hasIndex THEN Ropes.AppendPiece(args, Ropes.FromString("-index")) END;
   Ropes.AppendPiece(args, PlsPaths.Basename(copy));
   IF ~Run(p, args, cwd, run, r) THEN RETURN END;
   f := FilesOf(r, path);
@@ -1104,9 +1142,150 @@ BEGIN
     d.message := Ropes.Cat(Ropes.FromString("poc failed: "), message);
     Add(f, d)
   ELSE
-    NEW(k); k.value := key; RopeTables.Put(p.checked, path, k)
+    NEW(k); k.value := key; RopeTables.Put(p.checked, path, k);
+    IF p.hasIndex THEN found := PlsIndex.Parse(run.out, text, path) ELSE found := NIL END;
+    IF found # NIL THEN
+      d := f.first;
+      WHILE (d # NIL) & ~Ropes.EqualString(d.severity, "error") DO d := d.next END;
+      found.errors := d # NIL;
+      NEW(ie); ie.index := found; RopeTables.Put(p.indexes, path, ie)
+    END
   END
 END Check;
+
+PROCEDURE IndexOf*(p: Project; path, text: Rope): PlsIndex.Index;
+(* index_of: the name index of path's last check, if it was made from text *)
+VAR e: RopeTables.Entry; ix: PlsIndex.Index;
+BEGIN
+  e := RopeTables.Find(p.indexes, path);
+  IF e = NIL THEN RETURN NIL END;
+  ix := e(IndexEntry).index;
+  IF (ix.text = text) OR Ropes.Equal(ix.text, text) THEN RETURN ix END;
+  RETURN NIL
+END IndexOf;
+
+PROCEDURE StoredIndex*(p: Project; path: Rope): PlsIndex.Index;
+(* indexes.get(path): the name index of path's last check, of whatever text *)
+VAR e: RopeTables.Entry;
+BEGIN
+  e := RopeTables.Find(p.indexes, path);
+  IF e = NIL THEN RETURN NIL END;
+  RETURN e(IndexEntry).index
+END StoredIndex;
+
+PROCEDURE ForgetIndex*(p: Project; path: Rope);
+(* indexes.pop(path) *)
+BEGIN IF RopeTables.Delete(p.indexes, path) THEN END
+END ForgetIndex;
+
+(* -- the project's modules, for references across them *)
+
+PROCEDURE Sources*(p: Project; VAR found: Ropes.PieceList);
+(* sources: the project's module sources: those in the root, in the
+   directories of the open modules and on the import path (where poc
+   looks for an imported module's source), and the open ones, first *)
+VAR dirs, seen, names, env: Ropes.PieceList; e: RopeTables.Entry; i, j: LONGINT; d, path: Rope;
+    have: RopeTables.Table; mark: RopeTables.Entry;
+
+  PROCEDURE Add(path: Rope);
+  BEGIN
+    IF RopeTables.Find(have, path) = NIL THEN
+      NEW(mark); RopeTables.Put(have, path, mark); Ropes.AppendPiece(found, path)
+    END
+  END Add;
+
+BEGIN
+  Ropes.ClearList(found); have := RopeTables.New(NIL);
+  Ropes.ClearList(dirs);
+  IF p.root # NIL THEN Ropes.AppendPiece(dirs, p.root) END;
+  e := RopeTables.First(p.openTexts);
+  WHILE e # NIL DO Ropes.AppendPiece(dirs, PlsPaths.Dirname(e.key)); Add(e.key); e := RopeTables.Next(e) END;
+  EnvImportPath(env);
+  FOR i := 0 TO env.n - 1 DO Ropes.AppendPiece(dirs, env.items[i]) END;
+  FOR i := 0 TO p.settings.importPath.n - 1 DO Ropes.AppendPiece(dirs, p.settings.importPath.items[i]) END;
+  Ropes.ClearList(seen);
+  FOR i := 0 TO dirs.n - 1 DO
+    d := PlsPaths.Abspath(dirs.items[i]);
+    IF ~Member(seen, d) THEN
+      Ropes.AppendPiece(seen, d);
+      PlsFiles.ListKept(d, names);
+      FOR j := 0 TO names.n - 1 DO
+        path := PlsPaths.Join(d, names.items[j]);
+        IF IsSource(names.items[j]) & PlsFiles.IsFile(path) THEN Add(path) END
+      END
+    END
+  END
+END Sources;
+
+PROCEDURE ModuleKey*(p: Project; module, fromPath: Rope): Rope;
+(* module_key: which module poc takes for module, imported by the module
+   at fromPath (NIL for none): "library:M" for a library's, the path of
+   its source, or "none:M" when it has none *)
+VAR dir, path: Rope;
+BEGIN
+  IF LibraryOf(p, module) # NIL THEN RETURN Ropes.Cat(Ropes.FromString("library:"), module) END;
+  IF fromPath # NIL THEN dir := PlsPaths.Dirname(fromPath) ELSE dir := NIL END;
+  path := Locate(p, module, dir);
+  IF path # NIL THEN RETURN path END;
+  RETURN Ropes.Cat(Ropes.FromString("none:"), module)
+END ModuleKey;
+
+PROCEDURE UsersOf*(p: Project; key: Rope; VAR users: Ropes.PieceList);
+(* users_of: the sources of the project's modules that import the module
+   key (as ModuleKey gives it) directly or through others, and its own
+   source: those that can name what it declares *)
+TYPE Keys = POINTER TO RECORD (RopeTables.EntryDesc) keys: Ropes.PieceList END;
+VAR sources, reached: Ropes.PieceList; imports: RopeTables.Table; i, j: LONGINT; text: Rope;
+    h: PlsScanner.Header; k: Keys; e: RopeTables.Entry; grew: BOOLEAN;
+BEGIN
+  Sources(p, sources);
+  imports := RopeTables.New(NIL);
+  FOR i := 0 TO sources.n - 1 DO
+    text := TextOf(p, sources.items[i]);
+    IF text # NIL THEN
+      PlsScanner.ParseHeader(text, h);
+      NEW(k); Ropes.ClearList(k.keys);
+      FOR j := 0 TO h.count - 1 DO
+        Ropes.AppendPiece(k.keys, ModuleKey(p, h.imports[j].module, sources.items[i]))
+      END;
+      RopeTables.Put(imports, sources.items[i], k)
+    END
+  END;
+  Ropes.ClearList(reached); Ropes.AppendPiece(reached, key);
+  Ropes.ClearList(users);
+  IF RopeTables.Find(imports, key) # NIL THEN Ropes.AppendPiece(users, key) END;
+  REPEAT
+    grew := FALSE;
+    e := RopeTables.First(imports);
+    WHILE e # NIL DO
+      IF ~Member(reached, e.key) THEN
+        j := 0;
+        WHILE (j < e(Keys).keys.n) & ~Member(reached, e(Keys).keys.items[j]) DO INC(j) END;
+        IF j < e(Keys).keys.n THEN
+          Ropes.AppendPiece(reached, e.key); Ropes.AppendPiece(users, e.key); grew := TRUE
+        END
+      END;
+      e := RopeTables.Next(e)
+    END
+  UNTIL ~grew
+END UsersOf;
+
+PROCEDURE IndexFor*(p: Project; path: Rope): PlsIndex.Index;
+(* index_for: the name index of the module at path (its editor text if
+   it is open), checking it if the last check was not of this text; its
+   messages are not kept *)
+VAR text: Rope; found: PlsIndex.Index; r: Result;
+BEGIN
+  text := TextOf(p, path);
+  IF (text = NIL) OR ~p.hasIndex THEN RETURN NIL END;
+  found := IndexOf(p, path, text);
+  IF found = NIL THEN
+    ForgetCheck(p, path);
+    Check(p, path, r);
+    found := IndexOf(p, path, text)
+  END;
+  RETURN found
+END IndexFor;
 
 (* -- interfaces, as poc -show-module prints them *)
 

@@ -1786,14 +1786,26 @@ absolute against the root, since poc runs in other directories.
 
 ### Bug B9: An interface left in the cache after its source has gone
 
-Open. A module's interface stays in the cache's `sym` directory, first on
-poc's import path, after its source is deleted or its folder leaves the
-workspace (E4), so a module importing it is still checked against the
-old interface instead of being told "unknown imported module". Found in
-E4's test. A fix would leave out, or remove, the cache's `.sym` of a
-module whose source pocls no longer finds and that is not a library's
-or on the import path, minding other servers sharing the cache; in
-poclso too.
+Fixed. A module's interface stayed in the cache's `sym` directory, first
+on poc's import path, after its source was deleted or its folder left
+the workspace (E4), so a module importing it was still checked against
+the old interface instead of being told "unknown imported module".
+Found in E4's test.
+
+Now, when a module imported is not a library's and its source is not
+found, pocls (`_drop_stale`) and poclso (`DropStale`) remove its
+`.sym` from the cache if `modules.json`, or what the server itself
+wrote, records it as written from a source (one named `M.Mod` or
+`M.mod`, with the same hash) and no such source can still be reached:
+none is open, or a file in the root, the directory of an open module,
+or a directory of the import path (the workspace folders, since E4).
+The record is then dropped from `modules.json`. An interface with no
+record, or with another hash, is kept, as `test_stray_interface` and
+`test_hover_tries_again` require: another server sharing the cache, or
+a user, may have put it there. If another server sharing the cache
+still reaches the source, it writes the interface again at its next
+check, since the hash it recorded no longer matches. Tested by
+`test_deleted_source` and `test_workspace_folders`.
 
 ## Open questions
 

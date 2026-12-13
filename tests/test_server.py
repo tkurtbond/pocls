@@ -1472,7 +1472,8 @@ class EndToEnd(unittest.TestCase):
         folder = {"uri": Path(other).as_uri(), "name": "other"}
         self.notify("workspace/didChangeWorkspaceFolders",
                     {"event": {"added": [], "removed": [folder]}})
-        self.diagnostics(self.main_uri)   # checked again
+        ds = self.diagnostics(self.main_uri)   # checked again, without Lib (B9)
+        self.assertTrue(any("unknown imported module: Lib" in d["message"] for d in ds), ds)
         names = self.request("workspace/symbol", {"query": "max"})
         self.assertNotIn(other_lib, [s["location"]["uri"] for s in names])
         self.notify("workspace/didChangeWorkspaceFolders",
@@ -1596,6 +1597,21 @@ class EndToEnd(unittest.TestCase):
         where = self.request("textDocument/definition",
                              {"textDocument": doc, "position": {"line": 1, "character": 20}})
         self.assertTrue(where["uri"].endswith("/Far.Def"), where)
+
+    def test_deleted_source(self):
+        # the interface written from a source since deleted is not read
+        # again: the module is unknown (B9)
+        self.open(self.main_uri, MAIN)
+        ds = self.diagnostics(self.main_uri)
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("undeclared", ds[0]["message"])
+        os.remove(os.path.join(self.dir, "Lib.Mod"))
+        self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
+                                               "contentChanges": [{"text": "\n" + MAIN}]})
+        ds = self.diagnostics(self.main_uri)
+        self.assertTrue(any("unknown imported module: Lib" in d["message"] for d in ds), ds)
+        [sym_dir] = Path(self.tmp.name, "cache").glob("*/sym")
+        self.assertFalse(Path(sym_dir, "Lib.sym").exists())
 
     def test_hover_tries_again(self):
         # a module poc could not show is asked for again at the next hover,

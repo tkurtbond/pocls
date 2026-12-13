@@ -642,6 +642,8 @@ class Project:
                     read.setdefault(imp.module, os.path.join(library, imp.module + ".sym"))
                 continue
             src = self.locate(imp.module, from_dir)
+            if src is None:
+                self._drop_stale(imp.module)
             if read is not None and imp.module not in read:
                 read[imp.module] = self._sym_of(imp.module, src)
             if src is None or src in chain or src in done or src == path:
@@ -672,6 +674,41 @@ class Project:
                     found.add(src)
                     todo.append(src)
         return found
+
+    def _drop_stale(self, module: str) -> None:
+        """Removes the cache's interface of module, whose source is not
+        found, if it was written from a source pocls can no longer reach:
+        one deleted, or in no directory pocls searches (a workspace folder
+        that has gone, E4). poc then says the module is unknown, or reads
+        another interface on the import path (B9). An interface the cache
+        holds with no record of its source, or written from a source that
+        is still there, is kept: another pocls sharing the cache may have
+        written it from a source this one does not see, and would write it
+        again at its next check if removed."""
+        sym = os.path.join(self.sym_dir, module + ".sym")
+        if not os.path.isfile(sym):
+            return
+        sym_hash = _file_hash(sym)
+        records = {path: m.get("sym") for path, m in self._read_modules_file().items() if isinstance(m, dict)}
+        records.update((path, state.sym) for path, state in self._modules.items() if state.ok)
+        written_from = [path for path, h in records.items()
+                        if h == sym_hash and os.path.basename(path) in [module + s for s in SOURCE_SUFFIXES]]
+        if not written_from:
+            return
+        searched = {os.path.abspath(d) for d in
+                    ([self.root] if self.root else []) + [os.path.dirname(p) for p in self.open_texts]
+                    + self.env_import_path() + self.settings.import_path}
+        if any(path in self.open_texts or (os.path.dirname(path) in searched and os.path.isfile(path))
+               for path in written_from):
+            return
+        try:
+            os.remove(sym)
+        except OSError:
+            return
+        for path in written_from:
+            self._modules[path] = _ModuleState(path, "", False)
+        self._modules_dirty = True
+        self._show_cache.clear()
 
     def _sym_of(self, module: str, src: str | None) -> str:
         """The interface poc reads for module: the one pocls writes when

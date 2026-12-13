@@ -31,6 +31,9 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    before each interface written and, through PlsRun, while poc -check
    runs; and imported_sources.
 
+   With poc.py in the same commit (B9): _drop_stale, which removes the
+   cache's interface of a module whose recorded source is gone.
+
    Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
@@ -1288,6 +1291,73 @@ BEGIN
   RETURN cached
 END SymOf;
 
+PROCEDURE DropStale(p: Project; module: Rope);
+(* _drop_stale: removes the cache's interface of module, whose source is
+   not found, if it was written from a source no longer reachable: one
+   deleted, or in no directory searched (a workspace folder gone, E4).
+   One with no record of its source, or written from a source still
+   there, is kept, for another server sharing the cache may have written
+   it from a source this one does not see (B9) *)
+VAR sym, hash, name, recorded, path, d: Rope; modules: Json.Object; v: Json.Value;
+    e: RopeTables.Entry; state: ModuleState; from, dirs, env: Ropes.PieceList; i: LONGINT;
+
+  PROCEDURE Named(path: Rope): BOOLEAN;
+  VAR base: Rope;
+  BEGIN
+    base := PlsPaths.Basename(path);
+    RETURN Ropes.Equal(base, Ropes.AppendString(module, ".Mod"))
+      OR Ropes.Equal(base, Ropes.AppendString(module, ".mod"))
+  END Named;
+
+BEGIN
+  sym := PlsPaths.Join(p.symDir, Ropes.AppendString(module, ".sym"));
+  IF ~PlsFiles.IsFile(sym) THEN RETURN END;
+  hash := PlsFiles.Hash(sym);
+  IF hash = NIL THEN RETURN END;
+  Ropes.ClearList(from);
+  modules := ReadModulesFile(p);
+  FOR i := 0 TO modules.length - 1 DO
+    name := modules.KeyAt(i); v := modules.ValueAt(i);
+    e := RopeTables.Find(p.modules, name);
+    IF ((e = NIL) OR ~e(ModuleState).ok) & Named(name) & (v IS Json.Object)
+        & StringOf(v(Json.Object), "sym", recorded) & Ropes.Equal(recorded, hash) THEN
+      Ropes.AppendPiece(from, name)
+    END
+  END;
+  e := RopeTables.First(p.modules);
+  WHILE e # NIL DO
+    state := e(ModuleState);
+    IF state.ok & (state.sym # NIL) & Ropes.Equal(state.sym, hash) & Named(e.key) & ~Member(from, e.key) THEN
+      Ropes.AppendPiece(from, e.key)
+    END;
+    e := RopeTables.Next(e)
+  END;
+  IF from.n = 0 THEN RETURN END;
+  Ropes.ClearList(dirs);
+  IF p.root # NIL THEN Ropes.AppendPiece(dirs, PlsPaths.Abspath(p.root)) END;
+  e := RopeTables.First(p.openTexts);
+  WHILE e # NIL DO Ropes.AppendPiece(dirs, PlsPaths.Abspath(PlsPaths.Dirname(e.key))); e := RopeTables.Next(e) END;
+  EnvImportPath(env);
+  FOR i := 0 TO env.n - 1 DO Ropes.AppendPiece(dirs, PlsPaths.Abspath(env.items[i])) END;
+  FOR i := 0 TO p.settings.importPath.n - 1 DO
+    Ropes.AppendPiece(dirs, PlsPaths.Abspath(p.settings.importPath.items[i]))
+  END;
+  FOR i := 0 TO from.n - 1 DO
+    path := from.items[i]; d := PlsPaths.Dirname(path);
+    IF (RopeTables.Find(p.openTexts, path) # NIL) OR Member(dirs, d) & PlsFiles.IsFile(path) THEN RETURN END
+  END;
+  IF ~PlsFiles.Remove(sym) THEN RETURN END;
+  FOR i := 0 TO from.n - 1 DO
+    e := RopeTables.Find(p.modules, from.items[i]);
+    IF e # NIL THEN state := e(ModuleState)
+    ELSE NEW(state); RopeTables.Put(p.modules, from.items[i], state)
+    END;
+    state.dependencies := Ropes.FromString(""); state.ok := FALSE; state.sym := NIL
+  END;
+  p.modulesDirty := TRUE;
+  RopeTables.Clear(p.showCache)
+END DropStale;
+
 PROCEDURE ForgetCheck*(p: Project; path: Rope);
 (* the next check of path runs poc even if nothing has changed *)
 BEGIN IF RopeTables.Delete(p.checked, path) THEN END
@@ -1373,6 +1443,7 @@ BEGIN
       END
     ELSE
       src := LocatedFrom(p, h.imports[i].module, fromDir);
+      IF src = NIL THEN DropStale(p, h.imports[i].module) END;
       IF RopeTables.Find(read, h.imports[i].module) = NIL THEN
         NEW(k); k.value := SymOf(p, h.imports[i].module, src);
         RopeTables.Put(read, h.imports[i].module, k)

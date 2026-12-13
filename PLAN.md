@@ -1530,21 +1530,39 @@ Open. Packaging alongside poc's (Fedora, the BSDs).
 
 ### Enhancement E8: poclso's indexing and requests as fast as pocls's
 
-Open. Found in D4.8b (`docs/performance-results.md`, 2026-12-13).
-poclso is slower than pocls at these:
+Done (2026-12-13; `docs/performance-results.md`, "poclso as fast as
+pocls"). Found in D4.8b, where poclso was slower than pocls at these:
 - indexing while idle: 21.6 s against 17.3 s for pofltk's 436
   modules;
 - references on Peaseblossom: 0.08 s against 0.03 s;
 - the first workspace-symbol request: 0.7 s against 0.6 s.
-Nobody waits long for any of them, so they did not hold up D4.8.
 
-The likely costs:
-- reading each file into ropes;
-- `Sources` listing the directories again for every request;
-- `ParseHeader` of every source for `UsersOf`.
-A profile should come first.
+A profile (gdb stack samples and `perf`) found other costs than the
+ones guessed here. These changes fixed them:
+- `PlsRun.Run` slept 5 ms before reaping each poc. Its pause now starts
+  at 0.1 ms.
+- `PlsPoc.TextOf` read each file again every time it was asked for.
+  It now keeps the text by the file's stamp.
+- `PlsSha256` hashed a character at a time. It now hashes 4 KB at a
+  time. `PlsFiles.Hash` keeps each file's hash by stamp, and the hash
+  state after each module's text is kept.
+- `Locate` and workspace symbols each lost a smaller cost.
 
-Memory could shrink further too. A census at D4.8b gave these:
+Now, on pofltk, indexing takes 17.8 s against pocls's 18.1 s,
+references 0.04 s against 0.11 s, and workspace symbols 0.49 s against
+0.56 s. On Peaseblossom, references take 0.02 s against 0.03 s.
+Peaseblossom's first workspace-symbol request (0.48 s against 0.39 s)
+and one check of Fl.Mod (0.43 s against 0.37 s) are still slower, by
+about one garbage collection; E9.
+
+### Enhancement E9: poclso allocating less
+
+Open. Found in D4.8b and E8. What poclso still spends of its own time
+while indexing is mostly allocation: the runtime's free-list search,
+splitting and sweeping, and the collections that allocation starts.
+A collection in a request makes two steps slower than pocls's (E8):
+Peaseblossom's first workspace-symbol request and a check of Fl.Mod.
+Allocating less would also lower memory. A census at D4.8b gave these:
 - token arrays: 38 MB at 64 bytes a token, so about 24 MB at 40;
 - `Use`: 9 MB;
 - `Span`: 8 MB;

@@ -2971,25 +2971,28 @@ PROCEDURE OnWorkspaceSymbol(params: Json.Value): Json.Value;
    (OutlineSymbols), those whose name matches the query (its letters in
    order, any case) *)
 VAR found, syms: Json.Array; query: Rope; paths, gone: Ropes.PieceList; i, j: LONGINT;
-    s: Json.Object; e: RopeTables.Entry;
+    s: Json.Object; e: RopeTables.Entry; listed: RopeTables.Table; all: BOOLEAN; m: Mark;
 BEGIN
   found := Json.NewArray();
   IF project = NIL THEN RETURN found END;
   query := StringField(AsObject(params), "query");
   IF query = NIL THEN query := S("") END;
   query := Ropes.LowercaseAscii(query);
+  all := Ropes.Length(query) = 0;   (* every name matches: none lowered (E8) *)
   PlsPoc.Sources(project, paths);
+  listed := RopeTables.New(NIL);
   FOR i := 0 TO paths.n - 1 DO
+    NEW(m); RopeTables.Put(listed, paths.items[i], m);
     syms := OutlineSymbols(paths.items[i]);
     FOR j := 0 TO syms.length - 1 DO
       s := AsObject(syms.Item(j));
-      IF Matches(query, Ropes.LowercaseAscii(StringField(s, "name"))) THEN found.Append(s) END
+      IF all OR Matches(query, Ropes.LowercaseAscii(StringField(s, "name"))) THEN found.Append(s) END
     END
   END;
   Ropes.ClearList(gone);
   e := RopeTables.First(outlines);
   WHILE e # NIL DO
-    IF ~InPieces(paths, e.key) THEN Ropes.AppendPiece(gone, e.key) END;
+    IF RopeTables.Find(listed, e.key) = NIL THEN Ropes.AppendPiece(gone, e.key) END;
     e := RopeTables.Next(e)
   END;
   FOR i := 0 TO gone.n - 1 DO IF RopeTables.Delete(outlines, gone.items[i]) THEN END END;

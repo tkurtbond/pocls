@@ -47,7 +47,7 @@ PROCEDURE Run*(args: Ropes.Pieces; nargs: LONGINT; dir: Rope; timeoutMs: LONGINT
 VAR cmd: UnixProcesses.Command; p: UnixProcesses.Process; err: UnixErrors.Error;
     c: Ropes.Chars; i, n, count, left: LONGINT; fds: ARRAY 2 OF LONGINT;
     ready: ARRAY 2 OF BOOLEAN; outOpen, errOpen, ok, done: BOOLEAN;
-    start: HUGEINT;
+    start, pause: HUGEINT;
 BEGIN
   r.outcome := ended; r.status := -1; r.out := NIL; r.err := NIL; r.error := NIL;
   c := Ropes.ToChars(args[0]);
@@ -85,14 +85,17 @@ BEGIN
     END
   END;
   (* Both pipes are at their end: the program has exited, or soon will,
-     unless it closed them itself. *)
-  done := FALSE;
+     unless it closed them itself.  It is seldom reaped yet, so the
+     pause between polls starts at 0.1 ms and doubles up to 5 ms: a
+     fixed 5 ms cost every run of poc that much, 2 s in indexing
+     pofltk's 436 modules (E8). *)
+  done := FALSE; pause := 100000;
   WHILE (r.outcome = ended) & ~done DO
     IF ~UnixProcesses.Poll(p, done, err) THEN r.outcome := failed; r.error := Ropes.FromString(err.text)
     ELSIF done THEN (* waited for *)
     ELSIF Clocks.Monotonic() - start >= timeoutMs * 1000000 THEN r.outcome := timedOut
     ELSIF StopRequests.Latest() # StopRequests.none THEN r.outcome := stopped
-    ELSE Clocks.Sleep(5000000)
+    ELSE Clocks.Sleep(pause); IF pause < 5000000 THEN pause := pause * 2 END
     END
   END;
   UnixProcesses.Close(p);

@@ -70,6 +70,7 @@ TYPE
   END;
 
   TextEntry = POINTER TO RECORD (RopeTables.EntryDesc) text: Rope END;
+  FileText = POINTER TO RECORD (RopeTables.EntryDesc) stamp: PlsFiles.Stamp; text: Rope END;
   ModuleState = POINTER TO RECORD (RopeTables.EntryDesc)
     dependencies: Rope; ok: BOOLEAN; sym: Rope
   END;
@@ -96,10 +97,14 @@ TYPE
     showCache: RopeTables.Table;       (* module, fromDir, the .sym's hash -> TextEntry *)
     libraryDirs*: Ropes.PieceList;
     hasIndex-: BOOLEAN;                (* this poc writes a name index (-check -index) *)
-    indexes: RopeTables.Table          (* path -> the IndexEntry of its last check that gave one *)
+    indexes: RopeTables.Table;         (* path -> the IndexEntry of its last check that gave one *)
+    files: RopeTables.Table;           (* path -> FileText: TextOf's last read of it (E8) *)
+    textHashes: RopeTables.Table;      (* path -> TextHashed: StartText's last hash of its text (E8) *)
+    absDirs: RopeTables.Table          (* dir -> TextEntry: Locate's Abspath of it (E8) *)
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
+  TextHashed = POINTER TO RECORD (RopeTables.EntryDesc) text: Rope; h: Hasher END;
 
 CONST
   summaryLines* = 24;       (* an interface this long or shorter is shown whole *)
@@ -242,6 +247,21 @@ END StartHash;
 PROCEDURE Part(VAR h: Hasher; r: Rope);
 BEGIN PlsSha256.WriteRope(h.s, r); PlsSha256.WriteChar(h.s, 0X)
 END Part;
+
+PROCEDURE StartText(p: Project; VAR h: Hasher; path, text: Rope);
+(* StartHash, then Part(h, text): the state that leaves is kept for path
+   while its text is the same rope, as TextOf gives it while the file is
+   unchanged, so a check does not hash again the text of each module it
+   imports.  Unlike pocls (E8) *)
+VAR e: RopeTables.Entry; t: TextHashed;
+BEGIN
+  e := RopeTables.Find(p.textHashes, path);
+  IF (e # NIL) & (e(TextHashed).text = text) THEN h := e(TextHashed).h
+  ELSE
+    StartHash(h); Part(h, text);
+    NEW(t); t.text := text; t.h := h; RopeTables.Put(p.textHashes, path, t)
+  END
+END StartText;
 
 PROCEDURE PartString(VAR h: Hasher; s: ARRAY OF CHAR);
 BEGIN PlsSha256.WriteString(h.s, s); PlsSha256.WriteChar(h.s, 0X)
@@ -678,6 +698,8 @@ VAR p: Project;
 BEGIN
   NEW(p); p.root := root; p.cacheRoot := cacheRoot; p.settings := settings;
   p.openTexts := RopeTables.New(NIL);
+  p.files := RopeTables.New(NIL); p.absDirs := RopeTables.New(NIL);
+  p.textHashes := RopeTables.New(NIL);
   Configure(p);
   RETURN p
 END NewProject;
@@ -729,8 +751,12 @@ BEGIN
 END SearchDirs;
 
 PROCEDURE TextOf*(p: Project; path: Rope): Rope;
-(* the editor's text if it is open, else the file's; NIL if neither *)
-VAR e: RopeTables.Entry; text: Rope;
+(* the editor's text if it is open, else the file's; NIL if neither.
+   Unlike pocls, which reads the file every time, a file's text is kept
+   while its stamp is unchanged and older than PlsFiles's two seconds,
+   so the same rope comes back, IndexOf knows it by the pointer, and
+   nothing is read or allocated (E8) *)
+VAR e: RopeTables.Entry; text: Rope; f: FileText; s: PlsFiles.Stamp; stable: BOOLEAN;
 BEGIN
   e := RopeTables.Find(p.openTexts, path);
   IF e # NIL THEN
@@ -738,22 +764,42 @@ BEGIN
     IF text = NIL THEN text := Ropes.FromString("") END;
     RETURN text
   END;
+  stable := PlsFiles.GetStamp(path, s);
+  e := RopeTables.Find(p.files, path);
+  IF stable & (e # NIL) & PlsFiles.SameStamp(e(FileText).stamp, s) THEN RETURN e(FileText).text END;
   IF PlsFiles.Read(path, text) THEN
     IF text = NIL THEN text := Ropes.FromString("") END;
+    IF stable THEN NEW(f); f.stamp := s; f.text := text; RopeTables.Put(p.files, path, f)
+    ELSIF (e # NIL) & RopeTables.Delete(p.files, path) THEN
+    END;
     RETURN text
   END;
+  IF (e # NIL) & RopeTables.Delete(p.files, path) THEN END;
   RETURN NIL
 END TextOf;
 
+PROCEDURE AbsDir(p: Project; dir: Rope): Rope;
+(* PlsPaths.Abspath(dir), kept: poclso never changes its directory *)
+VAR e: RopeTables.Entry; t: TextEntry;
+BEGIN
+  e := RopeTables.Find(p.absDirs, dir);
+  IF e # NIL THEN RETURN e(TextEntry).text END;
+  NEW(t); t.text := PlsPaths.Abspath(dir); RopeTables.Put(p.absDirs, dir, t);
+  RETURN t.text
+END AbsDir;
+
 PROCEDURE Locate*(p: Project; module, fromDir: Rope): Rope;
-(* the source of module, an open one first; NIL if none *)
-VAR dirs, candidates: Ropes.PieceList; i: LONGINT;
+(* the source of module, an open one first; NIL if none.  Each search
+   directory is made absolute once and kept, unlike pocls, which makes
+   each candidate absolute: the same, as a module name has no "/" (E8) *)
+VAR dirs, candidates: Ropes.PieceList; i: LONGINT; d: Rope;
 BEGIN
   SearchDirs(p, fromDir, dirs);
   Ropes.ClearList(candidates);
   FOR i := 0 TO dirs.n - 1 DO
-    Ropes.AppendPiece(candidates, PlsPaths.Abspath(PlsPaths.Join(dirs.items[i], Ropes.AppendString(module, ".Mod"))));
-    Ropes.AppendPiece(candidates, PlsPaths.Abspath(PlsPaths.Join(dirs.items[i], Ropes.AppendString(module, ".mod"))))
+    d := AbsDir(p, dirs.items[i]);
+    Ropes.AppendPiece(candidates, PlsPaths.Join(d, Ropes.AppendString(module, ".Mod")));
+    Ropes.AppendPiece(candidates, PlsPaths.Join(d, Ropes.AppendString(module, ".mod")))
   END;
   FOR i := 0 TO candidates.n - 1 DO
     IF RopeTables.Find(p.openTexts, candidates.items[i]) # NIL THEN RETURN candidates.items[i] END
@@ -987,12 +1033,12 @@ PROCEDURE ForgetCheck*(p: Project; path: Rope);
 BEGIN IF RopeTables.Delete(p.checked, path) THEN END
 END ForgetCheck;
 
-PROCEDURE DependencyKey(p: Project; VAR h: PlsScanner.Header; text: Rope): Rope;
+PROCEDURE DependencyKey(p: Project; VAR h: PlsScanner.Header; path, text: Rope): Rope;
 (* text, and the interfaces of what it imports: a library's, or those
    now in the cache *)
 VAR s: Hasher; i: LONGINT; sym, dir: Rope;
 BEGIN
-  StartHash(s); Part(s, text);
+  StartText(p, s, path, text);
   FOR i := 0 TO h.count - 1 DO
     Part(s, h.imports[i].module);
     dir := LibraryOf(p, h.imports[i].module);
@@ -1011,7 +1057,7 @@ VAR h: PlsScanner.Header; key, sym, given, hash: Rope; e: RopeTables.Entry;
     state: ModuleState; args: Ropes.PieceList; run: PlsRun.Result;
 BEGIN
   PlsScanner.ParseHeader(text, h);
-  key := DependencyKey(p, h, text);
+  key := DependencyKey(p, h, path, text);
   IF h.name # NIL THEN sym := PlsPaths.Join(p.symDir, Ropes.AppendString(h.name, ".sym"))
   ELSE sym := NIL
   END;
@@ -1106,7 +1152,7 @@ BEGIN
   Ropes.ClearList(done);
   IF ~WriteInterfaces(p, path, text, r, chain, done, read) THEN SaveModules(p); RETURN END;
   SaveModules(p);
-  StartHash(s); Part(s, text);
+  StartText(p, s, path, text);
   IF p.settings.strict THEN PartString(s, "True") ELSE PartString(s, "False") END;
   Ropes.ClearList(modules);
   e := RopeTables.First(read);

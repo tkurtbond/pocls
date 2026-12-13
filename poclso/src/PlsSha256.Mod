@@ -108,10 +108,17 @@ BEGIN
 END WriteChar;
 
 PROCEDURE WriteBytes*(VAR s: State; VAR buf: ARRAY OF CHAR; start, len: LONGINT);
-(* buf[start .. start+len-1] *)
-VAR i: LONGINT;
+(* buf[start .. start+len-1], a block at a time (E8) *)
+VAR i, m: LONGINT;
 BEGIN
-  FOR i := start TO start + len - 1 DO WriteChar(s, buf[i]) END
+  INC(s.total, len);
+  WHILE len > 0 DO
+    m := 64 - s.n;
+    IF m > len THEN m := len END;
+    FOR i := 0 TO m - 1 DO s.block[s.n + i] := buf[start + i] END;
+    INC(s.n, m); INC(start, m); DEC(len, m);
+    IF s.n = 64 THEN Compress(s); s.n := 0 END
+  END
 END WriteBytes;
 
 PROCEDURE WriteString*(VAR s: State; str: ARRAY OF CHAR);
@@ -123,12 +130,17 @@ BEGIN
 END WriteString;
 
 PROCEDURE WriteRope*(VAR s: State; r: Ropes.Rope);
-VAR it: Ropes.Iterator; i, n: LONGINT;
+(* 4 KB at a time through Ropes.Blit, not a character at a time through
+   an iterator: hashing was most of poclso's own time indexing (E8) *)
+VAR buf: ARRAY 4096 OF CHAR; i, n, m: LONGINT;
 BEGIN
-  n := Ropes.Length(r);
-  IF n > 0 THEN
-    it := Ropes.NewIterator(r, 0);
-    FOR i := 1 TO n DO WriteChar(s, it.Get()); it.Incr END
+  n := Ropes.Length(r); i := 0;
+  WHILE i < n DO
+    m := n - i;
+    IF m > LEN(buf) THEN m := LEN(buf) END;
+    Ropes.Blit(r, i, buf, 0, m);
+    WriteBytes(s, buf, 0, m);
+    INC(i, m)
   END
 END WriteRope;
 

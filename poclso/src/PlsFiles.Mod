@@ -27,9 +27,14 @@ TYPE
     mtime: HUGEINT; names: Ropes.PieceList
   END;
 
+  Hashed = POINTER TO RECORD (RopeTables.EntryDesc)
+    stamp: Stamp; hash: Rope
+  END;
+
 VAR
   buf: ARRAY BufLen OF CHAR;
   listings: RopeTables.Table;   (* _listings: directory -> its Listing *)
+  hashes: RopeTables.Table;     (* path -> Hashed: Hash's last result for it (E8) *)
 
 PROCEDURE Kind(path: Rope): INTEGER;
 (* UnixFiles.regular, directory, other; 0 if there is nothing there *)
@@ -264,15 +269,28 @@ END Which;
 
 PROCEDURE Hash*(path: Rope): Rope;
 (* _file_hash: the SHA-256 of the file's bytes and a 0X, in hex; NIL if
-   it cannot be read *)
-VAR text: Rope; s: PlsSha256.State;
+   it cannot be read.  Unlike pocls, a file's hash is kept while its
+   stamp is unchanged and older than two seconds, as ListKept keeps a
+   listing: a check hashes the .sym of every library module it imports
+   (E8) *)
+VAR text: Rope; s: PlsSha256.State; st: Stamp; stable: BOOLEAN; e: RopeTables.Entry; h: Hashed;
 BEGIN
-  IF ~Read(path, text) THEN RETURN NIL END;
+  stable := GetStamp(path, st);
+  e := RopeTables.Find(hashes, path);
+  IF stable & (e # NIL) & SameStamp(e(Hashed).stamp, st) THEN RETURN e(Hashed).hash END;
+  IF ~Read(path, text) THEN
+    IF (e # NIL) & RopeTables.Delete(hashes, path) THEN END;
+    RETURN NIL
+  END;
   PlsSha256.Init(s); PlsSha256.WriteRope(s, text); PlsSha256.WriteChar(s, 0X);
-  RETURN PlsSha256.Hex(s)
+  NEW(h); h.hash := PlsSha256.Hex(s);
+  IF stable THEN h.stamp := st; RopeTables.Put(hashes, path, h)
+  ELSIF (e # NIL) & RopeTables.Delete(hashes, path) THEN
+  END;
+  RETURN h.hash
 END Hash;
 
 BEGIN
-  listings := RopeTables.New(NIL)
+  listings := RopeTables.New(NIL); hashes := RopeTables.New(NIL)
 
 END PlsFiles.

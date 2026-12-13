@@ -249,3 +249,79 @@ other cores (32 threads, load about 4).
     array at its exact size.
   - A token took 64 bytes. With its positions in INTEGER, it now takes
     40.
+
+## 2026-12-13: poclso as fast as pocls (E8)
+
+**What was measured.** The same as the section above, after E8's
+changes to poclso.
+
+**Setup.** pocls and poclso: main at bcc10c6, plus the poclso changes
+committed with these results. poc, host and settings as above.
+
+**Method.** `tools/measure.py` as above, without the soak. To find the
+costs, a scratch driver repeated one request (or one round of indexing)
+while gdb sampled poclso's stack, or `perf record` its own time. The
+driver also read the CPU time of the server and of its children (poc)
+from `/proc`.
+
+| Step | pocls, empty cache | poclso, empty cache | pocls, started again | poclso, started again |
+|---|---|---|---|---|
+| **pofltk** | | | | |
+| open FlBrowsers.Mod, checked | 0.23 s | 0.24 s | 0.05 s | 0.06 s |
+| indexing 436 modules while idle | 18.05 s | 17.84 s | 15.78 s | 15.68 s |
+| a blank line added to a body, checked | 0.36 s | 0.36 s | 0.35 s | 0.36 s |
+| an exported constant added to Fl.Mod: Fl checked | 0.37 s | 0.43 s | 0.37 s | 0.45 s |
+| ... then FlBrowsers.Mod checked | 0.45 s | 0.53 s | 0.45 s | 0.55 s |
+| references to `Fl.Live` (665 in 18 modules) | 0.11 s | 0.04 s | 0.12 s | 0.02 s |
+| workspace symbols, every symbol (12,810) | 0.56 s | 0.49 s | 0.56 s | 0.49 s |
+| the same again | 0.04 s | 0.05 s | 0.04 s | 0.05 s |
+| peak memory (VmHWM) | 253 MB | 183 MB | 253 MB | 188 MB |
+| the whole script | 20.99 s | 20.63 s | 18.56 s | 18.32 s |
+| **Peaseblossom** | | | | |
+| open Parser.Mod, checked | 0.67 s | 0.71 s | 0.08 s | 0.06 s |
+| indexing 65 modules while idle | 3.81 s | 4.06 s | 3.06 s | 3.26 s |
+| references to `Lexer.NewText` (6 in 4 modules) | 0.03 s | 0.02 s | 0.03 s | 0.01 s |
+| workspace symbols, every symbol (5,336) | 0.39 s | 0.48 s | 0.40 s | 0.56 s |
+| peak memory (VmHWM) | 193 MB | 108 MB | 193 MB | 107 MB |
+| the whole script | 7.29 s | 7.49 s | 5.91 s | 6.11 s |
+
+The CPU time while indexing pofltk, from the scratch driver:
+
+| | pocls | poclso before E8 | poclso after E8 |
+|---|---|---|---|
+| the server itself | 3.81 s | 4.53 s | 3.36 s |
+| poc, its children | 15.23 s | 15.30 s | 15.78 s |
+
+### What they say
+
+- **poclso is now as fast as pocls**, or faster, at nearly everything.
+  Indexing pofltk takes the same time. References take a third of
+  pocls's time, and workspace symbols on pofltk a tenth less.
+- **What made it slow, and the changes**:
+  - **Each run of poc cost 5 ms more.** Once poc closed its pipes,
+    PlsRun slept 5 ms before reaping it, and it was seldom reaped
+    sooner. Over pofltk's 436 modules that came to 2 s. The pause now
+    starts at 0.1 ms and doubles.
+  - **Each file was read again whenever it was needed.** References
+    read every module three times, and the garbage collections those
+    reads started were most of the request. Each new rope also made
+    `IndexOf` compare whole texts. `TextOf` now keeps a file's text
+    while its stamp is unchanged and more than two seconds old (as
+    `ListKept` keeps a listing). It returns the same rope, which the
+    index already holds, so memory did not grow.
+  - **SHA-256 went a character at a time through a rope iterator.**
+    That was most of poclso's own time while indexing. It now copies
+    4 KB at a time with `Ropes.Blit`. It also keeps each file's hash
+    by stamp, because a check hashes the `.sym` of every library
+    module it imports. And it keeps the hash state after each
+    module's text for as long as the text is the same rope.
+  - Smaller costs: `Locate` made each search directory absolute for
+    each candidate. Workspace symbols lowered every name for an empty
+    query, and found the modules gone with a quadratic search.
+- **Two steps are still slower, by about one garbage collection.** They
+  are Peaseblossom's first workspace-symbol request (0.48–0.56 s against
+  0.39 s; the scratch driver, run alone, gave 0.46 s against 0.45 s)
+  and the check of Fl.Mod after its interface changes (0.43 s against
+  0.37 s). poclso's own time left while indexing is mostly allocation:
+  the runtime's free-list search, splitting and sweeping. Allocating
+  less is Enhancement E9.

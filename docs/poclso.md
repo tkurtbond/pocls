@@ -148,8 +148,8 @@ podoc and pogemini too):
     at the first failure, one condition checks all of a handler's
     parameters, and `err` is the first failure:
     ```oberon
-    IF ~td.StringField("uri", uri, err) OR ~pos.IntegerField("line", line, err) THEN
-      ReplyError(id, InvalidParams, err.msg^); RETURN
+    IF ~td.StringField("uri", uri, err) OR ~pos.Int32Field("line", line, err) THEN
+      ReplyError(id, InvalidParams, err.msg); RETURN
     END;
     ```
   - A default stands in only for a missing key, and in poJson for
@@ -163,18 +163,19 @@ podoc and pogemini too):
     `"textDocument.uri"` cannot.
   - An error carries the path of the value concerned, so a -32602 reply
     reads `/textDocument/position/line: not an integer`.
-  - Names say the Oberon type returned (`IntegerField`,
-    `LongIntField`), as `Fyaml`'s do. Under `-O2` and `-OC` the same
-    name is a different size, so poJson is either built for one size
-    model or names sizes that do not depend on it.
+  - `Fyaml`'s names say the Oberon type returned (`IntegerField`,
+    `LongIntField`), but under `-O2` and `-OC` the same name is a
+    different size. poJson names widths instead (`Int32Field`,
+    `Int64Field`), the same under both models.
   - **No accessor halts on data.** `Fyaml` halts with an `ASSERT` when
     a node is of the wrong kind (`IntegerValue` on a mapping), counting
     that as the programmer's mistake. Everything in an LSP message
     comes from the client, and a trap ends the server (see "No
     exceptions" under Risks), so in poJson every accessor returns an
     error instead.
-- Builders for replies: `Json.NewObject()`, `Put(o, "key", v)`,
-  `PutStr`, `PutInt`, `PutBool`, `Append(a, v)`.
+- Builders for replies: `Json.NewObject()`, `o.Put("key", v)`,
+  `PutStr`, `PutInt`, `PutBool`, `a.Append(v)`. They are proper
+  procedures: poc parses no call after a call, so they could not chain.
 
 Size: about 800 to 1,200 lines with tests.
 

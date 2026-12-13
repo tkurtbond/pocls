@@ -997,13 +997,17 @@ the server that left a `scratch-PID` is still running.
 
 #### Phase D4.3: poJson
 
-Open. A new library in its own repository, with its own `PLAN.md`
+Done, as poJson's Development D1 (`~/Repos/Oberon/poJson`, its
+`PLAN.md`): one module, `Json`, about 1,100 lines, with 640 of tests, built under `-O2`
+and `-OC`. A new library in its own repository, with its own `PLAN.md`
 (numbered D/E/B), `AGENTS.md` and test suite. The design is
 `docs/poclso.md`'s "JSON" section, in brief:
 
 ##### D4.3a. Values and the writer
 
-Open. `Value` with `Null`, `Bool`, `Number` (an integer kept as
+Done (poJson D1.1). The writer writes what Python's `json.dumps(v,
+ensure_ascii=False, separators=(",", ":"))` does, but a non-finite
+real as `null`. `Value` with `Null`, `Bool`, `Number` (an integer kept as
 `HUGEINT` when the text was an integer, else `LONGREAL`), `String` (a
 rope, so `\u0000` is kept), `Array` (a growing vector) and `Object`
 (keys in insertion order; a small list, since LSP objects are small,
@@ -1014,7 +1018,8 @@ Ropes builder, so a reply is one rope.
 
 ##### D4.3b. The parser
 
-Open. Recursive descent after AWFY's `Json.Mod`, over a rope or a byte
+Done (poJson D1.2). Bytes 80X and above are not checked for valid
+UTF-8 (poJson E1, open). Recursive descent after AWFY's `Json.Mod`, over a rope or a byte
 buffer. Strict RFC 8259. `\uXXXX` with surrogate pairs is decoded to
 UTF-8 through pounicode's `Utf8`, and a lone surrogate is an error.
 Nesting is limited (say 512), so a hostile message can't exhaust the
@@ -1023,7 +1028,8 @@ as a trap. Duplicate keys are allowed, and the last one wins.
 
 ##### D4.3c. Accessors
 
-Open. After polibfyaml's `Fyaml`: `StringField`/`StringFieldOr`,
+Done (poJson D1.3), as `Int32Field`, `Int64Field`, `RealField` and
+the rest, each with an `...Or` form. After polibfyaml's `Fyaml`: `StringField`/`StringFieldOr`,
 `IntField`/`IntFieldOr`, `BoolField`, `ObjectField`, `ArrayField`, each
 with `VAR` result and `VAR err` and a `BOOLEAN` result. `ByPath` takes
 a JSON Pointer (RFC 6901). A default stands in for a missing key or
@@ -1036,13 +1042,17 @@ the library can be built under `-O2` for podoc as well.
 
 ##### D4.3d. Builders
 
-Open. `NewObject`, `NewArray`, `Put`, `PutStr`, `PutInt`, `PutBool`,
+Done (poJson D1.4), but the builders do not return the object: poc
+0.20.0 parses no call after a call, so nothing could chain them, and
+they are proper procedures (`reply.PutInt("id", 1)`). `NewObject`, `NewArray`, `Put`, `PutStr`, `PutInt`, `PutBool`,
 `PutNull`, `Append`, returning the object so calls chain where Oberon
 allows it.
 
 ##### D4.3e. Tests
 
-Open. JSONTestSuite's `y_` cases must parse, its `n_` cases must fail
+Done (poJson D1.5): a 1 MB `didChange` parses in 2 ms, 4 MB in 8 ms;
+valgrind finds nothing; libfyaml reads every y_ case alike but the two
+with duplicate keys, which it rejects. JSONTestSuite's `y_` cases must parse, its `n_` cases must fail
 without a trap, and its `i_` cases are recorded either way. Every
 writer case is read back. polibfyaml serves as a second parser to check
 against. The tests run under valgrind (no leaks, no invalid reads), as

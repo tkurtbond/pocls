@@ -42,6 +42,14 @@ ID there; cite it in commit messages.
   on modules of a project given, and writes every message and the log
   lines above as normalized JSON lines, the same at every run: diff two
   servers' transcripts (D4.1e). `--every N` asks at every Nth name only.
+- `tools/port-status`: for each poclso module, the pocls commits since
+  the one its "Ported from FILE at COMMIT" comment names (D4.1d).
+- `poclso/`: poclso, the server in Oberon-2 (D4), built with poc `-OC`
+  by its own `GNUmakefile`: `make`, `make check` (its unit tests in
+  `test/`, then the `test_server.py` tests it should pass so far, listed
+  in `SERVER_TESTS`), `make check-all`, `make install`. Each module
+  begins with the "Ported from" comment; port a change to pocls in the
+  same commit, or list it in `PLAN.md`.
 - `tools/measure.py`: not a test; drives a server (`--server`, default
   pocls) on a project as an editor would, times each step and reports
   the server's peak memory (`docs/performance-results.md`).

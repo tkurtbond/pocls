@@ -780,12 +780,16 @@ These facts, checked on 2026-12-12, shape the phases below:
 
 #### Phase D4.0: the decision to start, and the choices it needs
 
-Open. Each item gives a recommendation. Record the decision here, with
+Done (2026-12-12): every choice below is decided. Each item gives a recommendation. Record the decision here, with
 its date, before Phase D4.4 starts. Phases D4.1 to D4.3 need not wait.
 
 ##### D4.0a. When to start
 
-Open. Recommendation: start Phase D4.4 only once pocls's behaviour has
+Decided (2026-12-12): start now. pocls has not settled as recommended
+below, so poclso follows pocls's later changes through the port
+tracking (D4.1d), and E4 and E5 are left for poclso to follow.
+
+The recommendation was: start Phase D4.4 only once pocls's behaviour has
 settled. That means:
 
 - `PLAN.md`'s open questions are decided: indexes on disk, and
@@ -796,7 +800,9 @@ settled. That means:
 
 ##### D4.0b. Where poclso lives
 
-Open. Recommendation: in this repository, in a directory `poclso/`
+Decided (2026-12-12): in `poclso/` in this repository, as recommended.
+
+Recommendation: in this repository, in a directory `poclso/`
 beside the Python package `pocls/`. This keeps the test suite, both
 servers, `PLAN.md` and the port tracking (D4.1d) in one place. A
 change to pocls and the same change to poclso can then be one commit.
@@ -810,7 +816,8 @@ RopeTables, ArgParser and pounicode are already installed under `-OC`.
 
 ##### D4.0d. Which libraries are separate, and which are poclso's modules
 
-Open. Recommendation: keep the chain of installed libraries short.
+Decided, as recommended, by doing it: the pounix additions (D4.2) and
+poJson (D4.3) were made so. Recommendation: keep the chain of installed libraries short.
 That chain is the "five libraries" risk in the analysis.
 
 | Piece | Recommended home | Why |
@@ -826,7 +833,9 @@ pounix, pounicode, ArgParser and poJson. All but poJson exist.
 
 ##### D4.0e. The cache: shared with pocls or not
 
-Open. Recommendation: **the same layout and formats as pocls.** That
+Decided (2026-12-12): the same as pocls's, as recommended.
+
+Recommendation: **the same layout and formats as pocls.** That
 means `<cacheDir>/<key>/sym/`, `modules.json` version 1,
 `scratch-PID`, and keys and content stamps from SHA-256 as pocls makes
 them. Then `test_server.py`'s cache checks hold, and a pocls and a
@@ -848,12 +857,11 @@ The module prefix is decided (2026-12-12): `Pls`, for "pocls" (`PlsRpc`,
 `PlsScanner`). No other Oberon project uses it, and it is easier than
 `Pl` to tell from the runtime's `Platform`, which poclso imports.
 
-Open: the new JSON library's name (poJson is a working name).
+The JSON library is poJson (`tkurtbond/poJson`, 2026-12-12).
 
 #### Phase D4.1: make the test suite the specification
 
-Done (2026-12-12), but for D4.1d, which waits for the first poclso
-module (D4.4). Small changes to pocls's tests and tools, made before any
+Done (2026-12-12; D4.1d with D4.4). Small changes to pocls's tests and tools, made before any
 Oberon. They also make pocls's own behaviour easier to see.
 
 ##### D4.1a. `POCLS_TEST_SERVER`
@@ -888,13 +896,14 @@ the specification, for both servers.
 
 ##### D4.1d. Port tracking
 
-Open; to be done with the first poclso module (D4.4), when there is a
-comment for `tools/port-status` to read. Each poclso module begins with a comment naming the pocls file
+Done (2026-12-12), with D4.4. Each poclso module begins with a comment naming the pocls file
 and the commit it was ported from (`(* Ported from pocls/oberon.py at
 5f95606. *)`). A script, `tools/port-status`, prints
 `git log --oneline <commit>..HEAD -- <file>` for each module, so what
 is still to port is never guessed. This is the main defence against
-"two servers to keep in step".
+"two servers to keep in step". It prints "up to date" for a file with
+nothing since its commit, and takes module files as arguments (all of
+`poclso/src` without).
 
 ##### D4.1e. Transcripts
 
@@ -1062,19 +1071,39 @@ linear in the size.
 
 #### Phase D4.4: a skeleton that gives diagnostics
 
-Open. About 1,500 lines. The goal is the smallest server the editor can
-use.
+Done (2026-12-12), but for D4.4h. About 2,600 lines of server and 600
+of tests (the estimate was 1,500). The goal is the smallest server the
+editor can use. Every module is ported from pocls at fdb3ce5
+(`tools/port-status`, D4.1d). Besides `Scratch` and the diagnostics part
+of `test_everything` (which then stops at hover, D4.6), it passes
+`test_only_what_changed`, `test_strict`, `test_many_opens` and
+`test_no_watched_files`: `make check` runs these, `make check-all` all
+of `test_server.py`. Where it differs from pocls for now:
+
+- Interfaces are written bottom up with `-emit-interface` already, as
+  diagnostics in a module that imports another need them, but without
+  what D4.5 adds: library ownership, the poc stamp and `modules.json`.
+  So each start writes the interfaces again, and a library module's
+  source is treated as the project's.
+- No name index (`-index`), so nothing is indexed while idle.
+- Only `positionEncoding` and `textDocumentSync` are advertised;
+  `documentSymbol` (not advertised) is answered with null until D4.6.
 
 ##### D4.4a. Build and layout
 
-Open. `poclso/` with its `GNUmakefile` built with `-OC`: `make`,
+Done (2026-12-12). `poclso/` with its `GNUmakefile` built with `-OC`: `make`,
 `make check` (its Oberon unit tests, then `test_server.py` with
 `POCLS_TEST_SERVER`), and `make install`, which installs `poclso` in
-`$(PREFIX)/bin`. Builds go in `build/`, never `/tmp`.
+`$(PREFIX)/bin`. Builds go in `build/`, never `/tmp`. The unit tests
+are `test/*Test.Mod` (Sha256Test, PositionsTest, ScannerTest,
+ParseOutputTest, on a small `Check` module) and
+`test/sha256-compare.py`; `make check` then runs `SERVER_TESTS`, the
+`test_server.py` tests the phases done should pass, to which each phase
+adds its own, and `make check-all` runs them all.
 
 ##### D4.4b. `PlsRpc` (`rpc.py`)
 
-Open. Read headers to the blank line, then exactly `Content-Length`
+Done (2026-12-12). Read headers to the blank line, then exactly `Content-Length`
 bytes, from descriptor 0, with `UnixFiles.WaitReadable` for the time
 limit. A malformed header is logged and skipped, not trapped. The
 header and body are written to descriptor 1 in one write where
@@ -1082,7 +1111,10 @@ possible.
 
 ##### D4.4c. `PlsServer`: the loop, dispatch and settings (`server.py`, part)
 
-Open. A RopeTables table from method name to handler. Unknown methods
+Done (2026-12-12). Also `PlsLog` and `Poclso`, the program; the loop
+waits in slices of 200 ms so that a stop request is seen. pocls has no
+-32602 (bad params end in -32603 from the exception): poclso's says
+what is missing, not a JSON Pointer. A RopeTables table from method name to handler. Unknown methods
 get -32601, a request before `initialize` gets -32002, and bad params
 get -32602 with the JSON Pointer of the bad value. `initialize`
 (capabilities as pocls gives them, position encoding as agreed),
@@ -1093,7 +1125,7 @@ through ArgParser.
 
 ##### D4.4d. `PlsPaths`, `PlsUris`, `PlsPositions`
 
-Open. Paths over ropes (join, dirname, basename, splitext, normpath as
+Done (2026-12-12), and `PlsFiles` for what poc.py does with files. Paths over ropes (join, dirname, basename, splitext, normpath as
 Python's `os.path` does, abspath, expanduser), with tests taken from
 Python's behaviour. `file://` URIs both ways, with percent coding
 (after `GeminiUrls`). Positions: utf-8 columns pass through, utf-16
@@ -1103,19 +1135,23 @@ analysis advises.
 
 ##### D4.4e. `PlsSha256`
 
-Open. FIPS 180-4, tested with its vectors and against `hashlib` on
+Done (2026-12-12). FIPS 180-4, tested with its vectors and against `hashlib` on
 random inputs. Hex output as pocls's keys use it.
 
 ##### D4.4f. `PlsRun`
 
-Open. Runs poc with arguments as a list, a working directory, both
+Done (2026-12-12). Runs poc with arguments as a list, a working directory, both
 pipes read through `WaitAny` into ropes, and the time limit from
 settings. It says whether the run ended, timed out or could not start.
 "poc not found" is reported as pocls reports it.
 
 ##### D4.4g. Diagnostics for the open module
 
-Open. `didOpen`/`didChange`/`didClose`/`didSave`, the pause before a
+Done (2026-12-12), but for SIGHUP (D4.4h). `PlsPoc` holds `parse_output`
+(`test/ParseOutputTest.Mod`) and the part of `Project` that checks; the
+scanner's header and word at a position (`PlsScanner`, part of D4.6a,
+with `test/ScannerTest.Mod`) were needed already, for the imports and
+for where a misplaced message goes. `didOpen`/`didChange`/`didClose`/`didSave`, the pause before a
 check, and `poc -check` on the scratch copy. `parse_output`
 (`test_poc_output.py` ported) and `publishDiagnostics`. The scratch
 directory is made at start, removed on `exit`, SIGTERM and SIGHUP
@@ -1124,6 +1160,15 @@ removed at start through `Alive`.
 
 Done when the `Scratch` test and the diagnostics part of
 `test_everything` pass. From here on, poclso can be tried in Emacs.
+
+##### D4.4h. SIGHUP
+
+Open. pocls removes its scratch directory on SIGHUP too; poclso does on
+SIGTERM and SIGINT only, because `StopRequests` catches only those two.
+A hang-up kills poclso, and the next server to start removes the
+directory it leaves. Needs SIGHUP in `StopRequests`, which is
+Peaseblossom's run-time library: a change there, under its rules, after
+asking; or a handler of poclso's own.
 
 #### Phase D4.5: the interface cache (`poc.py`'s `Project`)
 

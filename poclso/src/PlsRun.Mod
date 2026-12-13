@@ -29,23 +29,40 @@ TYPE
     error*: Rope           (* for notFound and failed *)
   END;
 
-VAR buf: ARRAY BufLen OF CHAR;
+VAR outBuf, errBuf: Ropes.Chars;  (* Run's, kept from one run to the next *)
 
-PROCEDURE Drain(fd: LONGINT; VAR into: Rope; VAR open: BOOLEAN);
-(* Reads what fd has now; open FALSE at its end *)
-VAR n: LONGINT; err: UnixErrors.Error;
+PROCEDURE Drain(fd: LONGINT; VAR b: Ropes.Chars; VAR len: LONGINT; VAR open: BOOLEAN);
+(* Reads what fd has now into b[len ..]; open FALSE at its end.  Unlike
+   pocls's, into a buffer, one rope made of it at the end, not one for
+   each read (E9) *)
+VAR n, i: LONGINT; err: UnixErrors.Error; more: Ropes.Chars;
 BEGIN
-  IF UnixFiles.Read(fd, buf, 0, BufLen, n, err) & (n > 0) THEN
-    into := Ropes.Cat(into, Ropes.FromSubchars(buf, 0, n))
+  IF b = NIL THEN NEW(b, 2 * BufLen) END;
+  IF LEN(b^) - len < BufLen THEN
+    NEW(more, 2 * LEN(b^));
+    FOR i := 0 TO len - 1 DO more[i] := b[i] END;
+    b := more
+  END;
+  IF UnixFiles.Read(fd, b^, len, BufLen, n, err) & (n > 0) THEN INC(len, n)
   ELSE open := FALSE
   END
 END Drain;
+
+PROCEDURE Taken(VAR b: Ropes.Chars; len: LONGINT): Rope;
+(* b[0 .. len-1] as a rope, NIL if empty; b dropped if it grew large *)
+VAR r: Rope;
+BEGIN
+  r := NIL;
+  IF len > 0 THEN r := Ropes.FromSubchars(b^, 0, len) END;
+  IF (b # NIL) & (LEN(b^) > 4 * BufLen * 16) THEN b := NIL END;  (* not 4 MB kept *)
+  RETURN r
+END Taken;
 
 PROCEDURE Run*(args: Ropes.Pieces; nargs: LONGINT; dir: Rope; timeoutMs: LONGINT; VAR r: Result);
 (* Runs args[0] (looked for on PATH if it has no "/") with args[1..nargs-1]
    in the directory dir (NIL: this one), for at most timeoutMs ms. *)
 VAR cmd: UnixProcesses.Command; p: UnixProcesses.Process; err: UnixErrors.Error;
-    c: Ropes.Chars; i, n, count, left: LONGINT; fds: ARRAY 2 OF LONGINT;
+    c: Ropes.Chars; i, n, count, left, outLen, errLen: LONGINT; fds: ARRAY 2 OF LONGINT;
     ready: ARRAY 2 OF BOOLEAN; outOpen, errOpen, ok, done: BOOLEAN;
     start, pause: HUGEINT;
 BEGIN
@@ -63,7 +80,7 @@ BEGIN
     RETURN
   END;
   start := Clocks.Monotonic();
-  outOpen := TRUE; errOpen := TRUE;
+  outOpen := TRUE; errOpen := TRUE; outLen := 0; errLen := 0;
   WHILE (outOpen OR errOpen) & (r.outcome = ended) DO
     n := 0;
     IF outOpen THEN fds[n] := p.out; INC(n) END;
@@ -78,12 +95,13 @@ BEGIN
       ELSIF count > 0 THEN
         i := 0;
         IF outOpen THEN
-          IF ready[i] THEN Drain(p.out, r.out, outOpen) END; INC(i)
+          IF ready[i] THEN Drain(p.out, outBuf, outLen, outOpen) END; INC(i)
         END;
-        IF errOpen & ready[i] THEN Drain(p.err, r.err, errOpen) END
+        IF errOpen & ready[i] THEN Drain(p.err, errBuf, errLen, errOpen) END
       END
     END
   END;
+  r.out := Taken(outBuf, outLen); r.err := Taken(errBuf, errLen);
   (* Both pipes are at their end: the program has exited, or soon will,
      unless it closed them itself.  It is seldom reaped yet, so the
      pause between polls starts at 0.1 ms and doubles up to 5 ms: a

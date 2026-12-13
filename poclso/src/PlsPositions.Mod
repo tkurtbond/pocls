@@ -92,6 +92,11 @@ BEGIN
   n := Ropes.Length(line);
   end := column - 1;
   IF end < 0 THEN end := 0 ELSIF end > n THEN end := n END;
+  (* Unlike pocls, bytes all ASCII before the column, as they mostly
+     are, are the characters, so that nothing is copied (E9) *)
+  i := 0;
+  WHILE (i < end) & (Ropes.Fetch(line, i) < 80X) DO INC(i) END;
+  IF i = end THEN RETURN end END;
   s := Ropes.ToChars(line);
   i := 0; chars := 0;
   WHILE i < end DO

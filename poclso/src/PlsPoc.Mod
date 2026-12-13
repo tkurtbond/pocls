@@ -100,11 +100,19 @@ TYPE
     indexes: RopeTables.Table;         (* path -> the IndexEntry of its last check that gave one *)
     files: RopeTables.Table;           (* path -> FileText: TextOf's last read of it (E8) *)
     textHashes: RopeTables.Table;      (* path -> TextHashed: StartText's last hash of its text (E8) *)
-    absDirs: RopeTables.Table          (* dir -> TextEntry: Locate's Abspath of it (E8) *)
+    absDirs: RopeTables.Table;         (* dir -> TextEntry: Locate's Abspath of it (E8) *)
+    located: RopeTables.Table;         (* dir -> Located: WriteInterfaces's Locate (E9) *)
+    locatedDirs: RopeTables.Table;     (* dir -> SearchedDir: the directories it searched *)
+    locateGen, locatedGen: LONGINT;    (* changes to open documents and settings; as of located *)
+    locatedRecent: BOOLEAN;            (* a directory searched changed too recently to tell *)
+    headers: RopeTables.Table          (* path -> HeaderEntry: HeaderOf's (E9) *)
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
   TextHashed = POINTER TO RECORD (RopeTables.EntryDesc) text: Rope; h: Hasher END;
+  Located = POINTER TO RECORD (RopeTables.EntryDesc) modules: RopeTables.Table END;  (* module -> TextEntry *)
+  SearchedDir = POINTER TO RECORD (RopeTables.EntryDesc) exists: BOOLEAN; stamp: PlsFiles.Stamp END;
+  HeaderEntry = POINTER TO RECORD (RopeTables.EntryDesc) text: Rope; h: PlsScanner.Header END;
 
 CONST
   summaryLines* = 24;       (* an interface this long or shorter is shown whole *)
@@ -699,7 +707,7 @@ BEGIN
   NEW(p); p.root := root; p.cacheRoot := cacheRoot; p.settings := settings;
   p.openTexts := RopeTables.New(NIL);
   p.files := RopeTables.New(NIL); p.absDirs := RopeTables.New(NIL);
-  p.textHashes := RopeTables.New(NIL);
+  p.textHashes := RopeTables.New(NIL); p.headers := RopeTables.New(NIL);
   Configure(p);
   RETURN p
 END NewProject;
@@ -709,20 +717,22 @@ BEGIN PlsFiles.RemoveTree(p.scratch)
 END Close;
 
 PROCEDURE Reconfigure*(p: Project; VAR settings: Settings);
-BEGIN Close(p); p.settings := settings; Configure(p)
+BEGIN Close(p); p.settings := settings; Configure(p); INC(p.locateGen)
 END Reconfigure;
 
 PROCEDURE SetOpenText*(p: Project; path, text: Rope);
 VAR e: TextEntry;
-BEGIN NEW(e); e.text := text; RopeTables.Put(p.openTexts, path, e)
+BEGIN
+  IF RopeTables.Find(p.openTexts, path) = NIL THEN INC(p.locateGen) END;
+  NEW(e); e.text := text; RopeTables.Put(p.openTexts, path, e)
 END SetOpenText;
 
 PROCEDURE ForgetOpenText*(p: Project; path: Rope);
-BEGIN IF RopeTables.Delete(p.openTexts, path) THEN END
+BEGIN IF RopeTables.Delete(p.openTexts, path) THEN INC(p.locateGen) END
 END ForgetOpenText;
 
 PROCEDURE ClearOpenTexts*(p: Project);
-BEGIN RopeTables.Clear(p.openTexts)
+BEGIN RopeTables.Clear(p.openTexts); INC(p.locateGen)
 END ClearOpenTexts;
 
 PROCEDURE EnvImportPath*(VAR l: Ropes.PieceList);
@@ -809,6 +819,70 @@ BEGIN
   END;
   RETURN NIL
 END Locate;
+
+PROCEDURE StartLocating(p: Project);
+(* before a walk of WriteInterfaces: forgets what LocatedFrom found if a
+   document was opened or closed, the settings changed, or a directory
+   it searched changed (a file made, removed or renamed in it) *)
+VAR ok: BOOLEAN; e: RopeTables.Entry; d: SearchedDir; st: PlsFiles.Stamp;
+BEGIN
+  ok := (p.located # NIL) & (p.locatedGen = p.locateGen) & ~p.locatedRecent;
+  e := NIL;
+  IF ok THEN e := RopeTables.First(p.locatedDirs) END;
+  WHILE ok & (e # NIL) DO
+    d := e(SearchedDir);
+    IF d.exists THEN ok := PlsFiles.GetStamp(d.key, st) & PlsFiles.SameStamp(st, d.stamp)
+    ELSE ok := ~PlsFiles.Stat(d.key, st)
+    END;
+    e := RopeTables.Next(e)
+  END;
+  IF ~ok THEN
+    p.located := RopeTables.New(NIL); p.locatedDirs := RopeTables.New(NIL);
+    p.locatedGen := p.locateGen; p.locatedRecent := FALSE
+  END
+END StartLocating;
+
+PROCEDURE LocatedFrom(p: Project; module, fromDir: Rope): Rope;
+(* Locate(p, module, fromDir), kept from one walk of WriteInterfaces to
+   the next while StartLocating finds nothing it depends on changed: a
+   walk looks for each module once for each module that imports it, and
+   a check walks all a module imports.  Unlike pocls, which looks every
+   time (E9) *)
+VAR e: RopeTables.Entry; l: Located; t: TextEntry; dirs: Ropes.PieceList; i: LONGINT; a: Rope;
+    d: SearchedDir;
+BEGIN
+  e := RopeTables.Find(p.located, fromDir);
+  IF e = NIL THEN
+    SearchDirs(p, fromDir, dirs);
+    FOR i := 0 TO dirs.n - 1 DO
+      a := AbsDir(p, dirs.items[i]);
+      IF RopeTables.Find(p.locatedDirs, a) = NIL THEN
+        NEW(d); d.exists := PlsFiles.Stat(a, d.stamp);
+        IF d.exists & ~PlsFiles.GetStamp(a, d.stamp) THEN p.locatedRecent := TRUE END;
+        RopeTables.Put(p.locatedDirs, a, d)
+      END
+    END;
+    NEW(l); l.modules := RopeTables.New(NIL); RopeTables.Put(p.located, fromDir, l)
+  ELSE l := e(Located)
+  END;
+  e := RopeTables.Find(l.modules, module);
+  IF e # NIL THEN RETURN e(TextEntry).text END;
+  NEW(t); t.text := Locate(p, module, fromDir); RopeTables.Put(l.modules, module, t);
+  RETURN t.text
+END LocatedFrom;
+
+PROCEDURE HeaderOf(p: Project; path, text: Rope; VAR h: PlsScanner.Header);
+(* PlsScanner.ParseHeader(text, h), kept while path's text is the same
+   rope: a check reads the header of each module it reaches, often the
+   same texts as the last. Unlike pocls, which parses it every time (E9) *)
+VAR e: RopeTables.Entry; he: HeaderEntry;
+BEGIN
+  e := RopeTables.Find(p.headers, path);
+  IF (e # NIL) & (e(HeaderEntry).text = text) THEN h := e(HeaderEntry).h; RETURN END;
+  PlsScanner.ParseHeader(text, h);
+  IF e = NIL THEN NEW(he); RopeTables.Put(p.headers, path, he) ELSE he := e(HeaderEntry) END;
+  he.text := text; he.h := h
+END HeaderOf;
 
 PROCEDURE IsSource*(name: Rope): BOOLEAN;
 BEGIN
@@ -1056,7 +1130,7 @@ PROCEDURE Emit(p: Project; path, text: Rope; VAR r: Result): BOOLEAN;
 VAR h: PlsScanner.Header; key, sym, given, hash: Rope; e: RopeTables.Entry;
     state: ModuleState; args: Ropes.PieceList; run: PlsRun.Result;
 BEGIN
-  PlsScanner.ParseHeader(text, h);
+  HeaderOf(p, path, text, h);
   key := DependencyKey(p, h, path, text);
   IF h.name # NIL THEN sym := PlsPaths.Join(p.symDir, Ropes.AppendString(h.name, ".sym"))
   ELSE sym := NIL
@@ -1100,7 +1174,7 @@ PROCEDURE WriteInterfaces(p: Project; path, text: Rope; VAR r: Result;
 VAR h: PlsScanner.Header; i, j: LONGINT; fromDir, src, srcText, library: Rope; k: KeyEntry;
     sub: Ropes.PieceList;
 BEGIN
-  PlsScanner.ParseHeader(text, h);
+  HeaderOf(p, path, text, h);
   fromDir := PlsPaths.Dirname(path);
   FOR i := 0 TO h.count - 1 DO
     library := LibraryOf(p, h.imports[i].module);
@@ -1111,7 +1185,7 @@ BEGIN
         RopeTables.Put(read, h.imports[i].module, k)
       END
     ELSE
-      src := Locate(p, h.imports[i].module, fromDir);
+      src := LocatedFrom(p, h.imports[i].module, fromDir);
       IF RopeTables.Find(read, h.imports[i].module) = NIL THEN
         NEW(k); k.value := SymOf(p, h.imports[i].module, src);
         RopeTables.Put(read, h.imports[i].module, k)
@@ -1150,6 +1224,7 @@ BEGIN
   read := RopeTables.New(NIL);
   Ropes.ClearList(chain); Ropes.AppendPiece(chain, path);
   Ropes.ClearList(done);
+  StartLocating(p);
   IF ~WriteInterfaces(p, path, text, r, chain, done, read) THEN SaveModules(p); RETURN END;
   SaveModules(p);
   StartText(p, s, path, text);
@@ -1360,6 +1435,7 @@ BEGIN
     IF text # NIL THEN
       InitResult(r);
       Ropes.ClearList(chain); Ropes.AppendPiece(chain, fromPath); Ropes.ClearList(done);
+      StartLocating(p);
       IF ~WriteInterfaces(p, fromPath, text, r, chain, done, RopeTables.New(NIL)) THEN
         SaveModules(p); RETURN NIL
       END;

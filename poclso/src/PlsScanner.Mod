@@ -68,15 +68,31 @@ TYPE
     onQualifier*: BOOLEAN           (* the position is on the qualifier *)
   END;
 
+  Interned = POINTER TO InternedDesc;  (* an entry of an Interner *)
+  InternedDesc = RECORD
+    text: Rope;
+    hash: LONGINT;
+    next: Interned
+  END;
+  Buckets = POINTER TO ARRAY OF Interned;
+
+  (* One rope for each text, looked up by its characters, so that a text
+     seen before allocates nothing.  Unlike pocls, which has no need of
+     one (E9). *)
+  Interner* = RECORD
+    buckets: Buckets;          (* NIL until Init *)
+    count: LONGINT
+  END;
+
   Scanner* = RECORD
     text: Rope;
     it: Ropes.Iterator;
     i, n, line, lineStart: LONGINT;
-    texts: RopeTables.Table     (* Tokenize's: one rope for each text, NIL for none *)
+    intern: BOOLEAN;           (* Tokenize's: one rope for each text, in names *)
+    names: Interner;
+    buf: ARRAY 64 OF CHAR      (* a token's characters, to look it up *)
   END;
 
-  Text = POINTER TO TextDesc;  (* an entry of Scanner.texts *)
-  TextDesc = RECORD (RopeTables.EntryDesc) END;
 
   Pos* = RECORD line*, col*: LONGINT END;
 
@@ -146,6 +162,7 @@ TYPE
   PlaceDesc = RECORD (RopeTables.EntryDesc) symbol: Symbol END;
 
 VAR keywords: Rope;
+  scratch: TokenList;  (* Tokenize's *)
 
 PROCEDURE IsLetter(c: CHAR): BOOLEAN;
 BEGIN RETURN (c >= "A") & (c <= "Z") OR (c >= "a") & (c <= "z") OR (c = "_")
@@ -209,20 +226,57 @@ END IsName;
 PROCEDURE Start*(VAR s: Scanner; text: Rope);
 BEGIN
   s.text := text; s.n := Ropes.Length(text); s.i := 0; s.line := 0; s.lineStart := 0;
-  s.it := Ropes.NewIterator(text, 0); s.texts := NIL
+  s.it := Ropes.NewIterator(text, 0); s.intern := FALSE
 END Start;
 
-PROCEDURE Shared(VAR s: Scanner; text: Rope): Rope;
-(* text, or the rope of the same text an earlier token of s has: a
-   module's index keeps its tokens, and most are the same few symbols,
-   keywords and names, so that one rope for each saves most of the
-   memory their texts took (D4.8b) *)
-VAR e: RopeTables.Entry; t: Text;
+PROCEDURE InitInterner*(VAR in: Interner);
+BEGIN NEW(in.buckets, 256); in.count := 0
+END InitInterner;
+
+PROCEDURE Intern*(VAR in: Interner; VAR chars: ARRAY OF CHAR; start, len: LONGINT): Rope;
+(* chars[start .. start+len-1] as a rope, the one in has if it has one *)
+VAR h, i, b: LONGINT; e, f: Interned; more: Buckets; same: BOOLEAN;
 BEGIN
-  e := RopeTables.Find(s.texts, text);
-  IF e # NIL THEN RETURN e.key END;
-  NEW(t); RopeTables.Put(s.texts, text, t);
-  RETURN text
+  IF len <= 0 THEN RETURN Ropes.FromString("") END;
+  h := len;
+  FOR i := start TO start + len - 1 DO h := (h * 33 + ORD(chars[i])) MOD 16777213 END;
+  e := in.buckets[h MOD LEN(in.buckets^)];
+  WHILE e # NIL DO
+    IF (e.hash = h) & (Ropes.Length(e.text) = len) THEN
+      i := 0; same := TRUE;
+      WHILE same & (i < len) DO same := Ropes.Fetch(e.text, i) = chars[start + i]; INC(i) END;
+      IF same THEN RETURN e.text END
+    END;
+    e := e.next
+  END;
+  IF in.count >= 2 * LEN(in.buckets^) THEN
+    NEW(more, 4 * LEN(in.buckets^));
+    FOR i := 0 TO LEN(in.buckets^) - 1 DO
+      e := in.buckets[i];
+      WHILE e # NIL DO
+        f := e.next; b := e.hash MOD LEN(more^);
+        e.next := more[b]; more[b] := e; e := f
+      END
+    END;
+    in.buckets := more
+  END;
+  NEW(e); e.text := Ropes.FromSubchars(chars, start, len); e.hash := h;
+  b := h MOD LEN(in.buckets^); e.next := in.buckets[b]; in.buckets[b] := e;
+  INC(in.count);
+  RETURN e.text
+END Intern;
+
+PROCEDURE Shared(VAR s: Scanner; start, len: LONGINT): Rope;
+(* text[start .. start+len-1], the rope an earlier token of s with the
+   same text has if there is one: a module's index keeps its tokens, and
+   most are the same few symbols, keywords and names, so that one rope
+   for each saves most of the memory their texts took (D4.8b).  Unlike
+   pocls, looked up by the characters, so that a token seen before
+   allocates nothing (E9). *)
+BEGIN
+  IF len > LEN(s.buf) THEN RETURN Ropes.Substring(s.text, start, len) END;
+  Ropes.Blit(s.text, start, s.buf, 0, len);
+  RETURN Intern(s.names, s.buf, 0, len)
 END Shared;
 
 PROCEDURE At(VAR s: Scanner; j: LONGINT): CHAR;
@@ -307,8 +361,9 @@ BEGIN
     t.kind := symbol
   END;
   (* the token is text[s.i .. j] *)
-  t.text := Ropes.Substring(s.text, s.i, j + 1 - s.i);
-  IF s.texts # NIL THEN t.text := Shared(s, t.text) END;
+  IF s.intern THEN t.text := Shared(s, s.i, j + 1 - s.i)
+  ELSE t.text := Ropes.Substring(s.text, s.i, j + 1 - s.i)
+  END;
   t.endColumn := SHORT(j + 1 - s.lineStart);
   s.i := j + 1;
   RETURN TRUE
@@ -344,11 +399,20 @@ BEGIN
 END Trimmed;
 
 PROCEDURE Tokenize*(text: Rope): TokenList;
-(* tokenize(text): the tokens of text, comments (nested) left out *)
-VAR s: Scanner; t: Token; tl: TokenList;
+(* tokenize(text): the tokens of text, comments (nested) left out.
+   Unlike pocls's, the tokens are put in scratch, kept from one call to
+   the next, then copied to an array of their size: allocated once, and
+   the length an index keeps (E9) *)
+VAR s: Scanner; t: Token; tl: TokenList; i: LONGINT;
 BEGIN
-  tl := NewList(); Start(s, text); s.texts := RopeTables.New(NIL);
-  WHILE Next(s, t) DO Add(tl, t) END;
+  IF scratch = NIL THEN scratch := NewList() END;
+  scratch.n := 0;
+  Start(s, text); s.intern := TRUE; InitInterner(s.names);
+  WHILE Next(s, t) DO Add(scratch, t) END;
+  NEW(tl); tl.n := scratch.n;
+  IF tl.n > 0 THEN NEW(tl.t, tl.n) ELSE NEW(tl.t, 1) END;
+  FOR i := 0 TO scratch.n - 1 DO tl.t[i] := scratch.t[i] END;
+  IF LEN(scratch.t^) > 1000000 THEN scratch := NIL END;  (* not 40 MB kept *)
   RETURN tl
 END Tokenize;
 

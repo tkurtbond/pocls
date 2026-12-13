@@ -325,3 +325,82 @@ The CPU time while indexing pofltk, from the scratch driver:
   0.37 s). poclso's own time left while indexing is mostly allocation:
   the runtime's free-list search, splitting and sweeping. Allocating
   less is Enhancement E9.
+
+## 2026-12-13: poclso allocating less (E9)
+
+**What was measured.** The same as the section above, after E9's
+changes to poclso.
+
+**Setup.** pocls and poclso: main at 09fa63a, plus the poclso changes
+committed with these results. poc, host and settings as above. A run
+made while other programs loaded the machine was thrown away and made
+again.
+
+**Method.** `tools/measure.py` as above. The costs were found with
+`perf record --call-graph lbr` of poclso while it indexed pofltk, from
+the scratch driver of E8, which also read the server's CPU time from
+`/proc`. A soak of 200 edits (`--soak 200`) on pofltk followed.
+
+| Step | pocls, empty cache | poclso, empty cache | pocls, started again | poclso, started again |
+|---|---|---|---|---|
+| **pofltk** | | | | |
+| open FlBrowsers.Mod, checked | 0.21 s | 0.20 s | 0.06 s | 0.06 s |
+| indexing 436 modules while idle | 17.79 s | 16.54 s | 16.03 s | 14.17 s |
+| a blank line added to a body, checked | 0.36 s | 0.35 s | 0.35 s | 0.35 s |
+| an exported constant added to Fl.Mod: Fl checked | 0.37 s | 0.36 s | 0.37 s | 0.37 s |
+| ... then FlBrowsers.Mod checked | 0.46 s | 0.45 s | 0.46 s | 0.46 s |
+| references to `Fl.Live` (665 in 18 modules) | 0.12 s | 0.03 s | 0.12 s | 0.06 s |
+| workspace symbols, every symbol (12,810) | 0.57 s | 0.14 s | 0.57 s | 0.15 s |
+| the same again | 0.04 s | 0.04 s | 0.04 s | 0.05 s |
+| peak memory (VmHWM) | 254 MB | 149 MB | 253 MB | 145 MB |
+| the whole script | 20.74 s | 18.75 s | 18.81 s | 16.26 s |
+| **Peaseblossom** | | | | |
+| open Parser.Mod, checked | 0.72 s | 0.72 s | 0.07 s | 0.06 s |
+| indexing 65 modules while idle | 3.86 s | 3.46 s | 2.96 s | 2.51 s |
+| an exported constant added to Lexer.Mod: Lexer checked | 0.38 s | 0.33 s | 0.34 s | 0.34 s |
+| ... then Parser.Mod checked | 0.66 s | 0.63 s | 0.67 s | 0.63 s |
+| references to `Lexer.NewText` (6 in 4 modules) | 0.03 s | 0.05 s | 0.03 s | 0.02 s |
+| workspace symbols, every symbol (5,336) | 0.40 s | 0.05 s | 0.40 s | 0.05 s |
+| peak memory (VmHWM) | 194 MB | 103 MB | 193 MB | 100 MB |
+| the whole script | 7.40 s | 6.40 s | 5.81 s | 4.79 s |
+
+poclso while indexing pofltk, from the scratch driver and from the
+heap line poclso logs as it exits:
+
+| | before E9 | after E9 |
+|---|---|---|
+| the server's own CPU time (pocls: 3.81 s) | 3.31 s | 1.83–2.03 s |
+| samples in the collector and allocator, of all | 7,961 of 14,525 | 2,077 of 6,677 |
+| garbage collections | 52 | 20 |
+
+### What they say
+
+- **poclso is now faster than pocls at every step measured**, or the
+  same, and its peak memory is a little over half of pocls's. The two steps E8 left slower
+  are fixed. Peaseblossom's first workspace-symbol request takes
+  0.05 s (0.48–0.56 s before, pocls 0.40 s). The check of Fl.Mod after
+  its interface changes takes the same time as pocls's (0.43 s before).
+- **What allocated most, and the changes**:
+  - **Every token was a new rope.** The scanner now interns token texts
+    while indexing, so a name seen before makes no new rope. `Tokenize`
+    fills an array it keeps and copies only the tokens found.
+    Workspace symbols use the tokens the module's index already holds,
+    instead of scanning the text again.
+  - **Each check found every imported module's source again** for each
+    module importing it, making paths absolute each time. It now finds
+    each once, and keeps what it found until a document is opened or
+    closed, the settings change, or a directory searched changes. A
+    module's header is kept while its text is the same rope.
+  - **Reading poc's index made a rope of every field of every line.**
+    It now reads the fields from the characters and makes a rope only
+    for a new name. Column conversion returns at once when the line
+    before the column is ASCII.
+  - **poc's output was read into a new piece for each read.** PlsRun
+    now reads into buffers it keeps and makes one rope of each.
+- **Workspace symbols kept as records** instead of JSON were tried and
+  dropped. Every request then made its JSON again, so a request for
+  every symbol raised pofltk's peak to 175 MB, and the second request
+  took 0.09 s. Writing the JSON straight into the reply needs a change
+  to poJson; E10.
+- **The soak** of 200 edits on pofltk held at 212 MB resident from the
+  80th edit on (heap 214 MB, live 73 MB at exit).

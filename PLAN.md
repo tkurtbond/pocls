@@ -1557,16 +1557,46 @@ about one garbage collection; E9.
 
 ### Enhancement E9: poclso allocating less
 
-Open. Found in D4.8b and E8. What poclso still spends of its own time
-while indexing is mostly allocation: the runtime's free-list search,
-splitting and sweeping, and the collections that allocation starts.
-A collection in a request makes two steps slower than pocls's (E8):
-Peaseblossom's first workspace-symbol request and a check of Fl.Mod.
-Allocating less would also lower memory. A census at D4.8b gave these:
-- token arrays: 38 MB at 64 bytes a token, so about 24 MB at 40;
-- `Use`: 9 MB;
-- `Span`: 8 MB;
-- the kept workspace symbols as JSON objects: 17 MB.
+Done (2026-12-13; `docs/performance-results.md`, "poclso allocating
+less"). Found in D4.8b and E8. Most of poclso's own time while indexing
+went to allocation: the runtime's free-list search, splitting and
+sweeping, and the collections that allocation starts. A collection in a
+request made two steps slower than pocls's (E8): Peaseblossom's first
+workspace-symbol request and a check of Fl.Mod. A profile found what
+allocated most, and these changes reduced it:
+- The scanner interns the texts of a module's tokens while it indexes
+  it, so a name seen before makes no new rope. `Tokenize` fills an
+  array it keeps and copies only the tokens it found. Workspace
+  symbols use the tokens the module's index already has.
+- A check finds each imported module's source once a walk, not once
+  for each module that imports it. The places found are kept until a
+  document is opened or closed, the settings change, or a directory
+  searched changes. A module's header is kept while its text is the
+  same.
+- `PlsIndex.Parse` reads poc's index from its characters and makes a
+  rope only for a new name. `PocToColumn` returns the column at once
+  when the line is ASCII before it.
+- `PlsRun` reads poc's output into buffers it keeps and makes one rope
+  of each, not one piece for each read.
+
+poclso's own CPU time while indexing pofltk fell from 3.3 s to
+1.8–2.0 s (pocls: 3.8 s), and its collections from 52 to 20. Peaseblossom's
+first workspace-symbol request takes 0.05 s (pocls: 0.40 s), and the
+check of Fl.Mod is as fast as pocls's. Peak memory on pofltk fell from
+183–188 MB to 145–149 MB. Keeping workspace symbols as records, and
+making their JSON only when sent, was tried and dropped (E10).
+
+### Enhancement E10: Workspace symbols kept as records and written as sent
+
+Open. Found in E9. poclso keeps each module's workspace symbols as JSON
+objects, about 1.3 KB each, 17 MB of pofltk's live memory. Kept as
+records (name, kind, container, range: about 80 bytes), each request
+made the JSON again. The heap then grew by the reply's objects. On
+pofltk the peak was 175 MB instead of 147 MB, and a second request took
+0.09 s instead of 0.05 s. Writing each record's JSON straight into the
+reply would avoid both. poJson's `Write` writes only its own kinds of
+value, so this needs a change to poJson: a value that writes itself, or
+a reply written in pieces. Ask before changing poJson.
 
 ## Bug Fixes
 

@@ -2924,7 +2924,9 @@ BEGIN
     RETURN kept.symbols
   END;
   symbols := Json.NewArray();
-  tl := PlsScanner.Tokenize(text);
+  (* Unlike pocls, the index's tokens when there is an index: the same
+     text's, made already (E9) *)
+  IF ix # NIL THEN tl := PlsIndex.Tokens(ix) ELSE tl := PlsScanner.Tokenize(text) END;
   module := PlsScanner.Outline(tl);
   IF module # NIL THEN
     lines := PlsPositions.SplitLines(text);

@@ -1413,7 +1413,7 @@ then follow the chosen server.
 
 Open. After the switch, not before. Read the editor in one `Tasks`
 task while poc's pipes are read in others. Kill a check that a newer
-edit has made stale (E6). Answer scanner-only requests (hover,
+edit has made stale (E6 does this without tasks). Answer scanner-only requests (hover,
 outline, completion) while indexing runs. This is the gain pocls can't
 offer without threads, and it is new design. It gets its own phases
 when it starts.
@@ -1566,8 +1566,37 @@ its `.pocls.json`) differ only in the server's name.
 
 ### Enhancement E6: Cancel a check a newer edit has made useless
 
-Open. Cancel a check that a newer edit has made useless (poc runs are
-short now, so the loop simply finishes the check first).
+Done (2026-12-13). A check that a newer edit has made useless is
+stopped, and the new text is checked instead. Before, the loop finished
+the check first, which was mostly harmless, as poc runs are short, but
+a slow check (a large module, a slow machine) held up every edit
+behind it.
+
+- **What is stopped.** Only the final `poc -check` run, while it
+  runs, and the check before each interface it would write. An
+  `-emit-interface` run is never killed, so no `.sym` is left half
+  written.
+- **How it is noticed.** While `-check` runs, the server waits on poc's
+  pipes and on the client's input together. When the client has
+  written, its messages are read, without being handled, into a queue
+  (`rpc.Connection.poll`, `PlsRpc.Poll`), which the main loop reads
+  first.
+- **What makes a check useless** (`Server._makes_useless`,
+  `PlsServer.MakesUseless`): `didOpen`, `didChange` or `didClose` of
+  the module checked, or of a module whose interface it reads
+  (`Project.imported_sources`); `didChangeWatchedFiles` for one of
+  them; `didChangeConfiguration`, `didChangeWorkspaceFolders`,
+  `shutdown` and `exit`.
+- **After.** The log says `cancelled PATH after N.NN s`. The module
+  and the checks still waiting are put back, and handled after the
+  queued messages, which schedule them again.
+
+Checks while indexing in the background are not stopped: each is one
+module and a step between messages. poclso does the same, with
+`PlsRun`'s `watch` and `Cancel`. `test_cancel` runs a poc wrapper whose
+`-check` sleeps 10 s. It edits the module being checked, and then a
+module it imports, and expects the new diagnostics well within that
+time.
 
 ### Enhancement E7: Packaging alongside poc's
 

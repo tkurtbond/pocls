@@ -1645,6 +1645,59 @@ class EndToEnd(unittest.TestCase):
         emit("MODULE Given;\nVAR b*: INTEGER;\nEND Given.\n", str(sym_dir))
         self.assertIn("b*: INTEGER", self.request("textDocument/hover", pos)["contents"]["value"])
 
+    def test_cancel(self):
+        # a check that an edit has made useless is stopped, and the edited
+        # text checked (E6): poc is a wrapper whose -check, while the file
+        # slow is there, takes it away and sleeps 10 s first
+        self.stop()
+        slow, started = os.path.join(self.tmp.name, "slow"), os.path.join(self.tmp.name, "started")
+        wrapper = os.path.join(self.tmp.name, "poc")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\n'
+                    'for a in "$@"; do\n'
+                    '  if [ "$a" = -check ] && [ -e %s ]; then\n'
+                    '    rm -f %s; touch %s; sleep 10 </dev/null >/dev/null 2>&1\n'
+                    '  fi\n'
+                    'done\n'
+                    'exec %s "$@"\n' % (shlex.quote(slow), shlex.quote(slow), shlex.quote(started),
+                                        shlex.quote(shutil.which(POC))))
+        os.chmod(wrapper, 0o755)
+        self.start(poc=wrapper, indexInBackground=False)   # its checks are not stopped
+
+        def slow_check(uri, text):
+            """Opens uri and waits until its check is sleeping."""
+            open(slow, "w").close()
+            self.open(uri, text)
+            deadline = time.monotonic() + 30
+            while not os.path.exists(started) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(started))
+            os.remove(started)
+
+        def cancelled():
+            with open(os.path.join(self.tmp.name, "log")) as f:
+                return [line.split()[2] for line in f if line.split()[1:2] == ["cancelled"]]
+
+        # an edit of the module checked
+        main_path = os.path.join(self.dir, "Main.Mod")
+        slow_check(self.main_uri, MAIN)
+        begun = time.monotonic()
+        self.notify("textDocument/didChange", {"textDocument": {"uri": self.main_uri, "version": 2},
+                                               "contentChanges": [{"text": MAIN.replace("n := L", "n := x")}]})
+        self.assertEqual(len(self.diagnostics(self.main_uri)), 2)
+        self.assertLess(time.monotonic() - begun, 8)
+        self.assertEqual(cancelled(), [main_path])
+
+        # an edit of a module it imports
+        self.notify("textDocument/didClose", {"textDocument": {"uri": self.main_uri}})
+        self.assertEqual(self.diagnostics(self.main_uri), [])
+        slow_check(self.main_uri, MAIN)
+        begun = time.monotonic()
+        self.open(self.lib_uri, LIB.replace("max* = 10", "maximum* = 10"))
+        self.assertEqual(len(self.diagnostics(self.main_uri)), 2)
+        self.assertLess(time.monotonic() - begun, 8)
+        self.assertEqual(cancelled(), [main_path, main_path])
+
     def test_strict(self):
         # Ext uses an extension (a variable initializer) and imports Lib2,
         # which uses one too

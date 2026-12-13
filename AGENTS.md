@@ -88,6 +88,11 @@ tests, as a change to the specification.
   - `libraries from source: L, M`, after the settings, when the
     workspace holds the sources of every module of libraries L and M
     on the library path (E5)
+  - `cancelled PATH after N.NN s`, for a check stopped because a
+    message that came in made it useless (E6): an edit of the module or
+    of one it imports, or a change of settings or folders. It is not
+    in `tools/transcript.py`'s transcripts, since when it happens
+    depends on timing.
 - **The cache**, under `cacheDir`:
   - `KEY/`, one directory for each project and set of poc arguments;
     `KEY` is 16 hexadecimal digits (the tests use any name).

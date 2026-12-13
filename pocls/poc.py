@@ -25,10 +25,12 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 from . import index as name_index
 from . import oberon, positions
@@ -114,10 +116,16 @@ class Result:
     # nothing the check reads has changed since the last one: poc was not
     # run, and the module's own messages are those of that check
     unchanged: bool = False
+    # stopped by Project.cancel: no messages, and nothing remembered of it
+    cancelled: bool = False
 
 
 class PocNotFound(Exception):
     pass
+
+
+class Cancelled(Exception):
+    """A check stopped because Project.cancel said so (E6)."""
 
 
 # The first line of a file written by Project.interface_file; pocls never
@@ -244,6 +252,12 @@ class Project:
         self._show_cache: dict[tuple[str, str, str], str] = {}
         # path -> the name index of its last check that gave one
         self.indexes: dict[str, name_index.Index] = {}
+        # While set, a check asks it, before each interface it writes,
+        # and while poc -check runs, whenever cancel_fd (the client's
+        # input) can be read, whether to stop: a newer edit has made the
+        # check useless (E6). An interface being written is not stopped.
+        self.cancel: Callable[[], bool] | None = None
+        self.cancel_fd: int | None = None
         self._configure()
 
     # -- directories
@@ -538,13 +552,54 @@ class Project:
 
     # -- running poc
 
-    def _run(self, args: list[str], cwd: str) -> subprocess.CompletedProcess:
+    def _run(self, args: list[str], cwd: str, cancellable: bool = False) -> subprocess.CompletedProcess:
         command = [self.settings.poc] + self.settings.arguments + self._path_args() + args
+        if cancellable and self.cancel is not None and self.cancel_fd is not None:
+            return self._run_cancellable(command, cwd)
         try:
             return subprocess.run(command, cwd=cwd, capture_output=True,
                                   timeout=self.settings.timeout)
         except FileNotFoundError as e:
             raise PocNotFound(self.settings.poc) from e
+
+    def _run_cancellable(self, command: list[str], cwd: str) -> subprocess.CompletedProcess:
+        """subprocess.run's, but poc is killed, and Cancelled raised, when
+        self.cancel says so, asked whenever self.cancel_fd can be read."""
+        try:
+            proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError as e:
+            raise PocNotFound(self.settings.poc) from e
+        out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+        out: dict[int, list[bytes]] = {out_fd: [], err_fd: []}
+        open_fds = [out_fd, err_fd]
+        deadline = time.monotonic() + self.settings.timeout
+        try:
+            while open_fds:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(command, self.settings.timeout)
+                ready, _, _ = select.select(open_fds + [self.cancel_fd], [], [], left)
+                for fd in ready:
+                    if fd == self.cancel_fd:
+                        if self.cancel():
+                            raise Cancelled()
+                        continue
+                    data = os.read(fd, 65536)
+                    if data:
+                        out[fd].append(data)
+                    else:
+                        open_fds.remove(fd)
+            returncode = proc.wait(max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+        return subprocess.CompletedProcess(command, returncode, b"".join(out[out_fd]),
+                                           b"".join(out[err_fd]))
 
     def _scratch_copy(self, path: str, text: str, purpose: str) -> str:
         """text written under path's own file name in a directory of its own."""
@@ -598,6 +653,26 @@ class Project:
             self._write_interfaces(src, src_text, result, chain + (src,), done, read)
             self._emit(src, src_text, result)
 
+    def imported_sources(self, path: str) -> set[str]:
+        """The sources of the modules the module at path imports, directly
+        or not, whose interfaces pocls writes: those whose edits change
+        what its check reads."""
+        found: set[str] = set()
+        todo = [path]
+        while todo:
+            p = todo.pop()
+            text = self.text_of(p)
+            if text is None:
+                continue
+            for imp in oberon.header(text).imports:
+                if self.library_of(imp.module) is not None:
+                    continue
+                src = self.locate(imp.module, os.path.dirname(p))
+                if src is not None and src not in found and src != path:
+                    found.add(src)
+                    todo.append(src)
+        return found
+
     def _sym_of(self, module: str, src: str | None) -> str:
         """The interface poc reads for module: the one pocls writes when
         its source is found; else the first on poc's import path, as
@@ -638,6 +713,8 @@ class Project:
         if state is not None and state.key == key:
             if not state.ok or sym is None or _file_hash(sym) == state.sym:
                 return
+        if self.cancel is not None and self.cancel():
+            raise Cancelled()
         if path in self.open_texts:
             given = self._scratch_copy(path, text, "emit")
         else:
@@ -679,7 +756,11 @@ class Project:
             cwd = os.path.dirname(copy)
             strict = ["-strict"] if self.settings.strict else []
             indexing = ["-index"] if self.has_index else []
-            proc = self._run(strict + ["-check"] + indexing + [os.path.basename(copy)], cwd)
+            proc = self._run(strict + ["-check"] + indexing + [os.path.basename(copy)], cwd,
+                             cancellable=True)
+        except Cancelled:
+            result.cancelled = True
+            return result
         except PocNotFound as e:
             result.failure = "poc not found: %s" % e
             return result

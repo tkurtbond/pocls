@@ -3,7 +3,10 @@ MODULE PlsRpc; (* JSON-RPC messages on fds 0 and 1, framed as LSP frames them *)
 (* Ported from pocls/rpc.py at fdb3ce5: a "Content-Length: N" header, a
    blank line, N bytes of JSON. Unlike rpc.py, a header with a length
    that is not a number, or a body that is not JSON, is logged and
-   skipped, not fatal. *)
+   skipped, not fatal.
+
+   With rpc.py in the same commit (E6): poll, and the queue it keeps
+   for read_message. *)
 
 IMPORT Ropes, Json, UnixFiles, UnixErrors, PlsLog;
 
@@ -13,10 +16,16 @@ CONST
   eof* = 2;       (* the input has ended *)
   BufLen = 65536;
 
+TYPE Values* = POINTER TO ARRAY OF Json.Value;
+
 VAR
   buffer: Ropes.Rope;
   blank: ARRAY 5 OF CHAR;   (* CR LF CR LF *)
   chunk: ARRAY BufLen OF CHAR;
+  (* queue[0 .. queued-1]: the messages Poll has read, not yet taken by
+     Read (E6) *)
+  queue-: Values;
+  queued-: LONGINT;
 
 PROCEDURE Length(head: Ropes.Rope; VAR length: LONGINT): BOOLEAN;
 (* the Content-Length the header gives; FALSE if none, or not a number *)
@@ -63,10 +72,39 @@ BEGIN
   END
 END Complete;
 
+PROCEDURE Poll*;
+(* reads, without waiting, the messages that have come in into queue;
+   at the end of input, Read says so *)
+VAR v: Json.Value; ready: BOOLEAN; n, i: LONGINT; err: UnixErrors.Error;
+    more: Values;
+BEGIN
+  LOOP
+    IF Complete(v) THEN
+      IF queue = NIL THEN NEW(queue, 8)
+      ELSIF queued = LEN(queue^) THEN
+        NEW(more, 2 * queued);
+        FOR i := 0 TO queued - 1 DO more[i] := queue[i] END;
+        queue := more
+      END;
+      queue[queued] := v; INC(queued)
+    ELSIF ~UnixFiles.WaitReadable(0, 0, ready, err) OR ~ready
+        OR ~UnixFiles.Read(0, chunk, 0, BufLen, n, err) OR (n = 0) THEN
+      EXIT
+    ELSE buffer := Ropes.Cat(buffer, Ropes.FromSubchars(chunk, 0, n))
+    END
+  END
+END Poll;
+
 PROCEDURE Read*(ms: LONGINT; VAR v: Json.Value): INTEGER;
 (* the next message, waiting at most ms milliseconds for more input *)
-VAR ready: BOOLEAN; n: LONGINT; err: UnixErrors.Error;
+VAR ready: BOOLEAN; n, i: LONGINT; err: UnixErrors.Error;
 BEGIN
+  IF queued > 0 THEN
+    v := queue[0];
+    FOR i := 1 TO queued - 1 DO queue[i - 1] := queue[i] END;
+    DEC(queued); queue[queued] := NIL;
+    RETURN message
+  END;
   LOOP
     IF Complete(v) THEN RETURN message END;
     IF ~UnixFiles.WaitReadable(0, ms, ready, err) THEN RETURN eof END;
@@ -88,6 +126,6 @@ BEGIN
 END Write;
 
 BEGIN
-  buffer := NIL;
+  buffer := NIL; queue := NIL; queued := 0;
   blank[0] := 0DX; blank[1] := 0AX; blank[2] := 0DX; blank[3] := 0AX; blank[4] := 0X
 END PlsRpc.

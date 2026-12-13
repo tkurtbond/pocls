@@ -633,24 +633,70 @@ class Server:
     def run_checks(self) -> None:
         self.deadline = None
         pending, self.pending = self.pending, []
-        for uri in pending:
+        for i, uri in enumerate(pending):
             doc = self.documents.get(uri)
             if doc is None:
                 continue
-            self.check_document(doc)
+            if not self.check_document(doc):
+                # stopped by a message (E6): it is handled first, and the
+                # checks left are done after it, as it schedules them
+                self.pending = pending[i:] + [u for u in self.pending if u not in pending[i:]]
+                self.deadline = time.monotonic()
+                return
 
-    def check_document(self, doc: Document) -> None:
+    # Messages that make a check useless (E6): an edit of the module
+    # checked or of one it imports, or its opening or closing, which may
+    # change the text poc reads (_makes_useless); or one that checks
+    # every module again or ends the server.
+    _ALL_AGAIN = ("workspace/didChangeConfiguration", "workspace/didChangeWorkspaceFolders",
+                  "shutdown", "exit")
+
+    def _makes_useless(self, message: dict, doc: Document, reads: list) -> bool:
+        method = message.get("method")
+        if method in self._ALL_AGAIN:
+            return True
+        params = message.get("params") or {}
+        if method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
+            uris = [(params.get("textDocument") or {}).get("uri")]
+        elif method == "workspace/didChangeWatchedFiles":
+            uris = [c.get("uri") for c in params.get("changes") or [] if isinstance(c, dict)]
+        else:
+            return False
+        for uri in uris:
+            if uri == doc.uri:
+                return True
+            path = uri_to_path(uri) if isinstance(uri, str) else None
+            if path is None:
+                continue
+            if not reads:
+                reads.append(self.project.imported_sources(doc.path))
+            if path in reads[0]:
+                return True
+        return False
+
+    def check_document(self, doc: Document) -> bool:
+        """Checks doc and publishes its messages; False if a message that
+        came in meanwhile made the check useless, and it was stopped."""
         if doc.text.startswith(poc.INTERFACE_MARK):
-            return  # a module's interface written by pocls: nothing to check
+            return True  # a module's interface written by pocls: nothing to check
         started = time.monotonic()
-        result = self.project.check(doc.path)
+        reads: list = []   # the imported sources, worked out when first needed
+        self.project.cancel = lambda: any(self._makes_useless(m, doc, reads) for m in self.conn.poll())
+        self.project.cancel_fd = self.conn.rfd
+        try:
+            result = self.project.check(doc.path)
+        finally:
+            self.project.cancel = self.project.cancel_fd = None
+        if result.cancelled:
+            self.log("cancelled %s after %.2f s" % (doc.path, time.monotonic() - started))
+            return False
         self.log("%s %s in %.2f s (interfaces: %s)" % (
             "unchanged" if result.unchanged else "checked",
             doc.path, time.monotonic() - started,
             ", ".join(os.path.basename(p) for p in result.emitted) or "none"))
         if result.failure:
             self.show(result.failure)
-            return
+            return True
         mine: list[dict] = []
         for path, diags in result.diagnostics.items():
             if result.unchanged and path == doc.path:
@@ -667,6 +713,7 @@ class Server:
                 mine += [self.misplaced(d, doc) for d in diags]
         if not result.unchanged:  # else what was published stands
             self.publish(doc.uri, mine)
+        return True
 
     def uri_of(self, path: str) -> str:
         for doc in self.documents.values():
@@ -1006,7 +1053,9 @@ class Server:
             self.pending.remove(doc.uri)
             if not self.pending:
                 self.deadline = None
-            self.check_document(doc)
+            if not self.check_document(doc):   # stopped (E6): done later
+                self.pending.append(doc.uri)
+                self.deadline = time.monotonic()
             found = self.project.index_of(doc.path, doc.text)
         return found
 

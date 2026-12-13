@@ -5,7 +5,12 @@ MODULE PlsRun; (* Running a program and taking what it writes *)
    input is /dev/null; standard output and error are read together, with
    UnixFiles.WaitAny, into ropes. A program still running at the time
    limit is killed. A stop request (SIGINT, SIGTERM) seen while waiting
-   kills it too, so that the server can exit. *)
+   kills it too, so that the server can exit.
+
+   With poc.py in the same commit (E6): _run_cancellable's watch on the
+   client's input, here watch and Cancel: whenever watch can be read,
+   Cancel is asked whether to stop, and if it says so the program is
+   killed. *)
 
 IMPORT Ropes, UnixFiles, UnixErrors, UnixProcesses, StopRequests, Clocks;
 
@@ -16,6 +21,7 @@ CONST
   timedOut* = 2;   (* it ran past the time limit and was killed *)
   stopped* = 3;    (* the server was asked to stop while it ran *)
   failed* = 4;     (* something else went wrong; error says what *)
+  cancelled* = 5;  (* Cancel said to stop, and it was killed (E6) *)
 
   Slice = 200;     (* ms: how long one wait lasts, between stop checks *)
   BufLen = 65536;
@@ -29,7 +35,14 @@ TYPE
     error*: Rope           (* for notFound and failed *)
   END;
 
-VAR outBuf, errBuf: Ropes.Chars;  (* Run's, kept from one run to the next *)
+  CancelProc* = PROCEDURE (): BOOLEAN;
+
+VAR
+  outBuf, errBuf: Ropes.Chars;  (* Run's, kept from one run to the next *)
+  (* while watch is not -1, Run asks Cancel whether to stop whenever
+     watch can be read (E6) *)
+  watch*: LONGINT;
+  Cancel*: CancelProc;
 
 PROCEDURE Drain(fd: LONGINT; VAR b: Ropes.Chars; VAR len: LONGINT; VAR open: BOOLEAN);
 (* Reads what fd has now into b[len ..]; open FALSE at its end.  Unlike
@@ -62,8 +75,8 @@ PROCEDURE Run*(args: Ropes.Pieces; nargs: LONGINT; dir: Rope; timeoutMs: LONGINT
 (* Runs args[0] (looked for on PATH if it has no "/") with args[1..nargs-1]
    in the directory dir (NIL: this one), for at most timeoutMs ms. *)
 VAR cmd: UnixProcesses.Command; p: UnixProcesses.Process; err: UnixErrors.Error;
-    c: Ropes.Chars; i, n, count, left, outLen, errLen: LONGINT; fds: ARRAY 2 OF LONGINT;
-    ready: ARRAY 2 OF BOOLEAN; outOpen, errOpen, ok, done: BOOLEAN;
+    c: Ropes.Chars; i, n, count, left, outLen, errLen: LONGINT; fds: ARRAY 3 OF LONGINT;
+    ready: ARRAY 3 OF BOOLEAN; outOpen, errOpen, ok, done: BOOLEAN;
     start, pause: HUGEINT;
 BEGIN
   r.outcome := ended; r.status := -1; r.out := NIL; r.err := NIL; r.error := NIL;
@@ -85,6 +98,7 @@ BEGIN
     n := 0;
     IF outOpen THEN fds[n] := p.out; INC(n) END;
     IF errOpen THEN fds[n] := p.err; INC(n) END;
+    IF (watch # -1) & (Cancel # NIL) THEN fds[n] := watch; INC(n) END;
     left := timeoutMs - SHORT((Clocks.Monotonic() - start) DIV 1000000);
     IF left <= 0 THEN r.outcome := timedOut
     ELSIF StopRequests.Latest() # StopRequests.none THEN r.outcome := stopped
@@ -97,7 +111,10 @@ BEGIN
         IF outOpen THEN
           IF ready[i] THEN Drain(p.out, outBuf, outLen, outOpen) END; INC(i)
         END;
-        IF errOpen & ready[i] THEN Drain(p.err, errBuf, errLen, errOpen) END
+        IF errOpen THEN
+          IF ready[i] THEN Drain(p.err, errBuf, errLen, errOpen) END; INC(i)
+        END;
+        IF (i < n) & ready[i] & Cancel() THEN r.outcome := cancelled END
       END
     END
   END;
@@ -124,4 +141,6 @@ BEGIN
   IF (r.outcome = ended) & p.exited THEN r.status := p.status END
 END Run;
 
+BEGIN
+  watch := -1; Cancel := NIL
 END PlsRun.

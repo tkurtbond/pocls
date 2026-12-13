@@ -12,6 +12,8 @@ MODULE PlsServer; (* The LSP server: the loop, the lifecycle, the documents, the
    With server.py in the same commit (E4): the workspace folders.
    With server.py in the same commit (E5): the workspace in the
    settings, and the log line "libraries from source".
+   With server.py in the same commit (E6): a check stopped by a message
+   that makes it useless, _makes_useless, and the log line "cancelled".
    Columns inside are bytes, as in PlsScanner. *)
 
 IMPORT Ropes, RopeTables, Json, Clocks, StopRequests,
@@ -123,6 +125,11 @@ VAR
   pending: Ropes.PieceList;         (* URIs to check, in order *)
   hasDeadline: BOOLEAN;
   deadline: HUGEINT;                (* Clocks.Monotonic's ns *)
+  (* the document being checked, and the sources it imports, worked out
+     when first needed (readsKnown), for MakesUseless (E6) *)
+  checking: Document;
+  reads: Ropes.PieceList;
+  readsKnown: BOOLEAN;
   published, warned: RopeTables.Table;
   (* bad params of the message being handled *)
   bad: BOOLEAN;
@@ -658,14 +665,82 @@ BEGIN
   RETURN result
 END Misplaced;
 
-PROCEDURE CheckDocument(doc: Document);
+PROCEDURE MakesUseless(v: Json.Value): BOOLEAN;
+(* _makes_useless: whether the message v makes the check of checking
+   useless (E6): an edit of the module checked or of one it imports, or
+   its opening or closing, which may change the text poc reads; or one
+   that checks every module again or ends the server *)
+VAR m, params: Json.Object; method, uri, path: Rope; uris: Ropes.PieceList; a: Json.Array;
+    w: Json.Value; i: LONGINT;
+BEGIN
+  IF ~(v IS Json.Object) THEN RETURN FALSE END;
+  m := v(Json.Object);
+  method := StringField(m, "method");
+  IF method = NIL THEN RETURN FALSE END;
+  IF Ropes.EqualString(method, "workspace/didChangeConfiguration")
+      OR Ropes.EqualString(method, "workspace/didChangeWorkspaceFolders")
+      OR Ropes.EqualString(method, "shutdown") OR Ropes.EqualString(method, "exit") THEN
+    RETURN TRUE
+  END;
+  params := ObjectField(m, "params");
+  Ropes.ClearList(uris);
+  IF Ropes.EqualString(method, "textDocument/didOpen") OR Ropes.EqualString(method, "textDocument/didChange")
+      OR Ropes.EqualString(method, "textDocument/didClose") THEN
+    uri := StringField(ObjectField(params, "textDocument"), "uri");
+    IF uri # NIL THEN Ropes.AppendPiece(uris, uri) END
+  ELSIF Ropes.EqualString(method, "workspace/didChangeWatchedFiles") THEN
+    w := Field(params, "changes");
+    IF (w # NIL) & (w IS Json.Array) THEN
+      a := w(Json.Array);
+      FOR i := 0 TO a.length - 1 DO
+        uri := StringField(AsObject(a.Item(i)), "uri");
+        IF uri # NIL THEN Ropes.AppendPiece(uris, uri) END
+      END
+    END
+  ELSE RETURN FALSE
+  END;
+  FOR i := 0 TO uris.n - 1 DO
+    IF Ropes.Equal(uris.items[i], checking.uri) THEN RETURN TRUE END;
+    IF PlsUris.ToPath(uris.items[i], path) THEN
+      IF ~readsKnown THEN PlsPoc.ImportedSources(project, checking.path, reads); readsKnown := TRUE END;
+      IF InList(reads, path) THEN RETURN TRUE END
+    END
+  END;
+  RETURN FALSE
+END MakesUseless;
+
+PROCEDURE Useless(): BOOLEAN;
+(* the project's cancel while checking: whether a message waiting makes
+   the check useless *)
+VAR i: LONGINT;
+BEGIN
+  PlsRpc.Poll;
+  FOR i := 0 TO PlsRpc.queued - 1 DO
+    IF MakesUseless(PlsRpc.queue[i]) THEN RETURN TRUE END
+  END;
+  RETURN FALSE
+END Useless;
+
+PROCEDURE CheckDocument(doc: Document): BOOLEAN;
+(* checks doc and publishes its messages; FALSE if a message that came
+   in meanwhile made the check useless, and it was stopped (E6) *)
 VAR started: HUGEINT; r: PlsPoc.Result; b: Ropes.Builder; i: LONGINT;
     mine, theirs: Json.Array; f: PlsPoc.FileDiagnostics; d: PlsPoc.Diagnostic;
 BEGIN
-  IF Ropes.HasPrefix(doc.text, PlsPoc.Mark) THEN RETURN END;   (* an interface pocls wrote *)
+  IF Ropes.HasPrefix(doc.text, PlsPoc.Mark) THEN RETURN TRUE END;   (* an interface pocls wrote *)
   started := Clocks.Monotonic();
+  checking := doc; readsKnown := FALSE;
+  project.cancel := Useless; project.cancelFd := 0;
   PlsPoc.Check(project, doc.path, r);
-  IF StopRequests.Latest() # StopRequests.none THEN RETURN END;
+  project.cancel := NIL; project.cancelFd := -1; checking := NIL; Ropes.ClearList(reads);
+  IF StopRequests.Latest() # StopRequests.none THEN RETURN TRUE END;
+  IF r.cancelled THEN
+    Ropes.StartBuilder(b);
+    Ropes.PutString(b, "cancelled "); Ropes.PutRope(b, doc.path); Ropes.PutString(b, " after ");
+    Ropes.PutRope(b, PlsLog.Seconds(Clocks.Monotonic() - started)); Ropes.PutString(b, " s");
+    PlsLog.Log(Ropes.Built(b));
+    RETURN FALSE
+  END;
   Ropes.StartBuilder(b);
   IF r.unchanged THEN Ropes.PutString(b, "unchanged ") ELSE Ropes.PutString(b, "checked ") END;
   Ropes.PutRope(b, doc.path); Ropes.PutString(b, " in ");
@@ -678,7 +753,7 @@ BEGIN
   END;
   Ropes.PutChar(b, ")");
   PlsLog.Log(Ropes.Built(b));
-  IF r.failure # NIL THEN Show(r.failure); RETURN END;
+  IF r.failure # NIL THEN Show(r.failure); RETURN TRUE END;
   mine := Json.NewArray();
   f := r.files;
   WHILE f # NIL DO
@@ -698,17 +773,28 @@ BEGIN
     END;
     f := f.next
   END;
-  IF ~r.unchanged THEN Publish(doc.uri, mine) END   (* else what was published stands *)
+  IF ~r.unchanged THEN Publish(doc.uri, mine) END;   (* else what was published stands *)
+  RETURN TRUE
 END CheckDocument;
 
 PROCEDURE RunChecks;
-VAR todo: Ropes.PieceList; i: LONGINT; doc: Document;
+VAR todo, rest: Ropes.PieceList; i, j: LONGINT; doc: Document;
 BEGIN
   hasDeadline := FALSE;
   todo := pending; Ropes.ClearList(pending);
   FOR i := 0 TO todo.n - 1 DO
     doc := DocumentOf(todo.items[i]);
-    IF (doc # NIL) & (StopRequests.Latest() = StopRequests.none) THEN CheckDocument(doc) END
+    IF (doc # NIL) & (StopRequests.Latest() = StopRequests.none) & ~CheckDocument(doc) THEN
+      (* stopped by a message: it is handled first, and the checks left
+         are done after it, as it schedules them *)
+      Ropes.ClearList(rest);
+      FOR j := i TO todo.n - 1 DO Ropes.AppendPiece(rest, todo.items[j]) END;
+      FOR j := 0 TO pending.n - 1 DO
+        IF ~InList(rest, pending.items[j]) THEN Ropes.AppendPiece(rest, pending.items[j]) END
+      END;
+      pending := rest; hasDeadline := TRUE; deadline := Clocks.Monotonic();
+      RETURN
+    END
   END
 END RunChecks;
 
@@ -1208,7 +1294,9 @@ BEGIN
     IF waiting THEN
       pending := rest;
       IF pending.n = 0 THEN hasDeadline := FALSE END;
-      CheckDocument(doc);
+      IF ~CheckDocument(doc) THEN   (* stopped (E6): done later *)
+        Ropes.AppendPiece(pending, doc.uri); hasDeadline := TRUE; deadline := Clocks.Monotonic()
+      END;
       found := PlsPoc.IndexOf(project, doc.path, doc.text)
     END
   END;

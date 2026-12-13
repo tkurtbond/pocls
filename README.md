@@ -24,7 +24,9 @@ installed `poc`; it changes nothing in poc.
   has is taken from the library, as poc takes it, even when its source is
   in the project. After an edit, poc runs again only on the open modules
   whose text, or an interface they read, has changed: an edit inside a
-  procedure body checks that module alone.
+  procedure body checks that module alone. A check still running when
+  the module, or a module it imports, is edited again is stopped, and
+  the new text checked instead.
 - **Hover.** On `M.x`, x's declaration as poc reports M's interface
   (`poc -show-module`); on a module name, its interface, summed up when
   it is long (each CONST, TYPE and VAR section as a line of names, and

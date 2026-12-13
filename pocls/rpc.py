@@ -13,6 +13,7 @@ class Connection:
         self.rfd = rfd
         self.wfd = wfd
         self._buffer = b""
+        self._queue: list[dict] = []  # read by poll, not yet by read_message
 
     def _fill(self, timeout: float | None) -> bool:
         """Reads what is there into the buffer; False if nothing came in
@@ -46,9 +47,27 @@ class Connection:
         self._buffer = self._buffer[body_start + length:]
         return json.loads(body.decode("utf-8"))
 
+    def poll(self) -> list[dict]:
+        """The messages waiting for read_message, after reading without
+        waiting those that have come in (E6)."""
+        new = []
+        try:
+            while True:
+                message = self._complete()
+                if message is None and not self._fill(0):
+                    break
+                if message is not None:
+                    new.append(message)
+        except EOFError:
+            pass   # read_message says so
+        self._queue += new
+        return list(self._queue)
+
     def read_message(self, timeout: float | None = None) -> dict | None:
         """The next message; None if none came within timeout seconds
         (None: wait for ever). EOFError at the end of input."""
+        if self._queue:
+            return self._queue.pop(0)
         while True:
             message = self._complete()
             if message is not None:

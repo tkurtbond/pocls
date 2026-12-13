@@ -26,6 +26,11 @@ MODULE PlsPoc; (* Running poc: its messages, the interfaces, the checks *)
    libraries (its links made with ln -s, there being no symlink in
    UnixFiles).
 
+   With poc.py in the same commit (E6): Cancelled, Result.cancelled,
+   Project.cancel and cancel_fd (here cancel and cancelFd), asked
+   before each interface written and, through PlsRun, while poc -check
+   runs; and imported_sources.
+
    Texts are bytes, never decoded. *)
 
 IMPORT Ropes, RopeTables, Platform, UnixProcesses, Json, Utf8,
@@ -64,7 +69,8 @@ TYPE
     files*, lastFile: FileDiagnostics;  (* in the order first met *)
     emitted*: Ropes.PieceList;         (* whose interface was written, or tried *)
     failure*: Rope;                    (* poc could not be run; NIL if it could *)
-    unchanged*: BOOLEAN                (* nothing the check reads has changed *)
+    unchanged*: BOOLEAN;               (* nothing the check reads has changed *)
+    cancelled*: BOOLEAN                (* stopped by Project.cancel: no messages *)
   END;
 
   Settings* = RECORD
@@ -116,7 +122,14 @@ TYPE
     locatedDirs: RopeTables.Table;     (* dir -> SearchedDir: the directories it searched *)
     locateGen, locatedGen: LONGINT;    (* changes to open documents and settings; as of located *)
     locatedRecent: BOOLEAN;            (* a directory searched changed too recently to tell *)
-    headers: RopeTables.Table          (* path -> HeaderEntry: HeaderOf's (E9) *)
+    headers: RopeTables.Table;         (* path -> HeaderEntry: HeaderOf's (E9) *)
+    (* While cancel is set, a check asks it, before each interface it
+       writes, and while poc -check runs, whenever cancelFd (the
+       client's input) can be read, whether to stop: a newer edit has
+       made the check useless (E6). An interface being written is not
+       stopped. *)
+    cancel*: PlsRun.CancelProc;
+    cancelFd*: LONGINT
   END;
 
   Hasher = RECORD s: PlsSha256.State END;
@@ -233,7 +246,7 @@ END ParseOutput;
 PROCEDURE InitResult*(VAR r: Result);
 BEGIN
   r.files := NIL; r.lastFile := NIL; Ropes.ClearList(r.emitted);
-  r.failure := NIL; r.unchanged := FALSE
+  r.failure := NIL; r.unchanged := FALSE; r.cancelled := FALSE
 END InitResult;
 
 PROCEDURE FilesOf*(VAR r: Result; path: Rope): FileDiagnostics;
@@ -886,6 +899,7 @@ PROCEDURE NewProject*(root, cacheRoot: Rope; VAR settings: Settings): Project;
 VAR p: Project;
 BEGIN
   NEW(p); p.root := root; p.cacheRoot := cacheRoot; p.settings := settings;
+  p.cancel := NIL; p.cancelFd := -1;
   p.openTexts := RopeTables.New(NIL);
   p.files := RopeTables.New(NIL); p.absDirs := RopeTables.New(NIL);
   p.textHashes := RopeTables.New(NIL); p.headers := RopeTables.New(NIL);
@@ -1126,9 +1140,10 @@ BEGIN
 END Seconds;
 
 PROCEDURE Run(p: Project; VAR args: Ropes.PieceList; cwd: Rope; VAR run: PlsRun.Result;
-              VAR r: Result): BOOLEAN;
+              VAR r: Result; cancellable: BOOLEAN): BOOLEAN;
 (* poc with the settings' arguments, the import path and args, in cwd;
-   FALSE, with r.failure, if it could not be run *)
+   FALSE, with r.failure, if it could not be run, or with r.cancelled,
+   if cancellable and p.cancel stopped it *)
 VAR command, env: Ropes.PieceList; i: LONGINT;
 BEGIN
   Ropes.ClearList(command);
@@ -1148,9 +1163,12 @@ BEGIN
     Ropes.AppendPiece(command, p.settings.importPath.items[i])
   END;
   FOR i := 0 TO args.n - 1 DO Ropes.AppendPiece(command, args.items[i]) END;
+  IF cancellable & (p.cancel # NIL) THEN PlsRun.watch := p.cancelFd; PlsRun.Cancel := p.cancel END;
   PlsRun.Run(command.items, command.n, cwd, p.settings.timeoutMs, run);
+  PlsRun.watch := -1; PlsRun.Cancel := NIL;
   CASE run.outcome OF
   | PlsRun.ended: RETURN TRUE
+  | PlsRun.cancelled: r.cancelled := TRUE
   | PlsRun.notFound: r.failure := Ropes.Cat(Ropes.FromString("poc not found: "), p.settings.poc)
   | PlsRun.timedOut:
       r.failure := Ropes.Cat(Ropes.FromString("poc took longer than "), Seconds(p.settings.timeoutMs));
@@ -1227,7 +1245,7 @@ BEGIN
     Ropes.AppendPiece(args, Ropes.FromString("-emit-interface"));
     Ropes.AppendPiece(args, given);
     InitResult(r);
-    IF ~Run(p, args, PlsPaths.Dirname(path), run, r) THEN RETURN FALSE END;
+    IF ~Run(p, args, PlsPaths.Dirname(path), run, r, FALSE) THEN RETURN FALSE END;
     hash := PlsFiles.Hash(PlsPaths.Join(out, Ropes.AppendString(module, ".sym")));
     NEW(b); b.value := (hash # NIL) & Ropes.Equal(hash, libSym);
     RopeTables.Put(p.interfaceCache, key, b);
@@ -1310,6 +1328,7 @@ BEGIN
     hash := PlsFiles.Hash(sym);
     IF (hash # NIL) & (state.sym # NIL) & Ropes.Equal(hash, state.sym) THEN RETURN TRUE END
   END;
+  IF (p.cancel # NIL) & p.cancel() THEN r.cancelled := TRUE; RETURN FALSE END;
   IF RopeTables.Find(p.openTexts, path) # NIL THEN given := ScratchCopy(p, path, text, "emit")
   ELSE given := path
   END;
@@ -1318,7 +1337,7 @@ BEGIN
   Ropes.AppendPiece(args, p.symDir);
   Ropes.AppendPiece(args, Ropes.FromString("-emit-interface"));
   Ropes.AppendPiece(args, given);
-  IF ~Run(p, args, p.emptyDir, run, r) THEN RETURN FALSE END;
+  IF ~Run(p, args, p.emptyDir, run, r, FALSE) THEN RETURN FALSE END;
   IF FilesOf(r, path) # NIL THEN END;
   Collect(run.err, given, NIL, path, p.emptyDir, r);
   Ropes.AppendPiece(r.emitted, path);
@@ -1419,7 +1438,7 @@ BEGIN
   Ropes.AppendPiece(args, Ropes.FromString("-check"));
   IF p.hasIndex THEN Ropes.AppendPiece(args, Ropes.FromString("-index")) END;
   Ropes.AppendPiece(args, PlsPaths.Basename(copy));
-  IF ~Run(p, args, cwd, run, r) THEN RETURN END;
+  IF ~Run(p, args, cwd, run, r, TRUE) THEN RETURN END;
   f := FilesOf(r, path);
   Collect(run.err, PlsPaths.Basename(copy), copy, path, cwd, r);
   IF (run.status # 0) & (run.status # 1) & (f.first = NIL) THEN
@@ -1441,6 +1460,30 @@ BEGIN
     END
   END
 END Check;
+
+PROCEDURE ImportedSources*(p: Project; path: Rope; VAR found: Ropes.PieceList);
+(* imported_sources: the sources of the modules the module at path
+   imports, directly or not, whose interfaces pocls writes: those whose
+   edits change what its check reads *)
+VAR todo: Ropes.PieceList; q, text, src: Rope; h: PlsScanner.Header; i, next: LONGINT;
+BEGIN
+  Ropes.ClearList(found); Ropes.ClearList(todo); Ropes.AppendPiece(todo, path); next := 0;
+  WHILE next < todo.n DO
+    q := todo.items[next]; INC(next);
+    text := TextOf(p, q);
+    IF text # NIL THEN
+      HeaderOf(p, q, text, h);
+      FOR i := 0 TO h.count - 1 DO
+        IF LibraryOf(p, h.imports[i].module) = NIL THEN
+          src := Locate(p, h.imports[i].module, PlsPaths.Dirname(q));
+          IF (src # NIL) & ~Member(found, src) & ~Ropes.Equal(src, path) THEN
+            Ropes.AppendPiece(found, src); Ropes.AppendPiece(todo, src)
+          END
+        END
+      END
+    END
+  END
+END ImportedSources;
 
 PROCEDURE IndexOf*(p: Project; path, text: Rope): PlsIndex.Index;
 (* index_of: the name index of path's last check, if it was made from text *)
@@ -1628,7 +1671,7 @@ BEGIN
   Ropes.ClearList(args);
   Ropes.AppendPiece(args, Ropes.FromString("-show-module"));
   Ropes.AppendPiece(args, module);
-  IF ~Run(p, args, p.emptyDir, run, r) OR (run.status # 0) THEN RETURN NIL END;
+  IF ~Run(p, args, p.emptyDir, run, r, FALSE) OR (run.status # 0) THEN RETURN NIL END;
   NEW(t); t.text := run.out; RopeTables.Put(p.showCache, key, t);
   RETURN run.out
 END ShowModule;

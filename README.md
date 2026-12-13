@@ -172,6 +172,32 @@ or run `bin/pocls` straight from this directory. `pocls --version` prints
 the version; `pocls --log FILE` writes a log of what it does, the poc runs
 and their times included.
 
+### poclso
+
+poclso, the same server written in Oberon-2 (`poclso/`), is built with
+poc (0.20.0 or later) under `-OC`, from these libraries installed for
+`-OC` in `~/.local/lib/poc` (`POCLIBDIR`):
+
+| Library    | Modules                                    | Installed by, in its repository  |
+|------------|--------------------------------------------|----------------------------------|
+| ropes      | `Ropes`, `RopeTables`                      | `make -f pocGNUmakefile install` |
+| pounix     | `UnixFiles`, `UnixProcesses`, `UnixErrors` | `make install`                   |
+| podatetime | `Clocks`                                   | `make install`                   |
+| pounicode  | `Utf8`                                     | `make install`                   |
+| pojson     | `Json` (with `Json.Writer`)                | `make install`                   |
+| argparser  | `ArgParser`                                | `make -f pocGNUmakefile install` |
+
+`StopRequests` and `Platform` come with poc. Then:
+
+    cd poclso
+    make                            # build/poclso
+    make check                      # optional: its unit tests and test_server.py
+    make install                    # into ~/.local/bin (PREFIX=... to change)
+
+Libraries installed elsewhere are named with `POCLIBDIR=DIR`, the only
+library path the build uses (`POC_LIBRARY_PATH` is ignored). poclso
+takes pocls's command line and settings, and shares its cache.
+
 ## Configuration
 
 Settings can be given in three places, each overriding the one before:

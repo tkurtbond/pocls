@@ -13,8 +13,10 @@
 # uninstall` removes it.
 #
 # It needs the libraries ropes (Ropes, RopeTables), pounix (UnixFiles,
-# UnixProcesses, StopRequests, Clocks, Platform), ArgParser and pojson
-# (Json, with Json.Writer: poJson E2) installed under -OC in $(POCLIBDIR).
+# UnixProcesses, UnixErrors), podatetime (Clocks), pounicode (Utf8),
+# pojson (Json, with Json.Writer: poJson E2) and argparser (ArgParser)
+# installed under -OC in $(POCLIBDIR); StopRequests and Platform come
+# with poc. README.md, "Installing", says how.
 
 POC ?= poc
 PYTHON ?= python3

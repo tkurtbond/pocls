@@ -2063,6 +2063,7 @@ PROCEDURE OnReferences(params: Json.Value): Json.Value;
 VAR doc: Document; ix, other: PlsIndex.Index; e: PlsIndex.Entry; t: PlsIndex.Target;
     withDecl, declared: BOOLEAN; result, out: Json.Array; key: Rope;
     paths: Ropes.PieceList; i, j: LONGINT; o: PlsIndex.Occurrences; where: Json.Object;
+    lines: Ropes.Pieces; span: PlsIndex.Span;
 BEGIN
   doc := DocOfParams(params);
   e := EntryOf(doc, params, ix);
@@ -2081,9 +2082,13 @@ BEGIN
     IF t.kind = PlsIndex.local THEN other := ix ELSE other := ProjectIndex(paths.items[i]) END;
     IF other # NIL THEN
       PlsIndex.OccurrencesOf(other, t, FALSE, o);
+      IF o.n > 0 THEN lines := LinesOf(paths.items[i]) END;
       FOR j := 0 TO o.n - 1 DO
         IF o.o[j].isDecl THEN declared := TRUE END;
-        IF withDecl OR ~o.o[j].isDecl THEN result.Append(SpanLocation(paths.items[i], o.o[j].span)) END
+        IF withDecl OR ~o.o[j].isDecl THEN
+          span := o.o[j].span;
+          result.Append(Location(paths.items[i], Range(lines, span.line, span.start, span.line, span.end)))
+        END
       END
     END
   END;

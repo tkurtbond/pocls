@@ -1,7 +1,7 @@
 """Time a language server on a real project, driving it as an editor would.
 
     python3 tools/measure.py [--server CMD] [--poc POC] [--cache DIR] [--log FILE]
-                             ROOT MODULE IMPORTED
+                             [--debounce MS] [--soak N] ROOT MODULE IMPORTED
 
 The server is CMD, split as a shell splits it and started as the tests
 start it, CMD --log FILE (poclso, D4.1f); without --server, this
@@ -17,6 +17,15 @@ no diagnostics, so the log is the only sign; its lines are those
 AGENTS.md lists). The "poc" figures are the server's own, from its log.
 The peak memory is the server process's (VmHWM), not its poc runs': CMD
 must be the server, or exec it, not a wrapper that stays.
+
+With --soak N (D4.8d), N more edits follow the requests, each waited
+for until its check is logged: nine in ten add or take away the blank
+line in MODULE's body, and every tenth adds or takes away IMPORTED's
+constant, waiting for MODULE's check too; every hundredth is followed
+by a references request. The server's memory (VmRSS and VmHWM) is
+reported ten times along the way, so that a leak shows as growth.
+--debounce MS gives the server's pause before a check (debounceMs),
+which would otherwise be most of each edit's time.
 
 Run it twice with the same --cache to see a cold cache, then the server
 started again on a warm one. Its files go in the cache directory given
@@ -46,12 +55,15 @@ TIMEOUT = 600
 
 
 class Client:
-    def __init__(self, server: list[str] | None, root: str, poc: str | None, cache: str, log: str):
+    def __init__(self, server: list[str] | None, root: str, poc: str | None, cache: str, log: str,
+                 debounce: int | None = None):
         self.log = log
         open(log, "w").close()
         options = {"cacheDir": cache}
         if poc:
             options["poc"] = poc
+        if debounce is not None:
+            options["debounceMs"] = debounce
         command = server or [sys.executable, "-m", "pocls", "--stdio"]
         try:
             self.proc = subprocess.Popen(command + ["--log", log], cwd=None if server else HERE,
@@ -146,15 +158,20 @@ class Client:
                 sys.exit("indexing not finished after %d s" % TIMEOUT)
             time.sleep(0.05)
 
-    def peak_memory(self) -> str:
+    def memory(self, field: str = "VmHWM") -> str:
+        """The server process's field of /proc/PID/status: VmHWM, its
+        peak memory, or VmRSS, what it holds now."""
         try:
             with open("/proc/%d/status" % self.proc.pid) as f:
                 for line in f:
-                    if line.startswith("VmHWM:"):
+                    if line.startswith(field + ":"):
                         return line.split(":", 1)[1].strip()
         except OSError:
             pass
         return "?"
+
+    def peak_memory(self) -> str:
+        return self.memory("VmHWM")
 
     def close(self) -> None:
         self.request("shutdown", None)
@@ -166,6 +183,35 @@ def report(label: str, seconds: float, note: str = "") -> None:
     print("%-60s %7.2f s%s" % (label, seconds, "  " + note if note else ""), flush=True)
 
 
+def soak(c: Client, n: int, version: dict, main_uri: str, main_path: str, main_text: str,
+         edited: str, lib_uri: str, lib_path: str, lib_text: str, probe: str, params: dict) -> None:
+    """n more edits, each waited for until its check is logged (and its
+    importer's, for an interface edit), with memory reported ten times."""
+    texts = {main_uri: (main_text, edited), lib_uri: (lib_text, probe)}
+    changed = {main_uri: False, lib_uri: False}
+    start = time.monotonic()
+    every = max(1, n // 10)
+    print("soak: %d edits; at the start VmRSS %s, VmHWM %s" % (n, c.memory("VmRSS"), c.memory("VmHWM")),
+          flush=True)
+    for i in range(1, n + 1):
+        uri = lib_uri if i % 10 == 0 else main_uri
+        changed[uri] = not changed[uri]
+        version[uri] += 1
+        since = c.log_size()
+        c.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version[uri]},
+                                            "contentChanges": [{"text": texts[uri][changed[uri]]}]})
+        path = lib_path if uri == lib_uri else main_path
+        check = r"(checked|unchanged) %s in "
+        c.wait_log(since, check % re.escape(path))
+        if uri == lib_uri:
+            c.wait_log(since, check % re.escape(main_path))
+        if i % 100 == 0:
+            c.request("textDocument/references", params)
+        if i % every == 0 or i == n:
+            print("soak: %6d edits in %7.1f s; VmRSS %s, VmHWM %s" % (
+                i, time.monotonic() - start, c.memory("VmRSS"), c.memory("VmHWM")), flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("root")
@@ -175,6 +221,10 @@ def main() -> None:
     parser.add_argument("--poc", help="the poc to run (default: the project's setting, else poc)")
     parser.add_argument("--cache", help="the server's cache directory (default: build/measure-cache)")
     parser.add_argument("--log", help="the server's log (default: build/measure.log)")
+    parser.add_argument("--debounce", type=int, metavar="MS",
+                        help="the server's pause before a check (default: the server's)")
+    parser.add_argument("--soak", type=int, metavar="N", default=0,
+                        help="then N more edits, each checked, reporting memory (D4.8d)")
     args = parser.parse_args()
     root = os.path.abspath(os.path.expanduser(args.root))
     cache = os.path.abspath(args.cache or HERE / "build" / "measure-cache")
@@ -186,7 +236,7 @@ def main() -> None:
     lib_text = Path(lib_path).read_text(encoding="utf-8")
     main_uri, lib_uri = Path(main_path).as_uri(), Path(lib_path).as_uri()
     whole = time.monotonic()
-    c = Client(shlex.split(args.server or "") or None, root, args.poc, cache, log)
+    c = Client(shlex.split(args.server or "") or None, root, args.poc, cache, log, args.debounce)
     version = {main_uri: 1, lib_uri: 1}
 
     def checked(path: str, since: int):
@@ -272,6 +322,9 @@ def main() -> None:
           {"textDocument": {"uri": main_uri}, "position": {"line": begin.line + 1, "character": 0}},
           lambda r: "(%d)" % len((r or {}).get("items", [])))
     print("the server's peak memory (VmHWM): %s" % c.peak_memory())
+    if args.soak > 0:
+        soak(c, args.soak, version, main_uri, main_path, main_text, edited,
+             lib_uri, lib_path, lib_text, probe, params)
     c.close()
     report("the whole run", time.monotonic() - whole)
 

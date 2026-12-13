@@ -37,11 +37,11 @@ TYPE
   Rope = Ropes.Rope;
   Word12* = ARRAY 12 OF CHAR;
 
-  Token* = RECORD
-    kind*: INTEGER;
+  Token* = RECORD   (* 40 bytes under -OC, not 64: there are millions (D4.8b) *)
     text*: Rope;
+    kind*: INTEGER;
     word*: Word12;    (* the symbol or the keyword; "" for any other *)
-    line*, column*, endLine*, endColumn*: LONGINT
+    line*, column*, endLine*, endColumn*: INTEGER
   END;
 
   Tokens* = POINTER TO ARRAY OF Token;
@@ -71,8 +71,12 @@ TYPE
   Scanner* = RECORD
     text: Rope;
     it: Ropes.Iterator;
-    i, n, line, lineStart: LONGINT
+    i, n, line, lineStart: LONGINT;
+    texts: RopeTables.Table     (* Tokenize's: one rope for each text, NIL for none *)
   END;
+
+  Text = POINTER TO TextDesc;  (* an entry of Scanner.texts *)
+  TextDesc = RECORD (RopeTables.EntryDesc) END;
 
   Pos* = RECORD line*, col*: LONGINT END;
 
@@ -205,8 +209,21 @@ END IsName;
 PROCEDURE Start*(VAR s: Scanner; text: Rope);
 BEGIN
   s.text := text; s.n := Ropes.Length(text); s.i := 0; s.line := 0; s.lineStart := 0;
-  s.it := Ropes.NewIterator(text, 0)
+  s.it := Ropes.NewIterator(text, 0); s.texts := NIL
 END Start;
+
+PROCEDURE Shared(VAR s: Scanner; text: Rope): Rope;
+(* text, or the rope of the same text an earlier token of s has: a
+   module's index keeps its tokens, and most are the same few symbols,
+   keywords and names, so that one rope for each saves most of the
+   memory their texts took (D4.8b) *)
+VAR e: RopeTables.Entry; t: Text;
+BEGIN
+  e := RopeTables.Find(s.texts, text);
+  IF e # NIL THEN RETURN e.key END;
+  NEW(t); RopeTables.Put(s.texts, text, t);
+  RETURN text
+END Shared;
 
 PROCEDURE At(VAR s: Scanner; j: LONGINT): CHAR;
 (* text[j], 0X past its end *)
@@ -240,7 +257,7 @@ BEGIN
     ELSE EXIT
     END
   END;
-  t.line := s.line; t.endLine := s.line; t.column := s.i - s.lineStart;
+  t.line := SHORT(s.line); t.endLine := t.line; t.column := SHORT(s.i - s.lineStart);
   t.word[0] := 0X;
   IF (c = 22X) OR (c = "'") THEN
     q := c; j := s.i + 1;
@@ -291,7 +308,8 @@ BEGIN
   END;
   (* the token is text[s.i .. j] *)
   t.text := Ropes.Substring(s.text, s.i, j + 1 - s.i);
-  t.endColumn := j + 1 - s.lineStart;
+  IF s.texts # NIL THEN t.text := Shared(s, t.text) END;
+  t.endColumn := SHORT(j + 1 - s.lineStart);
   s.i := j + 1;
   RETURN TRUE
 END Next;
@@ -312,11 +330,24 @@ BEGIN
   tl.t[tl.n] := t; INC(tl.n)
 END Add;
 
+PROCEDURE Trimmed*(tl: TokenList): TokenList;
+(* tl, its array no longer than its tokens (Add doubles it): for a list
+   that is kept, as an index keeps its module's (D4.8b) *)
+VAR exact: Tokens; i: LONGINT;
+BEGIN
+  IF (tl.n > 0) & (tl.n < LEN(tl.t^)) THEN
+    NEW(exact, tl.n);
+    FOR i := 0 TO tl.n - 1 DO exact[i] := tl.t[i] END;
+    tl.t := exact
+  END;
+  RETURN tl
+END Trimmed;
+
 PROCEDURE Tokenize*(text: Rope): TokenList;
 (* tokenize(text): the tokens of text, comments (nested) left out *)
 VAR s: Scanner; t: Token; tl: TokenList;
 BEGIN
-  tl := NewList(); Start(s, text);
+  tl := NewList(); Start(s, text); s.texts := RopeTables.New(NIL);
   WHILE Next(s, t) DO Add(tl, t) END;
   RETURN tl
 END Tokenize;

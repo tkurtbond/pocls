@@ -52,7 +52,11 @@ ID there; cite it in commit messages.
   same commit, or list it in `PLAN.md`.
 - `tools/measure.py`: not a test; drives a server (`--server`, default
   pocls) on a project as an editor would, times each step and reports
-  the server's peak memory (`docs/performance-results.md`).
+  the server's peak memory (`docs/performance-results.md`). `--soak N`
+  then makes N more edits, each checked, and reports memory as it goes
+  (D4.8d); `--debounce MS` sets the server's pause before a check.
+  poclso logs its heap as it exits (`heap N MB, live M MB, K
+  collections`); the tests do not read that line.
 
 Run one test file with `python3 -m unittest tests.test_oberon`.
 

@@ -5,13 +5,27 @@ MODULE Poclso; (* poclso: a language server for Oberon-2 that uses poc *)
    SIGTERM end it as exit does, so the scratch directory is removed;
    SIGHUP, which pocls also catches, is not caught (StopRequests has
    none): a server killed by it leaves its scratch directory for the
-   next one to remove. *)
+   next one to remove. Unlike pocls, it logs its heap at the end:
+   "heap N MB, live M MB, K collections", the heap being every chunk the
+   garbage collector took (it never gives one back), so the most it
+   used, and live what the last collection found reachable. *)
 
-IMPORT ArgParser, Out, Platform, StopRequests, PlsLog, PlsServer;
+IMPORT ArgParser, GarbageCollectedHeap, Out, Platform, Ropes, StopRequests, PlsLog, PlsServer;
 
 VAR
   parser: ArgParser.Parser;
   status: INTEGER;
+
+PROCEDURE LogHeap;
+VAR b: Ropes.Builder;
+BEGIN
+  Ropes.StartBuilder(b);
+  Ropes.PutString(b, "heap "); Ropes.PutInt(b, GarbageCollectedHeap.HeapBytes() DIV 1000000);
+  Ropes.PutString(b, " MB, live "); Ropes.PutInt(b, GarbageCollectedHeap.LiveBytes() DIV 1000000);
+  Ropes.PutString(b, " MB, "); Ropes.PutInt(b, GarbageCollectedHeap.CollectionCount());
+  Ropes.PutString(b, " collections");
+  PlsLog.Log(Ropes.Built(b))
+END LogHeap;
 
 PROCEDURE DoStdio(): BOOLEAN;
 BEGIN RETURN TRUE
@@ -55,6 +69,7 @@ BEGIN
   StopRequests.Catch;
   status := PlsServer.Run();
   PlsServer.Close;
+  LogHeap;
   PlsLog.Close;
   Platform.Exit(status)
 END Poclso.

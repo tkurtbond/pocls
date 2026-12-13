@@ -18,7 +18,7 @@ MODULE PlsIndex; (* poc's name index, read and tied to the text checked *)
    An index describes the text it was made from and no other: a caller
    uses it only while the document still has that text. *)
 
-IMPORT Ropes, PlsScanner, PlsPositions;
+IMPORT Ropes, RopeTables, PlsScanner, PlsPositions;
 
 CONST
   reach = 40;          (* _REACH: how far past poc's position its name may be, in tokens *)
@@ -85,6 +85,9 @@ TYPE
   Ranges = POINTER TO ARRAY OF Range;
 
   Keys = POINTER TO ARRAY OF LONGINT;
+
+  Text = POINTER TO TextDesc;     (* an entry of Parse's table of texts *)
+  TextDesc = RECORD (RopeTables.EntryDesc) END;
 
   Index* = POINTER TO IndexDesc;
   IndexDesc* = RECORD
@@ -162,7 +165,7 @@ PROCEDURE Tokens*(ix: Index): PlsScanner.TokenList;
 VAR i: LONGINT;
 BEGIN
   IF ix.tokens = NIL THEN
-    ix.tokens := PlsScanner.Tokenize(ix.text);
+    ix.tokens := PlsScanner.Trimmed(PlsScanner.Tokenize(ix.text));
     NEW(ix.starts, ix.tokens.n + 1);
     FOR i := 0 TO ix.tokens.n - 1 DO ix.starts[i] := Key(ix.tokens.t[i].line, ix.tokens.t[i].column) END
   END;
@@ -505,7 +508,19 @@ BEGIN
   r[i].at := at; r[i].line := line; r[i].col := column; INC(n)
 END PutRange;
 
-PROCEDURE ReadLine(ix: Index; VAR f: ARRAY OF Rope; n: LONGINT; VAR ranges: Ranges; VAR nr: LONGINT);
+PROCEDURE Shared(texts: RopeTables.Table; r: Rope): Rope;
+(* r, or the rope of the same text texts has: the index keeps a few
+   ropes for each of a module's names, mostly the same few (D4.8b) *)
+VAR e: RopeTables.Entry; t: Text;
+BEGIN
+  e := RopeTables.Find(texts, r);
+  IF e # NIL THEN RETURN e.key END;
+  NEW(t); RopeTables.Put(texts, r, t);
+  RETURN r
+END Shared;
+
+PROCEDURE ReadLine(ix: Index; VAR f: ARRAY OF Rope; n: LONGINT; VAR ranges: Ranges; VAR nr: LONGINT;
+                   texts: RopeTables.Table);
 (* one line of the index, split; one this poclso does not know is skipped *)
 VAR line, column, l2, c2, i: LONGINT; d: Decl; u: Use; target: Rope;
 BEGIN
@@ -514,30 +529,30 @@ BEGIN
     IF ~Int(f[1], line) OR ~Int(f[2], column) OR (Ropes.Length(f[3]) >= LEN(d.kind))
        OR (Ropes.Length(f[5]) # 1) THEN RETURN
     END;
-    NEW(d); d.at := Key(line, column); Ropes.ToString(f[3], d.kind); d.name := f[4];
+    NEW(d); d.at := Key(line, column); Ropes.ToString(f[3], d.kind); d.name := Shared(texts, f[4]);
     d.mark := Ropes.Fetch(f[5], 0);
     IF ~KeyOf(f[6], d.scope) THEN RETURN END;
     d.overrides := none;
-    IF (d.kind = "module") & (n >= 8) THEN d.module := f[7] END;
-    IF IsMember(d.kind) & (n >= 8) & ~Ropes.EqualString(f[7], "-") THEN d.record := f[7] END;
+    IF (d.kind = "module") & (n >= 8) THEN d.module := Shared(texts, f[7]) END;
+    IF IsMember(d.kind) & (n >= 8) & ~Ropes.EqualString(f[7], "-") THEN d.record := Shared(texts, f[7]) END;
     IF (d.kind = "method") & (n >= 10) & Ropes.EqualString(f[8], "overrides") THEN
       IF Ropes.HasPrefix(f[9], "@") THEN
         IF ~KeyOf(f[9], d.overrides) THEN RETURN END
-      ELSE d.overridesExternal := f[9]
+      ELSE d.overridesExternal := Shared(texts, f[9])
       END
     END;
     PutDecl(ix, d)
   ELSIF Ropes.EqualString(f[0], "use") & (n >= 5) THEN
     IF ~Int(f[1], line) OR ~Int(f[2], column) THEN RETURN END;
-    NEW(u); u.at := Key(line, column); u.text := f[3];
+    NEW(u); u.at := Key(line, column); u.text := Shared(texts, f[3]);
     target := f[4];
     IF ~KeyOf(target, u.local) THEN RETURN END;
     IF u.local = none THEN
       i := Ropes.IndexChar(target, ".", 0);
-      IF i < 0 THEN u.extModule := target; u.extName := Ropes.FromString("")
+      IF i < 0 THEN u.extModule := Shared(texts, target); u.extName := Shared(texts, Ropes.FromString(""))
       ELSE
-        u.extModule := Ropes.Substring(target, 0, i);
-        u.extName := Ropes.Substring(target, i + 1, Ropes.Length(target) - i - 1)
+        u.extModule := Shared(texts, Ropes.Substring(target, 0, i));
+        u.extName := Shared(texts, Ropes.Substring(target, i + 1, Ropes.Length(target) - i - 1))
       END
     END;
     PutUse(ix, u)
@@ -635,7 +650,7 @@ PROCEDURE Parse*(output, text, path: Rope): Index;
    none (a module that did not parse, from a poc before parser
    recovery) *)
 VAR s: Ropes.Chars; n, i, j, end, nf, nr: LONGINT; ix: Index; h: PlsScanner.Header;
-    f: ARRAY 12 OF Rope; ranges: Ranges; version: INTEGER;
+    f: ARRAY 12 OF Rope; ranges: Ranges; version: INTEGER; texts: RopeTables.Table;
 
   PROCEDURE IsVersion(from, to: LONGINT; VAR v: INTEGER): BOOLEAN;
   (* s[from .. to-1] is "poc-index 1" or "poc-index 2" *)
@@ -676,12 +691,12 @@ BEGIN
   NEW(ix); ix.text := text; ix.path := path; ix.format := version;
   PlsScanner.ParseHeader(text, h); ix.module := h.name;
   NEW(ix.decls, 64); ix.nd := 0; NEW(ix.uses, 64); ix.nu := 0;
-  NEW(ranges, 16); nr := 0;
+  NEW(ranges, 16); nr := 0; texts := RopeTables.New(NIL);
   i := NextLine(i);
   WHILE i < n DO
     end := LineEnd(i); j := NextLine(i);
     Fields(s^, i, end, f, nf);
-    ReadLine(ix, f, nf, ranges, nr);
+    ReadLine(ix, f, nf, ranges, nr, texts);
     i := j
   END;
   Place(ix, ranges, nr);

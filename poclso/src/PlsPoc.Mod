@@ -1234,35 +1234,47 @@ PROCEDURE UsersOf*(p: Project; key: Rope; VAR users: Ropes.PieceList);
 (* users_of: the sources of the project's modules that import the module
    key (as ModuleKey gives it) directly or through others, and its own
    source: those that can name what it declares *)
+(* Unlike pocls, it keeps each ModuleKey it finds for the call, by the
+   importer's directory and the module: Locate's path ropes cost more in
+   Oberon-2 than Python's os.path does (D4.8b). *)
 TYPE Keys = POINTER TO RECORD (RopeTables.EntryDesc) keys: Ropes.PieceList END;
-VAR sources, reached: Ropes.PieceList; imports: RopeTables.Table; i, j: LONGINT; text: Rope;
-    h: PlsScanner.Header; k: Keys; e: RopeTables.Entry; grew: BOOLEAN;
+  Known = POINTER TO RECORD (RopeTables.EntryDesc) moduleKey: Rope END;
+VAR sources: Ropes.PieceList; imports, known, reached: RopeTables.Table; i, j: LONGINT;
+    text, dir, which: Rope; h: PlsScanner.Header; k: Keys; e: RopeTables.Entry;
+    kn: Known; mark: RopeTables.Entry; grew: BOOLEAN;
 BEGIN
   Sources(p, sources);
-  imports := RopeTables.New(NIL);
+  imports := RopeTables.New(NIL); known := RopeTables.New(NIL);
   FOR i := 0 TO sources.n - 1 DO
     text := TextOf(p, sources.items[i]);
     IF text # NIL THEN
       PlsScanner.ParseHeader(text, h);
       NEW(k); Ropes.ClearList(k.keys);
+      dir := Ropes.AppendString(PlsPaths.Dirname(sources.items[i]), " ");
       FOR j := 0 TO h.count - 1 DO
-        Ropes.AppendPiece(k.keys, ModuleKey(p, h.imports[j].module, sources.items[i]))
+        which := Ropes.Cat(dir, h.imports[j].module);
+        e := RopeTables.Find(known, which);
+        IF e = NIL THEN
+          NEW(kn); kn.moduleKey := ModuleKey(p, h.imports[j].module, sources.items[i]);
+          RopeTables.Put(known, which, kn); e := kn
+        END;
+        Ropes.AppendPiece(k.keys, e(Known).moduleKey)
       END;
       RopeTables.Put(imports, sources.items[i], k)
     END
   END;
-  Ropes.ClearList(reached); Ropes.AppendPiece(reached, key);
+  reached := RopeTables.New(NIL); NEW(mark); RopeTables.Put(reached, key, mark);
   Ropes.ClearList(users);
   IF RopeTables.Find(imports, key) # NIL THEN Ropes.AppendPiece(users, key) END;
   REPEAT
     grew := FALSE;
     e := RopeTables.First(imports);
     WHILE e # NIL DO
-      IF ~Member(reached, e.key) THEN
+      IF RopeTables.Find(reached, e.key) = NIL THEN
         j := 0;
-        WHILE (j < e(Keys).keys.n) & ~Member(reached, e(Keys).keys.items[j]) DO INC(j) END;
+        WHILE (j < e(Keys).keys.n) & (RopeTables.Find(reached, e(Keys).keys.items[j]) = NIL) DO INC(j) END;
         IF j < e(Keys).keys.n THEN
-          Ropes.AppendPiece(reached, e.key); Ropes.AppendPiece(users, e.key); grew := TRUE
+          NEW(mark); RopeTables.Put(reached, e.key, mark); Ropes.AppendPiece(users, e.key); grew := TRUE
         END
       END;
       e := RopeTables.Next(e)

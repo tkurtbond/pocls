@@ -161,3 +161,91 @@ script 10.35 s and 7.11 s.
 - **Memory stays modest**: 253 MB at the peak with 436 modules indexed,
   against 192 MB for 65.
 - **D3 is not needed at this size either.**
+
+## 2026-12-13: poclso against pocls (D4.8b, D4.8d)
+
+**What was measured.** poclso, the server in Oberon-2 (D4), against
+pocls, on the projects of the two sections above: Peaseblossom's source
+(Parser.Mod, then Lexer.Mod) and pofltk (FlBrowsers.Mod, then Fl.Mod).
+
+**Setup.**
+
+- pocls and poclso: main at dbb0f73, plus the poclso changes committed
+  with these results (references, and smaller tokens and names).
+- poc: the installed 0.20.0 (e7fd1f17).
+- Host: as above (the i9-13900HX; Python 3.14).
+- Settings: each project's `.pocls.json`, both `-OC
+  -clear-library-path`.
+
+**Method.** `tools/measure.py` as above, with `--server` for poclso,
+each server with an empty cache and then started again on it. Then
+`--debounce 20 --soak 10000` on pofltk (D4.8d): after the steps, 10,000
+more edits, each waited for until checked. Nine in ten add or take away
+the blank line in FlBrowsers.Mod's body. Every tenth adds or takes away
+Fl.Mod's exported constant, which checks FlBrowsers.Mod again too. A
+references request follows every hundredth edit.
+
+| Step | pocls, empty cache | poclso, empty cache | pocls, started again | poclso, started again |
+|---|---|---|---|---|
+| **pofltk** | | | | |
+| open FlBrowsers.Mod, checked | 0.22 s | 0.24 s | 0.05 s | 0.06 s |
+| indexing 436 modules while idle | 17.34 s | 21.55 s | 15.48 s | 19.60 s |
+| a blank line added to a body, checked | 0.35 s | 0.37 s | 0.35 s | 0.37 s |
+| an exported constant added to Fl.Mod: Fl checked | 0.37 s | 0.47 s | 0.37 s | 0.42 s |
+| ... then FlBrowsers.Mod checked | 0.46 s | 0.57 s | 0.45 s | 0.52 s |
+| references to `Fl.Live` (665 in 18 modules) | 0.12 s | 0.12 s | 0.12 s | 0.05 s |
+| workspace symbols, every symbol (12,810) | 0.59 s | 0.72 s | 0.58 s | 0.70 s |
+| the same again | 0.04 s | 0.06 s | 0.04 s | 0.06 s |
+| peak memory (VmHWM) | 253 MB | 190 MB | 252 MB | 189 MB |
+| the whole script | 20.33 s | 24.74 s | 18.25 s | 22.53 s |
+| **Peaseblossom** | | | | |
+| open Parser.Mod, checked | 0.73 s (24 interfaces written) | 0.82 s | 0.07 s | 0.07 s |
+| indexing 65 modules while idle | 3.96 s | 4.92 s | 3.06 s | 3.71 s |
+| a blank line added to a body, checked | 0.37 s | 0.38 s | 0.37 s | 0.43 s |
+| an exported constant added to Lexer.Mod: Lexer checked | 0.40 s | 0.34 s | 0.35 s | 0.35 s |
+| ... then Parser.Mod checked (7 interfaces written) | 0.70 s | 0.66 s | 0.70 s | 0.72 s |
+| references to `Lexer.NewText` (6 in 4 modules) | 0.03 s | 0.08 s | 0.03 s | 0.08 s |
+| workspace symbols, every symbol (5,336) | 0.39 s | 0.55 s | 0.40 s | 0.65 s |
+| peak memory (VmHWM) | 193 MB | 111 MB | 193 MB | 113 MB |
+| the whole script | 7.53 s | 8.77 s | 5.98 s | 6.96 s |
+
+The soak on pofltk, from the warm state the steps leave:
+
+| | pocls | poclso |
+|---|---|---|
+| 10,000 edits | 1,025 s | 1,150 s |
+| mean check, FlBrowsers.Mod (10,005) | 0.069 s | 0.077 s |
+| mean check, Fl.Mod (1,003) | 0.090 s | 0.114 s |
+| memory (VmRSS) at the start | 252 MB | 192 MB |
+| after 1,000 edits | 273 MB | 228 MB |
+| after 10,000 edits | 273 MB | 230 MB |
+| poclso's heap at exit | | 232 MB, 103 MB live, 1,576 collections |
+
+The two soaks ran one after the other, with other measurements on
+other cores (32 threads, load about 4).
+
+### What they say
+
+- **Checks take the same time**, within the noise: the time is poc's
+  and the pause's. An edit costs about 0.37 s in either, as before.
+- **poclso needs a quarter less memory on pofltk** (190 MB against 253
+  MB), and two fifths less on Peaseblossom (111 MB against 193 MB).
+  Its collector keeps up to twice what is live (D4.8b's census: live
+  data at most about 100 MB on pofltk).
+- **Memory stays flat over 10,000 edits** in both. Each grows in the
+  first thousand, then stops: poclso at 230 MB, pocls at 273 MB.
+- **poclso is slower at indexing, at references on the smaller
+  project, and at the first workspace-symbol request**. Indexing takes
+  about a fifth longer, references 0.08 s against 0.03 s, and workspace
+  symbols 0.7 s against 0.6 s. None of these is something anyone waits
+  for long. They are Enhancement E8.
+- **Getting here took three changes found by measuring**:
+  - References across the project took 0.33 s on pofltk. poclso
+    looked up every module's imports again on every request, and each
+    lookup made path ropes for every candidate. It now remembers each
+    lookup for the request.
+  - poclso's peak on pofltk was 333 MB. It now shares the texts of
+    tokens and index names that are the same, and keeps each token
+    array at its exact size.
+  - A token took 64 bytes. With its positions in INTEGER, it now takes
+    40.

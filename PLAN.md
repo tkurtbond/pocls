@@ -1312,38 +1312,82 @@ until then poclso answers by the scanner alone, as pocls does with poc
 
 #### Phase D4.8: parity, and the switch
 
-Open.
+Open: D4.8e and D4.8g, which are the user's. The rest is done.
 
 ##### D4.8a. The whole suite, everywhere
 
-Open. All of `test_server.py` passes under `POCLS_TEST_SERVER`, with
+Done. All of `test_server.py` passes under `POCLS_TEST_SERVER`, with
 poc 0.20.0 and with 0.19.0. On Linux it already does at D4.7
-(`test_everything` and `test_killed_and_stale` too, which are not yet
-in `SERVER_TESTS`). That holds on Linux and on the three BSDs
-pounix supports, and on konrad, where the user also runs pocls.
+(`test_everything` and `test_killed_and_stale` too). That holds on
+Linux and on the three BSDs pounix supports, and on konrad, where the
+user also runs pocls.
+
+On 2026-12-13, with poc 0.20.0, each host gave 33 tests, OK (1 skipped):
+Linux (here and konrad), FreeBSD, NetBSD and OpenBSD (alerik, artos,
+jherek, yishana, cymoril). 0.19.0 was run on Linux only.
+`SERVER_TESTS` is now all of them, so poclso's `make check` runs
+the whole suite.
 
 ##### D4.8b. Transcripts and measurements
 
-Open. The transcript diff (D4.1e) on Peaseblossom's source is empty or
+Done. The transcript diff (D4.1e) on Peaseblossom's source is empty or
 each difference is explained. `measure.py` (D4.1f) on Peaseblossom and
 pofltk goes in `docs/performance-results.md`. Expect check times equal
 to pocls's, since the time is poc's, and memory well below pocls's 253
 MB on pofltk.
 
+On 2026-12-13 these were the results.
+
+- **Transcripts.** They were taken of all 37 of Peaseblossom's `src`
+  modules, asking at every 200th name: 89,107 lines. They differ only
+  in `serverInfo.name`. An earlier run asking at every 10th name
+  matched for its first 38,600 lines, then was stopped.
+- **Measurements.** They are in `docs/performance-results.md`.
+  - Checks take the same time.
+  - Peak memory is 190 MB on pofltk against pocls's 253, and 111 MB
+    on Peaseblossom against 193.
+- **What measuring found.**
+  - References took 0.33 s on pofltk, against pocls's 0.11 s. Now
+    `PlsPoc.UsersOf` keeps each module's key for the call, and
+    `OnReferences` splits each file into lines once.
+  - poclso's peak was 333 MB. It shares the texts of tokens and index
+    names that are the same, and keeps each kept token array at its
+    exact size. A `Token` is 40 bytes, not 64.
+- **Still slower** than pocls: indexing, references on Peaseblossom,
+  and the first workspace-symbol request. They are E8.
+- **poclso's log.** It logs its heap as it exits (`heap N MB, live M
+  MB, K collections`), which pocls does not. The tests and transcripts
+  don't read the line.
+
 ##### D4.8c. A cache shared with pocls
 
-Open. pocls, then poclso, then pocls again on one project and one
+Done. pocls, then poclso, then pocls again on one project and one
 cache. No interface is rewritten that need not be (if D4.0e chose a
 shared cache). D4.5 has checked this for `modules.json` with a test
 that was not kept. What is left is to check it on a real project
 (Peaseblossom's source) once poclso has the name index.
 
+The check ran on 2026-12-13 on Peaseblossom's Parser.Mod and Lexer.Mod:
+`measure.py` with pocls, then poclso, then pocls, on one cache.
+- Each server after the first opened with `(interfaces: none)`.
+- The only `.sym` files rewritten between runs were the seven that the
+  script's edit to Lexer's interface makes poc write again.
+- `modules.json` came through unchanged.
+
 ##### D4.8d. A long run
 
-Open. A soak test: `measure.py` drives 10,000 edits and checks on
+Done. A soak test: `measure.py` drives 10,000 edits and checks on
 pofltk and watches memory. The collector over hours and ropes edited
 thousands of times are what the analysis says poclso stresses that
 podoc and polout don't.
+
+`measure.py --soak 10000 --debounce 20` ran on 2026-12-13, with the
+results in `docs/performance-results.md`.
+- poclso's memory grew in the first 1,000 edits, to 228 MB, and then
+  stayed flat: 230 MB after 10,000. pocls stayed flat at 273 MB.
+- At exit poclso's heap was 232 MB, with 103 MB live, after 1,576
+  collections.
+- No trap, and no error in the log.
 
 ##### D4.8e. Daily use
 
@@ -1352,7 +1396,7 @@ and pofltk. Each oddity gets a B item.
 
 ##### D4.8f. The editor restarts a dead server
 
-Open. A trap ends poclso (no hook exists to recover). `oberon-pocls.el`
+Done (2026-12-13). A trap ends poclso (no hook exists to recover). `oberon-pocls.el`
 restarts the server when it exits without `shutdown` and lets the user
 choose pocls or poclso. Recorded in oberon-mode-tweaks's `HANDOFF.md`.
 Change `oberon-pocls.el` there, then copy it to emacs-config.
@@ -1483,6 +1527,28 @@ short now, so the loop simply finishes the check first).
 ### Enhancement E7: Packaging alongside poc's
 
 Open. Packaging alongside poc's (Fedora, the BSDs).
+
+### Enhancement E8: poclso's indexing and requests as fast as pocls's
+
+Open. Found in D4.8b (`docs/performance-results.md`, 2026-12-13).
+poclso is slower than pocls at these:
+- indexing while idle: 21.6 s against 17.3 s for pofltk's 436
+  modules;
+- references on Peaseblossom: 0.08 s against 0.03 s;
+- the first workspace-symbol request: 0.7 s against 0.6 s.
+Nobody waits long for any of them, so they did not hold up D4.8.
+
+The likely costs:
+- reading each file into ropes;
+- `Sources` listing the directories again for every request;
+- `ParseHeader` of every source for `UsersOf`.
+A profile should come first.
+
+Memory could shrink further too. A census at D4.8b gave these:
+- token arrays: 38 MB at 64 bytes a token, so about 24 MB at 40;
+- `Use`: 9 MB;
+- `Span`: 8 MB;
+- the kept workspace symbols as JSON objects: 17 MB.
 
 ## Bug Fixes
 
